@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob dotglob
+
+if [[ -L probes || ( -e probes && ! -d probes ) ]]; then
+    echo "Expected a probes directory" >&2
+    exit 1
+fi
+
+crates=(probes/*)
+for crate in "${crates[@]}"; do
+    if [[ -L $crate || ! -d $crate ]]; then
+        echo "Expected a crate directory at $crate" >&2
+        exit 1
+    fi
+    for file in Cargo.toml Cargo.lock; do
+        if [[ ! -f $crate/$file || -L $crate/$file ]]; then
+            echo "Missing regular file $crate/$file" >&2
+            exit 1
+        fi
+    done
+done
+
+failed=0
+for crate in "${crates[@]}"; do
+    echo "Testing $crate"
+    cargo test --locked --manifest-path "$crate/Cargo.toml" || failed=1
+done
+echo "Ran ${#crates[@]} probe crates"
+exit "$failed"

@@ -32,3 +32,9 @@ A verified backup before a planned stop cannot protect later writes from sudden 
 ## Public repository boundary
 
 Keep this repo limited to controller code, synthetic examples, and reproducible checks. Keep configuration from real homes, messages, credentials, backups, and private addresses outside Git and CI logs. This experiment provides no commercial hosting.
+
+## Run the checks
+
+From the repository root, run `scripts/test-check-probes` to exercise the CI script with two disposable offline Rust crates. This check also runs before the first experiment lands.
+
+Run `scripts/check-probes` to test the experiments. Each entry under `probes/` must be a separate crate directory with its own committed `Cargo.toml` and `Cargo.lock`. CI lists the directories it tests and fails if any test fails.

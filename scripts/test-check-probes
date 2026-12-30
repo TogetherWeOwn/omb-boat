@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+check="$PWD/scripts/check-probes"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+cd "$scratch"
+export CARGO_NET_OFFLINE=true
+
+expect_failure() {
+    if "$check" >output 2>&1; then
+        echo "Unexpected success for $1" >&2
+        exit 1
+    fi
+    grep -F "$1" output
+}
+
+"$check" | grep -Fx 'Ran 0 probe crates'
+for name in first second; do
+    mkdir -p "probes/$name/src"
+    echo '#[test] fn works() {}' >"probes/$name/src/lib.rs"
+    expect_failure "Missing regular file probes/$name/Cargo.toml"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$name" >"probes/$name/Cargo.toml"
+    expect_failure "Missing regular file probes/$name/Cargo.lock"
+    cargo generate-lockfile --manifest-path "probes/$name/Cargo.toml"
+done
+
+echo '#[test] fn broken() { panic!("synthetic failure"); }' >probes/first/src/lib.rs
+expect_failure 'synthetic failure'
+grep -Fx 'Testing probes/second' output
+
+cp probes/second/src/lib.rs probes/first/src/lib.rs
+"$check" >output
+grep -Fx 'Ran 2 probe crates' output
