@@ -4,6 +4,12 @@ This personal experiment asks whether one bookmark can wake an unmodified OpenMa
 
 This repository contains the experiment plan. It has no running service. Use disposable data only.
 
+## Language
+
+Use Rust for the controller, Boat client, wake scheduling, backup and restore tools, and the experiments that test them. Target Rust compiled to WebAssembly for the Cloudflare Worker. Keep any required JavaScript bindings small and explain why they are needed. Keep OpenMausBot on its original upstream release.
+
+Each experiment owns a separate Cargo crate under `probes/`. Run its tests with `cargo test --locked --manifest-path probes/<name>/Cargo.toml`.
+
 ## First experiment
 
 Can a stock Cloud Home boot, pair, and report its power state to an independent controller? Start with the [upstream boot contract](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#boot-contract) and the [native power report](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L17-L29). Record any required hosted service or license before attempting integration. Leave upstream code and access controls intact.
