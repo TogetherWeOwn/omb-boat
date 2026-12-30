@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-check="$PWD/scripts/check-probes"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/scripts"
+cp scripts/check-probes "$scratch/scripts/"
+check="$scratch/scripts/check-probes"
 cd "$scratch"
 export CARGO_NET_OFFLINE=true
 
@@ -28,6 +30,7 @@ done
 echo '#[test] fn broken() { panic!("synthetic failure"); }' >probes/first/src/lib.rs
 expect_failure 'synthetic failure'
 grep -Fx 'Testing probes/second' output
+(cd probes && expect_failure "synthetic failure")
 
 cp probes/second/src/lib.rs probes/first/src/lib.rs
 "$check" >output

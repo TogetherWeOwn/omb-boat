@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s nullglob dotglob
+cd -- "$(dirname -- "$0")/.."
 
 if [[ -L probes || ( -e probes && ! -d probes ) ]]; then
     echo "Expected a probes directory" >&2
