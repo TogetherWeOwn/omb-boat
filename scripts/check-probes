@@ -19,12 +19,21 @@ for crate in "${crates[@]}"; do
             exit 1
         fi
     done
+    root=$(realpath "$crate")
+    if ! cargo metadata --format-version 1 --no-deps --manifest-path "$crate/Cargo.toml" |
+        jq -e --arg root "$root" '
+            .workspace_root == $root and
+            any(.packages[]; .manifest_path == ($root + "/Cargo.toml"))
+        ' >/dev/null; then
+        echo "Expected $crate to own its workspace and declare a package" >&2
+        exit 1
+    fi
 done
 
 failed=0
 for crate in "${crates[@]}"; do
     echo "Testing $crate"
-    cargo test --locked --manifest-path "$crate/Cargo.toml" || failed=1
+    cargo test --workspace --locked --manifest-path "$crate/Cargo.toml" || failed=1
 done
 echo "Ran ${#crates[@]} probe crates"
 exit "$failed"

@@ -32,3 +32,21 @@ grep -Fx 'Testing probes/second' output
 cp probes/second/src/lib.rs probes/first/src/lib.rs
 "$check" >output
 grep -Fx 'Ran 2 probe crates' output
+
+mkdir -p probes/first/helper/src
+echo '#[test] fn works() {}' >probes/first/helper/src/lib.rs
+sed 's/"second"/"helper"/' probes/second/Cargo.toml >probes/first/helper/Cargo.toml
+cat >>probes/first/Cargo.toml <<'TOML'
+[workspace]
+members = ["helper"]
+default-members = ["helper"]
+TOML
+cargo generate-lockfile --manifest-path probes/first/Cargo.toml
+echo '#[test] fn broken() { panic!("root probe failure"); }' >probes/first/src/lib.rs
+expect_failure 'root probe failure'
+
+cp probes/second/src/lib.rs probes/first/src/lib.rs
+printf '[workspace]\nmembers = ["probes/second"]\nexclude = ["probes/first"]\n' >Cargo.toml
+cargo generate-lockfile
+echo 'invalid lockfile' >probes/second/Cargo.lock
+expect_failure 'Expected probes/second to own its workspace'
