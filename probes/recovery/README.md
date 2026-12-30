@@ -49,4 +49,5 @@ the Rust sources, licenses and READMEs from the following crates.io archives.
 
 The manifests use local paths and omit development dependencies and optional
 SQLite source builds. The sys crate omits the corresponding `sqlite3_src`
-import. The probe's build script links system SQLite.
+import and unused R-Tree and FTS5 extension bindings.
+The probe's build script links system SQLite.
