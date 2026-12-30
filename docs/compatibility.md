@@ -1,0 +1,154 @@
+# Can a personal Cloud Home use an independent controller?
+
+**Yes at the source-contract level. Runtime compatibility remains open.**
+At OpenMausBot `4e0eaa556301a05f2711eba6f79ff804c23f114c`, a personal
+Home accepts a configurable HTTPS Admin origin and a per-machine secret.
+The server wires that secret directly into its signed routes. I found no
+vendor account or enterprise entitlement check on that path.
+[cloud-home.ts L89–107](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L89-L107) [cloud-signed-host.ts L44–57](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/host/cloud-signed-host.ts#L44-L57) [enterprise.ts L186–201](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/enterprise.ts#L186-L201)
+
+This covers a controller for a new, disposable Home. It does not establish
+drop-in support for the managed desktop experience. The published system
+assigns provisioning and Cloud sessions to the separate `openmaus-cloud`
+Admin. The desktop expects a device token and a session endpoint there.
+[cloud-pro.md L14–30](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L14-L30) [cloud-pro.md L2269–2282](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L2269-L2282)
+
+## Reproduce the source check
+
+From this repository, set `OMB_SOURCE` to the root of an unpacked copy of
+the revision above. No Git metadata or installed upstream packages are needed.
+
+```sh
+cargo test --locked --manifest-path probes/home/Cargo.toml
+cargo run --offline --locked --manifest-path probes/home/Cargo.toml -- "$OMB_SOURCE"
+```
+
+Observed on the README pin, using the GitHub source archive as data only:
+
+```text
+57/57 source ranges match. Runtime untested.
+```
+
+The dependency-free Rust probe compares the [listed ranges](../probes/home/src/evidence.rs)
+with fixed FNV-1a fingerprints after normalizing line endings. Each result
+names the subject, file and inclusive lines. Exit 0 means all match, 1 means
+changed or unreadable evidence, and 2 means usage or output failure.
+A line shift can require rechecking a citation even when behavior is unchanged.
+This detects accidental changes within those ranges only. It cannot verify
+provenance, detect changes elsewhere or prove the code runs. The tests use
+synthetic inputs. No Home, controller, account, provider or deployment ran.
+
+## From boot to pairing
+
+1. **Launch.** The stock image starts a supervisor under tini. It requires
+   a boot contract, filters the child environment and passes secrets by pipe.
+   The server combines these inputs and selects personal mode for a non-team Home.
+   [Dockerfile L232–243](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/Dockerfile#L232-L243) [cloud-home-start.ts L440–470](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home-start.ts#L440-L470) [cloud-home-start.ts L275–299](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home-start.ts#L275-L299) [index.ts L702–714](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L702-L714)
+2. **Configure.** Any of the four Cloud keys activates validation. Supply
+   `OMB_CLOUD_ROLE=home`, `OMB_CLOUD_MACHINE_ID`, `OMB_CLOUD_ADMIN_URL`,
+   `OMB_CLOUD_BOOTSTRAP_SECRET` and `OMB_PUBLIC_URL`. Both URLs must be
+   exact HTTPS origins. The validator checks syntax without pinning a vendor
+   host. Desktop-parent and hosted-workspace modes conflict with Home.
+   Use the documented UUID and 43-character base64url secret even though
+   the parser accepts broader IDs (3–128 characters) and secrets (43–128).
+   [cloud-pro.md L1476–1498](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L1476-L1498) [cloud-home.ts L20–21](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L20-L21) [cloud-home.ts L57–75](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L57-L75) [cloud-home.ts L89–107](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L89-L107)
+3. **Keep identity stable.** The supervisor locks the volume before binding
+   it. A fresh `/data` may contain only the listed system entries. Home writes
+   `.omb-cloud-home.json` with the machine ID. An unreadable marker, a
+   different ID or an unmarked data-filled volume stops startup. The personal
+   owner key derives from that ID across pairings. Ownership records from
+   another machine do not establish ownership here.
+   [cloud-home-start.ts L269–272](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home-start.ts#L269-L272) [cloud-home.ts L37](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L37-L37) [cloud-home.ts L301–323](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L301-L323) [index.ts L967–968](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L967-L968) [cloud-owner.ts L85–95](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-owner.ts#L85-L95)
+4. **Authenticate the controller.** The three request headers are
+   `x-omb-cloud-timestamp`, `x-omb-cloud-nonce` and `x-omb-cloud-signature`.
+   The v1 HMAC-SHA256 covers newline-separated version, seconds, nonce,
+   method, target and base64url SHA-256 of the raw body. The verifier
+   checks the signature, time (±300 seconds) and a route-local in-memory
+   nonce history (10 minutes). Invalid, stale and repeated requests get
+   401. A full nonce cache gives 503.
+   [cloud-home.ts L24–36](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L24-L36) [cloud-home.ts L149–157](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L149-L157) [cloud-home.ts L174–198](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L174-L198) [cloud-signed.ts L74–79](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/routes/cloud-signed.ts#L74-L79) [cloud-signed.ts L94–113](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/routes/cloud-signed.ts#L94-L113)
+5. **Pair.** Signed JSON `POST /api/cloud/pairing` opens a local single-use
+   admin/client window after rate, signature and body checks. Personal mode
+   rejects team claims. The ordinary code and credential share one expiry
+   (default 300 seconds, cap 600). Redeem through `POST /api/auth/pair`.
+   Browser pairing requires an owner address, lasts at most 120 seconds
+   and uses the credential with browser and cookie flags. Issuing this
+   window grants access, so the controller must authenticate its own user.
+   [cloud-signed.ts L220–231](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/routes/cloud-signed.ts#L220-L231) [cloud-home.ts L225–280](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L225-L280) [cloud-pro.md L1751–1767](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L1751-L1767) [index.ts L12326–12355](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L12326-L12355)
+
+## Power is a negotiation
+
+**Read.** Home registers its native probes for Cloud mode. Signed
+`GET /api/cloud/power` includes the query in the target and hashes an empty
+body. The optional `idleMinutes` window accepts 1–1440, otherwise defaults
+to ten minutes. The v1 snapshot includes activity, work, boot and wake times,
+`idle`, `busy`, `sleeping`, `wokeBy` and nullable `nextDueAt`. The deadline
+takes the minimum across routines, briefs, waits and other work. A controller
+that reconstructs only routines can miss a wake.
+[cloud-power.ts L73–74](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L73-L74) [cloud-signed.ts L94–113](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/routes/cloud-signed.ts#L94-L113) [cloud-power.ts L17–29](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L17-L29) [index.ts L14146–14150](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L14146-L14150)
+
+**Ask again before stopping.** Signed JSON `POST /api/cloud/power/sleep`
+covers the actual body and query. An invalid supplied window gets 400.
+Home checks again for active work, in-flight requests, recent activity,
+work or wake within two minutes and deadlines less than five minutes away.
+A 409 with busy reasons cancels the stop. Only a 200 with `ok: true` gives
+consent. Use its fresh `nextDueAt` for the alarm. Keep running if the backup
+or alarm cannot be confirmed. The controller owns the machine stop and wake.
+[cloud-signed.ts L114–127](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/routes/cloud-signed.ts#L114-L127) [cloud-power.ts L47–58](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L47-L58) [cloud-power.ts L146–165](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L146-L165) [cloud-power.ts L189–204](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L189-L204) [cloud-power.ts L232–248](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L232-L248) [cloud-pro.md L2126–2132](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L2126-L2132) [cloud-pro.md L2173–2178](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L2173-L2178)
+
+**Consent can lapse.** Home signals sleeping to clients and interrupts held
+polls. Use, resume or the 120-second timeout ends pending sleep. Writing
+`cloud-sleep.json` can fail with only a log message. A successful response
+therefore cannot guarantee that a cold restart will suppress startup routines.
+[cloud-pro.md L2198–2222](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L2198-L2222) [cloud-power.ts L232–248](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L232-L248) [cloud-power.ts L103–114](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L103-L114) [index.ts L8506](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L8506-L8506)
+
+**Observe wake.** A detected clock jump or boot with the sleep marker triggers
+a notice. After clock measurement settles, Home posts version and wake time
+to the configured Admin at `/api/cloud/machines/woke`. Its separate
+`omb-power-woke-v1` signature binds machine ID, timestamp, nonce and a
+hex body digest. The request times out after five seconds, tolerates 404 and
+has no retry. Reconcile with a fresh power read. This callback cannot start
+a stopped machine.
+[cloud-power.ts L133–138](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L133-L138) [cloud-power.ts L167–178](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L167-L178) [index.ts L14146–14150](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L14146-L14150) [cloud-woke.ts L8–36](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-woke.ts#L8-L36)
+
+## Dependencies and limits
+
+- **Infrastructure.** Provide persistent storage, a reachable HTTPS Home,
+  an HTTPS Admin and machine lifecycle control. Fly is the published example.
+  The same image also documents external TLS termination on port 8080,
+  optional edge ACME and an optional Cloudflare tunnel.
+  [cloud-pro.md L14–30](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L14-L30) [cloud-pro.md L1392–1406](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L1392-L1406) [cloud-pro.md L1476–1498](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L1476-L1498)
+- **Clock.** Home probes the Admin and fixed `accounts.openmausbot.com`
+  and `relay1.openmausbot.com` hosts with HTTPS HEAD. Agreement requires
+  the Admin plus at least one other source. With no trusted measurement
+  the local clock decides. If measured skew is significant, power reads
+  can use measured time alone, while pairing and sleep must also fit
+  local time. Blocked egress can therefore matter after suspension.
+  [cloud-home-start.ts L510–511](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home-start.ts#L510-L511) [cloud-clock.ts L21](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-clock.ts#L21-L21) [cloud-clock.ts L48–68](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-clock.ts#L48-L68) [cloud-clock.ts L83–104](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-clock.ts#L83-L104) [cloud-clock.ts L153–159](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-clock.ts#L153-L159) [cloud-clock.ts L180–194](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-clock.ts#L180-L194) [cloud-home.ts L174–198](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L174-L198) [cloud-signed.ts L74–79](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/routes/cloud-signed.ts#L74-L79)
+- **Other services.** Connected Apps attempts managed registration at
+  startup and retries without blocking boot. The broker is configurable.
+  A paid grant changes limits. Model access, trial credit and plan relays
+  for Boat computers, voice and decisions are separate from the five
+  boot inputs. Do not assume the stock image stays offline.
+  [cloud-pro.md L1631–1649](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L1631-L1649) [cloud-pro.md L14–30](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L14-L30) [cloud-pro.md L1516–1526](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L1516-L1526) [cloud-home.ts L89–107](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home.ts#L89-L107)
+- **License boundary.** Upstream describes the core as Apache-2.0.
+  Cloud Home selects environment-only licensing and the loader falls back
+  to OSS without a key for this configuration. Hosted workspace sign-in
+  is a separate adapter. The enterprise directory has its own terms for
+  evaluation, production keys, redistribution and partner hosting. Bundled
+  software and trademarks retain separate terms. This finding does not
+  grant rights to operate the vendor Admin or offer hosting.
+  [index.ts L14076–14079](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L14076-L14079) [license-source.ts L33–43](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/license-source.ts#L33-L43) [enterprise.ts L186–201](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/enterprise.ts#L186-L201) [LICENSING.md L3–23](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/LICENSING.md#L3-L23) [LICENSE L5–26](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/enterprise/LICENSE#L5-L26) [LICENSING.md L41–49](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/LICENSING.md#L41-L49)
+
+## Smallest remaining runtime experiment
+
+In a separately authorized isolated lab, use one stock image, a fresh
+disposable volume and two private test HTTPS names for Home and a stub Admin.
+Deny all external egress. Use synthetic identity and ephemeral local keys.
+Does Home become ready with clock peers and the broker unreachable?
+Check one ordinary pairing and redemption, then a signed power read.
+Request sleep during the wake guard and expect 409. After idle, check for
+200 and record the returned deadline. Restart on that same volume and see
+whether the stub receives the signed wake notice. Keep only statuses and
+timing. This would test cold wake. Resume clock drift and the race between
+consent and a new visit would still need separate experiments.
