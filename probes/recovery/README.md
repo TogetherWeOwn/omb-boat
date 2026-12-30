@@ -4,8 +4,8 @@ Run from the repository root on Linux with Rust, SQLite development files
 (SQLite 3.27 or newer for `VACUUM INTO`) and GNU `sha256sum`.
 
 ```sh
-cargo test --locked --manifest-path probes/recovery/Cargo.toml
-cargo run --quiet --locked --manifest-path probes/recovery/Cargo.toml
+cargo test --workspace --offline --locked --manifest-path probes/recovery/Cargo.toml
+cargo run --quiet --offline --locked --manifest-path probes/recovery/Cargo.toml
 ```
 
 Each run creates disposable directories under the system temporary directory.
@@ -14,7 +14,7 @@ and committing its SQLite row in WAL mode. With automatic checkpoints disabled,
 `VACUUM INTO` takes a consistent snapshot including committed WAL entries.
 
 The drill verifies each generation by restoring it into empty staging space.
-It recalculates the manifest (last sequence and SHA-256 checksums), runs
+It recalculates the manifest (generation, last sequence and SHA-256 checksums), runs
 `PRAGMA integrity_check`, and checks every row in order against its expected
 filename and bytes. Only a complete restore becomes visible. Checksums detect
 accidental damage. They do not authenticate a backup.
@@ -26,6 +26,39 @@ accidental damage. They do not authenticate a backup.
   not a power failure on a surviving filesystem.
 * A damaged candidate blocks the stop. The writer accepts another write and the
   prior generation remains independently restorable.
+
+## Sleep controller receipt
+
+Use a fresh positive generation for each sleep attempt. Keep the latest
+acknowledged sequence independently of the snapshot. A generation identifies
+the attempt even when two snapshots cover the same writes.
+
+`Store::create` creates a dedicated backup directory. One controller calls
+`store.stage(&home, generation)` and then `store.publish(&home, generation)`.
+The store selects both paths. Publication verifies a trial restore against the
+writer's latest acknowledgment and moves the snapshot into a fresh generation.
+Renaming the pending manifest commits it. Only then can publication return a
+`RecoveryReceipt`. At handoff require
+`receipt.covers(current_generation, latest_acknowledged)`. A missing receipt,
+a new write or a changed generation means stay awake.
+
+After restart, use `Store::open` on the same root. Call
+`store.restore_for_sleep(&destination, generation, latest)` with an absent or
+empty replacement directory outside the store. It checks the committed manifest,
+rows and attachments before exposing the replacement. Interrupted attempts stay
+unusable. Use a fresh generation to retry.
+
+Run just the restart drills with
+
+```sh
+cargo test --offline --locked --manifest-path probes/recovery/Cargo.toml restart::
+```
+
+One drill reopens the replacement, writes sequence 3 and restores all three
+writes again. The other exits a child process after staging generation 42
+but before publishing it. With the live disk removed, generation 41 still
+recovers writes 1 and 2. It cannot cover write 3. This tests process exit
+on a surviving backup filesystem. It does not test power loss or remote storage.
 
 ## Where to pause a real home
 
@@ -51,3 +84,6 @@ The manifests use local paths and omit development dependencies and optional
 SQLite source builds. The sys crate omits the corresponding `sqlite3_src`
 import and unused R-Tree and FTS5 extension bindings.
 The probe's build script links system SQLite.
+
+The [sleep and recovery drill](../sleep-recovery/README.md) runs this store
+through the coordinator's foreground command interface.
