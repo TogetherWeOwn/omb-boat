@@ -8,7 +8,7 @@ This repository contains the experiment plan. It has no running service. Use dis
 
 Use Rust for the controller, Boat client, wake scheduling, backup and restore tools, and the experiments that test them. Target Rust compiled to WebAssembly for the Cloudflare Worker. Keep any required JavaScript bindings small and explain why they are needed. Keep OpenMausBot on its original upstream release.
 
-Each experiment owns a separate Cargo crate under `probes/`. Run its tests with `cargo test --locked --manifest-path probes/<name>/Cargo.toml`.
+Each experiment owns a separate Cargo crate under `probes/`. Run its tests with `cargo test --workspace --locked --manifest-path probes/<name>/Cargo.toml`.
 
 ## First experiment
 
@@ -32,3 +32,9 @@ A verified backup before a planned stop cannot protect later writes from sudden 
 ## Public repository boundary
 
 Keep this repo limited to controller code, synthetic examples, and reproducible checks. Keep configuration from real homes, messages, credentials, backups, and private addresses outside Git and CI logs. This experiment provides no commercial hosting.
+
+## Run the checks
+
+From the repository root, run `scripts/test-check-probes` to exercise the CI script with two disposable offline Rust crates. This check also runs before the first experiment lands.
+
+Run `scripts/check-probes` to test the experiments. Each entry under `probes/` must be a separate crate directory with its own committed `Cargo.toml` and `Cargo.lock`. Each probe must be a package at its own workspace root. The checker uses jq to inspect Cargo metadata and tests every workspace member, including the root package regardless of workspace defaults. CI lists the directories it tests and fails if any test fails.

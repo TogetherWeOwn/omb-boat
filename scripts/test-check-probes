@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/scripts"
+cp scripts/check-probes "$scratch/scripts/"
+check="$scratch/scripts/check-probes"
+cd "$scratch"
+export CARGO_NET_OFFLINE=true
+
+expect_failure() {
+    if "$check" >output 2>&1; then
+        echo "Unexpected success for $1" >&2
+        exit 1
+    fi
+    grep -F "$1" output
+}
+
+"$check" | grep -Fx 'Ran 0 probe crates'
+for name in first second; do
+    mkdir -p "probes/$name/src"
+    echo '#[test] fn works() {}' >"probes/$name/src/lib.rs"
+    expect_failure "Missing regular file probes/$name/Cargo.toml"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$name" >"probes/$name/Cargo.toml"
+    expect_failure "Missing regular file probes/$name/Cargo.lock"
+    cargo generate-lockfile --manifest-path "probes/$name/Cargo.toml"
+done
+
+echo '#[test] fn broken() { panic!("synthetic failure"); }' >probes/first/src/lib.rs
+expect_failure 'synthetic failure'
+grep -Fx 'Testing probes/second' output
+(cd scripts && expect_failure "synthetic failure")
+
+cp probes/second/src/lib.rs probes/first/src/lib.rs
+"$check" >output
+grep -Fx 'Ran 2 probe crates' output
+
+mkdir -p probes/first/helper/src
+echo '#[test] fn works() {}' >probes/first/helper/src/lib.rs
+sed 's/"second"/"helper"/' probes/second/Cargo.toml >probes/first/helper/Cargo.toml
+cat >>probes/first/Cargo.toml <<'TOML'
+[workspace]
+members = ["helper"]
+default-members = ["helper"]
+TOML
+cargo generate-lockfile --manifest-path probes/first/Cargo.toml
+echo '#[test] fn broken() { panic!("root probe failure"); }' >probes/first/src/lib.rs
+expect_failure 'root probe failure'
+
+cp probes/second/src/lib.rs probes/first/src/lib.rs
+printf '[workspace]\nmembers = ["probes/second"]\nexclude = ["probes/first"]\n' >Cargo.toml
+cargo generate-lockfile
+echo 'invalid lockfile' >probes/second/Cargo.lock
+expect_failure 'Expected probes/second to own its workspace'
