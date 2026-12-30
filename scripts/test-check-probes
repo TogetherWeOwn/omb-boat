@@ -30,7 +30,7 @@ done
 echo '#[test] fn broken() { panic!("synthetic failure"); }' >probes/first/src/lib.rs
 expect_failure 'synthetic failure'
 grep -Fx 'Testing probes/second' output
-(cd probes && expect_failure "synthetic failure")
+(cd scripts && expect_failure "synthetic failure")
 
 cp probes/second/src/lib.rs probes/first/src/lib.rs
 "$check" >output
