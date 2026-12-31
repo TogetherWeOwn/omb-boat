@@ -44,10 +44,10 @@ async function bounded(body, max) {
 
 const settings = env => ({ setting:name=>env[name] ?? "", now:()=>Date.now() })
 const home = env => env.HOME.getByName("home")
-function classify(req,env,url) {
+function classify(req,env,url,io) {
   const h=req.headers
   const path=decodeURIComponent(url.pathname)
-  return ingress(settings(env),JSON.stringify({
+  return ingress(io ?? settings(env),JSON.stringify({
     site:url.origin, path, query:!!url.search, canonical:req.url===url.origin+path,
     token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
     cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
@@ -55,7 +55,7 @@ function classify(req,env,url) {
     authorization:h.get("authorization") || "",
     fetch_site:h.get("sec-fetch-site"), background:h.get("x-omb-background"),
     computer_secret:h.get("x-omb-computer-secret"), content_encoding:h.has("content-encoding"),
-  }))
+  }),!!io)
 }
 export default {
   async fetch(req, env) {
@@ -252,13 +252,14 @@ async function devicesShell(response) {
 async function visit(io, req) {
   const url = new URL(req.url)
   const path = url.pathname
-  const route = classify(req,io.env,url)
+  const route = classify(req,io.env,url,io)
   if (route===Route.DesktopBackground || route===Route.DesktopStatus) return desktopBackground(io,req,route)
   const redeem = route === Route.DesktopPair
   const desktop = route === Route.Desktop
   const pairing = route === Route.Pair || redeem
   const device = route === Route.Device
   const auth = req.headers.get("authorization") || ""
+  const bookmarkCookieVisit = route===Route.Visit && url.origin===io.env.BOOKMARK_ORIGIN && !auth
   if (route===Route.Discovery) {
     const body=phone_discovery(io)
     return body ? Response.json(JSON.parse(body),{headers:{"cache-control":"no-store"}}) : denied()
@@ -287,8 +288,8 @@ async function visit(io, req) {
     if (!phone_device(io,auth,tickets[0])) return denied()
   } else if (route !== Route.Visit) return denied()
   if (!await io.controller.cycle(io,true)) return waiting(req)
-  if (!device && !pairing && !desktop) {
-    const cookie = await session(io,req.method,path,req.headers.get("cookie") || "",req.headers.has("upgrade"))
+  if (route===Route.Visit) {
+    const cookie = await session(io,req.method,path,req.headers.get("cookie") || "",req.headers.has("upgrade"),bookmarkCookieVisit)
     if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
   }
   const response = await proxy(req,io.env,device || (pairing && !redeem))
@@ -304,8 +305,8 @@ async function visit(io, req) {
   }
   if (device && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
       (path==="/api/auth/session" && response.status===401))) phone_revoke(io,path,auth)
-  if (desktop && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
-      (path==="/api/auth/session" && response.status===401))) desktop_session(io,req.headers.get("cookie"),true)
+  if ((desktop || bookmarkCookieVisit) && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
+      (path==="/api/auth/session" && response.status===401))) desktop_session(io,req.headers.get("cookie") || "",true)
   if (redeem && !response.ok) return response.status>=500 ? unavailable() : invalidPair()
   if (!response.ok || req.method!=="POST") return response
   const offering = (route===Route.Visit || desktop) && url.origin===io.env.BOOKMARK_ORIGIN && path==="/api/auth/pairing"

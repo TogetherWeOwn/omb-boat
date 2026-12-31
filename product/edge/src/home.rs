@@ -78,8 +78,14 @@ pub async fn session(
     path: &str,
     cookies: &str,
     upgrade: bool,
+    bookmark_cookie_visit: bool,
 ) -> Result<Option<String>> {
     if method != "GET" || path != "/" || upgrade {
+        return Ok(None);
+    }
+    // The paired app's cookie already authenticates to Home. Its session
+    // has a different identity from the signed browser owner session.
+    if bookmark_cookie_visit && crate::phone::desktop_session(&io, cookies, false)?.is_some() {
         return Ok(None);
     }
     let until = io.ms() + 10_000;

@@ -62,6 +62,12 @@ The operator address on workers.dev remains browser-only.
    the same Home. This connects the app to Home. Sharing the computer's
    screen, files or terminal is a separate choice.
 
+If the saved desktop originally signed in through the bookmark's **Owner
+key** form, open **This computer → Settings → This app → Your computers**
+and choose **Pair again** for that entry. Enter a fresh computer invitation
+from Home. This registers a desktop session for the saved entry, even
+when the earlier bookmark sign-in is still in the app profile.
+
 ## How bookmark pairing works
 
 In Cloud Home mode the pinned app assumes the vendor account connects
@@ -141,9 +147,11 @@ discovery snapshot, open a fresh invitation in Home to refresh it.
 
 Only the desktop lending POSTs forward the computer secret. Lending,
 the saved-server status check and the background inbox count use Home
-only while it is awake. During planned sleep the Worker lets polls finish
-before asking the runtime for consent. Opening Home in the foreground
-can wake it as usual.
+only while it is awake. If the profile also has a bookmark owner login,
+the Worker uses the exact registered desktop cookie for these calls.
+During planned sleep the Worker lets polls finish before asking the
+runtime for consent. Opening Home in the foreground can wake it using
+the paired session. Browser owner sign-in still works on its own.
 
 ## Rollback and browser checks
 
