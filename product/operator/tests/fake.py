@@ -495,7 +495,7 @@ def curl():
             status = 401
             reply({"ok": False})
     else:
-        assert url.hostname == "home.example.test" and "Origin" not in headers
+        assert url.hostname == "home.example.workers.dev" and "Origin" not in headers
         assert headers["Authorization"] == "Bearer " + state["exportKey"]
         if url.path == "/_omb/pause":
             assert dict(config)["request"] == '"POST"'

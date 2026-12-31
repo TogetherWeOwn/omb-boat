@@ -19,7 +19,7 @@ use boat::{ACTIONS, Boat, Hosting, Key, Sandbox, StartReply};
 use clap::{Parser, Subcommand};
 use renewal::{Renewal, RenewalAction, RenewalId, RenewalPhase};
 use runtime_switch::RuntimeSwitch;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
@@ -150,14 +150,33 @@ enum Action {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Settings {
     public_origin: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_app_origin",
+        skip_serializing_if = "Option::is_none"
+    )]
+    app_origin: Option<String>,
     cloud_admin_url: String,
     owner_email: String,
+}
+
+fn deserialize_app_origin<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl Settings {
     fn validate(&self) -> Result<()> {
         http::https_origin(&self.public_origin)?;
         http::https_origin(&self.cloud_admin_url)?;
+        if let Some(app_origin) = &self.app_origin {
+            ensure!(
+                http::bookmark_origin(app_origin) && app_origin != &self.public_origin,
+                "invalid appOrigin: expected a distinct exact HTTPS bookmark origin"
+            );
+            http::https_origin(app_origin).context("invalid appOrigin")?;
+        }
         let (user, host) = self
             .owner_email
             .split_once('@')
@@ -171,6 +190,10 @@ impl Settings {
             "invalid owner email"
         );
         Ok(())
+    }
+
+    fn effective_app_origin(&self) -> &str {
+        self.app_origin.as_deref().unwrap_or(&self.public_origin)
     }
 }
 
@@ -692,8 +715,9 @@ impl Operator {
         self.upload_private(id, &local.key(), VAULT_KEY)?;
         let home = &self.state.home;
         let settings = &self.state.settings;
+        let app_origin = settings.effective_app_origin();
         let config = json!({
-            "publicOrigin": settings.public_origin,
+            "publicOrigin": app_origin,
             "boatOrigin": hosting.origin,
             "dataDir": DATA,
             "stateDir": STATE,
@@ -709,8 +733,8 @@ impl Operator {
         )?;
         self.upload_text(id, RUNTIME_TOKEN, self.machine().runtime_token.as_bytes())?;
         let env = format!(
-            "OMB_CLOUD_ROLE=home\nOMB_CLOUD_MACHINE_ID={}\nOMB_CLOUD_ADMIN_URL={}\nOMB_CLOUD_BOOTSTRAP_SECRET={}\nOMB_PUBLIC_URL={}\n",
-            home.id, settings.cloud_admin_url, home.bootstrap, settings.public_origin,
+            "OMB_CLOUD_ROLE=home\nOMB_CLOUD_MACHINE_ID={}\nOMB_CLOUD_ADMIN_URL={}\nOMB_CLOUD_BOOTSTRAP_SECRET={}\nOMB_PUBLIC_URL={app_origin}\n",
+            home.id, settings.cloud_admin_url, home.bootstrap,
         );
         self.upload_text(id, HOME_ENV, env.as_bytes())?;
         if let Some(pin) = &self.machine().restore {
@@ -1046,24 +1070,29 @@ impl Operator {
 
     fn worker_bindings(&self, key: &Key) -> Result<Value> {
         let home = &self.state.home;
+        let settings = &self.state.settings;
         let host = self
             .machine()
             .host
             .as_ref()
             .context("private runtime port is missing")?;
-        Ok(json!({
-                "PUBLIC_ORIGIN": self.state.settings.public_origin,
-                "BOAT_ORIGIN": host.origin,
-                "BOAT_MACHINE_ID": self.machine().id()?,
-                "BOAT_API_KEY": key.secret,
-                "BOAT_PORT_AUTH": host.port_auth,
-                "RUNTIME_TOKEN": self.machine().runtime_token,
-                "OWNER_KEY": home.owner_key,
-                "EXPORT_KEY": home.export_key,
-                "OMB_CLOUD_MACHINE_ID": home.id,
-                "OMB_CLOUD_BOOTSTRAP_SECRET": home.bootstrap,
-                "OWNER_EMAIL": self.state.settings.owner_email,
-        }))
+        let mut bindings = json!({
+            "PUBLIC_ORIGIN": settings.public_origin,
+            "BOAT_ORIGIN": host.origin,
+            "BOAT_MACHINE_ID": self.machine().id()?,
+            "BOAT_API_KEY": key.secret,
+            "BOAT_PORT_AUTH": host.port_auth,
+            "RUNTIME_TOKEN": self.machine().runtime_token,
+            "OWNER_KEY": home.owner_key,
+            "EXPORT_KEY": home.export_key,
+            "OMB_CLOUD_MACHINE_ID": home.id,
+            "OMB_CLOUD_BOOTSTRAP_SECRET": home.bootstrap,
+            "OWNER_EMAIL": settings.owner_email,
+        });
+        if let Some(app_origin) = &settings.app_origin {
+            bindings["BOOKMARK_ORIGIN"] = json!(app_origin);
+        }
+        Ok(bindings)
     }
 
     fn pause(&mut self, refresh: bool) -> Result<()> {

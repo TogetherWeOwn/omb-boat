@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+const CONTROL_ORIGIN: &str = "https://home.example.workers.dev";
+const APP_ORIGIN: &str = "https://home.example.com";
+
 struct Lab {
     root: TempDir,
     programs: PathBuf,
@@ -34,6 +37,18 @@ fn mark_stopped(machine: &mut Value) {
 
 impl Lab {
     fn new() -> Self {
+        let lab = Self::uninitialized();
+        lab.init(None, None);
+        lab
+    }
+
+    fn with_app_origin() -> Self {
+        let lab = Self::uninitialized();
+        lab.init(Some(json!(APP_ORIGIN)), None);
+        lab
+    }
+
+    fn uninitialized() -> Self {
         let root = tempfile::tempdir().unwrap();
         let programs = root.path().join("bin");
         let operator = root.path().join("operator");
@@ -52,14 +67,6 @@ impl Lab {
             fs::remove_file(&path).unwrap();
             fs::copy(&fixture, path).unwrap();
         }
-        private_json(
-            &root.path().join("config.json"),
-            &json!({
-                "publicOrigin": "https://home.example.test",
-                "cloudAdminUrl": "https://home.example.test",
-                "ownerEmail": "owner@example.test",
-            }),
-        );
         let lab = Self {
             root,
             operator,
@@ -86,14 +93,32 @@ impl Lab {
                 "machineTypes": [{"type": "default", "available": true}],
             },
         }));
-        lab.ok(&[
+        lab
+    }
+
+    fn init(&self, app_origin: Option<Value>, expected_error: Option<&str>) {
+        let path = self.root.path().join("config.json");
+        let mut settings = json!({
+            "publicOrigin": CONTROL_ORIGIN,
+            "cloudAdminUrl": "https://admin.example.test",
+            "ownerEmail": "owner@example.test",
+        });
+        if let Some(app_origin) = app_origin {
+            settings["appOrigin"] = app_origin;
+        }
+        private_json(&path, &settings);
+        let args = [
             "init",
             "--config",
-            lab.root.path().join("config.json").to_str().unwrap(),
+            path.to_str().unwrap(),
             "--vault",
-            lab.vault(),
-        ]);
-        lab
+            self.vault(),
+        ];
+        if let Some(error) = expected_error {
+            self.fails(&args, error);
+        } else {
+            self.ok(&args);
+        }
     }
 
     fn vault(&self) -> &str {
@@ -168,6 +193,33 @@ impl Lab {
 
     fn settings(&self) -> Value {
         read_json(&self.operator.join("state.json"))
+    }
+
+    fn assert_app_config(&self, machine: &str, app_origin: Option<&str>) {
+        let path = self.root.path().join(machine).join("omb");
+        let canonical = app_origin.unwrap_or(CONTROL_ORIGIN);
+        assert_eq!(
+            read_json(&path.join("runtime.json"))["publicOrigin"],
+            canonical
+        );
+        let env = fs::read_to_string(path.join("home.env")).unwrap();
+        assert_eq!(env.lines().count(), 5);
+        let vars: std::collections::BTreeMap<_, _> = env
+            .lines()
+            .map(|line| line.split_once('=').unwrap())
+            .collect();
+        assert_eq!(vars["OMB_PUBLIC_URL"], canonical);
+        assert_eq!(vars["OMB_CLOUD_ADMIN_URL"], "https://admin.example.test");
+        assert_eq!(
+            vars.keys().copied().collect::<Vec<_>>(),
+            [
+                "OMB_CLOUD_ADMIN_URL",
+                "OMB_CLOUD_BOOTSTRAP_SECRET",
+                "OMB_CLOUD_MACHINE_ID",
+                "OMB_CLOUD_ROLE",
+                "OMB_PUBLIC_URL",
+            ]
+        );
     }
 
     fn bindings(&self) -> Value {
@@ -535,6 +587,91 @@ fn confirm_runtime_retries_after_interrupted_or_delayed_readback() {
 }
 
 #[test]
+fn app_origin_requires_one_exact_https_dns_origin() {
+    let lab = Lab::uninitialized();
+    for origin in [
+        "",
+        "http://home.example.com",
+        "https://Home.example.com",
+        "https://home.example.com/",
+        "https://home.example.com/app",
+        "https://home.example.com:443",
+        "https://home.example.com?key=value",
+        "https://home.example.com#app",
+        "https://home.example.com.",
+        "https://home.example.com\n",
+        "https://home.example.com,https://other.example.com",
+        "https://user@home.example.com",
+        "https://*.example.com",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://home",
+        "https://home.internal",
+        "https://home.invalid",
+        "https://home.test",
+        "https://home.boat.dev",
+        "https://home.workers.dev",
+        "https://home..example.com",
+        "https://-home.example.com",
+        "https://home-.example.com",
+        "https://home_alias.example.com",
+        "https://%68ome.example.com",
+        CONTROL_ORIGIN,
+    ] {
+        lab.init(Some(json!(origin)), Some("invalid appOrigin"));
+    }
+    let label = "a".repeat(63);
+    lab.init(
+        Some(json!(format!("https://{label}a.example.com"))),
+        Some("invalid appOrigin"),
+    );
+    lab.init(
+        Some(json!(format!(
+            "https://{label}.{label}.{label}.{}",
+            "b".repeat(62)
+        ))),
+        Some("invalid appOrigin"),
+    );
+    for value in [Value::Null, json!([APP_ORIGIN])] {
+        lab.init(Some(value), Some("invalid private JSON record"));
+    }
+    assert!(!lab.operator.join("state.json").exists());
+    assert_eq!(lab.count("boat:new"), 0);
+    lab.init(
+        Some(json!(format!(
+            "https://{label}.{label}.{label}.{}",
+            "b".repeat(61)
+        ))),
+        None,
+    );
+}
+
+#[test]
+fn journaled_app_origin_cannot_be_added_removed_or_replaced_by_init() {
+    let legacy = Lab::new();
+    let original = legacy.settings();
+    assert!(original["settings"].get("appOrigin").is_none());
+    legacy.init(None, None);
+    legacy.init(Some(json!(APP_ORIGIN)), Some("already belongs"));
+    assert_eq!(legacy.settings(), original);
+    legacy.start_fixture();
+    legacy.assert_app_config("bx_sample1", None);
+    let bindings = legacy.bindings();
+    assert_eq!(bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
+    assert!(bindings.get("BOOKMARK_ORIGIN").is_none());
+
+    let opted_in = Lab::with_app_origin();
+    let original = opted_in.settings();
+    opted_in.init(Some(json!(APP_ORIGIN)), None);
+    opted_in.init(None, Some("already belongs"));
+    opted_in.init(
+        Some(json!("https://other.example.com")),
+        Some("already belongs"),
+    );
+    assert_eq!(opted_in.settings(), original);
+}
+
+#[test]
 fn renewal_reconciles_an_external_same_machine_rollback() {
     let lab = Lab::new();
     lab.start_fixture();
@@ -588,18 +725,26 @@ fn renewal_reconciles_an_external_same_machine_rollback() {
 
 #[test]
 fn renewal_commit_republishes_lost_bindings_from_the_confirmed_journal() {
-    let lab = Lab::new();
+    let lab = Lab::with_app_origin();
     lab.start_fixture();
     let request = lab.prepare_renewal();
     let (path, key) = lab.issue_candidate(&request);
     lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
     let bindings_path = lab.operator.join(request["bindingsFile"].as_str().unwrap());
     let saved = read_json(&bindings_path);
+    assert_eq!(saved["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
+    assert_eq!(saved["BOOKMARK_ORIGIN"], APP_ORIGIN);
     let candidate = key["apiKey"]["id"].as_str().unwrap();
     let commit = ["renew-key", "commit", "--deployed-key-id", candidate];
 
     fs::remove_file(&bindings_path).unwrap();
     lab.fails(&commit, "open private file");
+    assert_eq!(lab.count("key:revoke"), 0);
+    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
+    let mut stale = saved.clone();
+    stale.as_object_mut().unwrap().remove("BOOKMARK_ORIGIN");
+    private_json(&bindings_path, &stale);
+    lab.fails(&commit, "candidate binding file does not match");
     assert_eq!(lab.count("key:revoke"), 0);
     lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
     lab.provider_change(|p| p["denyKeyRevoke"] = json!(true));
@@ -1719,10 +1864,13 @@ fn export_checks_ciphertext_and_never_replaces_a_newer_pin() {
 
 #[test]
 fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
-    let lab = Lab::new();
+    let lab = Lab::with_app_origin();
     lab.provider_change(|p| p["legacyKeyIds"] = json!(true));
     lab.start_fixture();
     let first_bindings = lab.bindings();
+    lab.assert_app_config("bx_sample1", Some(APP_ORIGIN));
+    assert_eq!(first_bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
+    assert_eq!(first_bindings["BOOKMARK_ORIGIN"], APP_ORIGIN);
     let first_pin = lab.snapshot(1, None, "captured-one");
     let export = ["export", "--vault", lab.vault()];
     lab.ok(&export);
@@ -1773,6 +1921,7 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     assert_eq!(lab.count("boat:new"), 2);
     assert_eq!(lab.count("runtime:start:bx_sample2"), 0);
     let replacement = lab.root.path().join("bx_sample2/omb");
+    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
     assert_eq!(
         fs::read_to_string(replacement.join("data/marker")).unwrap(),
         "last-accepted-write"
@@ -1802,6 +1951,8 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
         "OMB_CLOUD_BOOTSTRAP_SECRET",
         "OWNER_KEY",
         "EXPORT_KEY",
+        "PUBLIC_ORIGIN",
+        "BOOKMARK_ORIGIN",
     ] {
         assert_eq!(first_bindings[field], second_bindings[field]);
     }

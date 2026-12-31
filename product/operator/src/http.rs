@@ -20,6 +20,44 @@ pub fn https_origin(input: &str) -> Result<Url> {
     Ok(url)
 }
 
+// Keep the hostname rules in sync with bookmark_origin in product/edge/src/http.rs.
+pub fn bookmark_origin(value: &str) -> bool {
+    let Some(host) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((_, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    host.len() <= 253
+        && tld.starts_with(|c: char| c.is_ascii_lowercase())
+        && !matches!(
+            tld,
+            "alt"
+                | "arpa"
+                | "example"
+                | "internal"
+                | "invalid"
+                | "local"
+                | "localhost"
+                | "onion"
+                | "test"
+        )
+        && !["boat.dev", "workers.dev"].iter().any(|suffix| {
+            host == *suffix
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
 pub fn credential(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 2048

@@ -38,16 +38,34 @@ concurrent usage when operating under a strict no-spend requirement.
 
 Create an empty directory with mode 0700. Put the configuration file alongside
 the directory, with mode 0600. Set both origins to exact HTTPS origins
-without a port or trailing slash. Supply your independent Worker origin and an
-operator-controlled Admin origin for the stock boot configuration.
+without a port or trailing slash. Supply your independent Worker's
+`workers.dev` origin and an operator-controlled Admin origin for stock Home.
 
 ```json
 {
-  "publicOrigin": "https://home.example.test",
-  "cloudAdminUrl": "https://home.example.test",
+  "publicOrigin": "https://home.example.workers.dev",
+  "cloudAdminUrl": "https://admin.example.test",
   "ownerEmail": "owner@example.test"
 }
 ```
+
+For a new Home, optionally set `"appOrigin": "https://bookmark.example.com"`
+to the reviewed custom domain on the same Worker. The value follows the
+[Worker's custom bookmark rules](../edge/README.md#custom-bookmark) and must be
+one exact HTTPS origin with a lowercase ASCII DNS hostname. Use an alias-capable
+Worker.
+
+The operator uses `appOrigin` for `runtime.json`'s `publicOrigin` and for
+`OMB_PUBLIC_URL` in stock Home's five-key `home.env`. Stock Home uses that
+origin for callbacks. Use the generated `BOOKMARK_ORIGIN` for Worker
+deployments during installation, key renewal, and recovery. Worker control
+requests, including pause and activation, use the operator's `publicOrigin`
+as `PUBLIC_ORIGIN`. Omit `appOrigin` to use the Worker origin for stock Home.
+
+The initial configuration is fixed in the operator journal. An existing Home
+needs a managed transition that coordinates the runtime, stock container, and
+Worker before its app origin can change. Keep the existing journal for recovery.
+An opted-in journal requires an operator version that supports `appOrigin`.
 
 The commands below assume `operator_dir`, `config_file`, `boat_cli`,
 `runtime_bin`, and `vault_bin` contain absolute paths. Run them in a private
