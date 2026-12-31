@@ -50,7 +50,7 @@ impl TryFrom<String> for PauseId {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivationRequest {
     pub generation: u64,
@@ -62,6 +62,12 @@ pub struct ActivationRequest {
 pub enum PauseReply {
     Draining,
     Paused(PauseId),
+}
+
+pub enum ActivationStatus {
+    Paused,
+    Committed,
+    Unconfirmed,
 }
 
 pub struct Edge<'a> {
@@ -90,18 +96,44 @@ impl Edge<'_> {
         Ok(PauseReply::Paused(PauseId::try_from(pause_id.to_owned())?))
     }
 
-    pub fn paused(&self) -> Result<bool> {
+    fn status(&self) -> Result<Value> {
         let auth = format!("Bearer {}", self.export_key);
-        let request = Request {
+        Request {
             origin: self.origin,
             path: "/_omb/status",
             headers: &[("Authorization", &auth)],
             body: None,
-        };
-        let reply: Value = request.json()?;
-        reply["paused"]
+        }
+        .json()
+    }
+
+    pub fn paused(&self) -> Result<bool> {
+        self.status()?["paused"]
             .as_bool()
             .context("Worker status did not confirm its pause state")
+    }
+
+    pub fn activation_status(&self, activation: &ActivationRequest) -> Result<ActivationStatus> {
+        let status = self.status()?;
+        if status["paused"] == true {
+            return Ok(ActivationStatus::Paused);
+        }
+
+        // The Worker exposes lastActivation only for its current committed and configured machine.
+        let matching_receipt =
+            serde_json::from_value::<ActivationRequest>(status["lastActivation"].clone())
+                .is_ok_and(|receipt| &receipt == activation);
+        if status["paused"] == false
+            && matching_receipt
+            && status["boatMachineId"] == activation.boat_machine_id
+            && status["generation"]
+                .as_u64()
+                .is_some_and(|generation| generation >= activation.generation)
+        {
+            Ok(ActivationStatus::Committed)
+        } else {
+            Ok(ActivationStatus::Unconfirmed)
+        }
     }
 
     pub fn activate(&self, activation: &ActivationRequest) -> Result<()> {

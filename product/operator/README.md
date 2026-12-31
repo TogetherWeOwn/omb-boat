@@ -187,7 +187,7 @@ generation.
 
 If you abort before revoking the old key, activate the original bindings
 through the Worker's authenticated maintenance endpoint with the original
-Boat ID and final verified pin. Keep those values and the bearer credential
+Boat ID, latest acknowledged pause ID, and final verified pin. Keep those values and the bearer credential
 in a protected request file. After fencing, leave the old VM offline. For a
 control code regression, restore the previous compatible Worker revision with
 the **current** machine bindings and durable state. If the replacement has
@@ -222,11 +222,19 @@ pause before recovery or activation. If a legacy activation is already
 recorded, use the deliberate refresh command.
 
 If the activation reply is lost, rerun `op activate` with the same operator
-directory. The Worker must support replay of the exact activation request.
-The operator journals the pause ID, restore pin and Boat ID before dispatch
-and submits the same request on retry. A newer pause invalidates that
-request. The operator leaves the newer pause in place. A deliberate refresh
-starts a new activation intent with a new acknowledged pause ID.
+directory. The operator reads the authenticated Worker's stored
+`lastActivation` receipt. It confirms activation when the Worker is active
+and the receipt matches the journaled Boat ID, pause ID, generation and
+digest. The Worker's current backup generation may have advanced. The
+readback confirms the saved activation without sending an older write.
+
+If the Worker still reports paused and the activation is pending, the
+operator submits the same request. The Worker refuses it if a newer pause
+or backup generation has superseded it. An active Worker with a missing or
+different receipt leaves activation unresolved. A deliberate refresh begins
+a new maintenance pause. If the backup head advanced, a separate maintenance
+activation requires the current binding, acknowledged pause ID and current
+verified pin.
 
 ## Run the synthetic checks
 

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use backup::{ActivationRequest, Edge, PauseId, PauseReply, Pin, Vault, binary};
+use backup::{ActivationRequest, ActivationStatus, Edge, PauseId, PauseReply, Pin, Vault, binary};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use boat::{ACTIONS, Boat, Hosting, Key, Sandbox, StartReply};
@@ -1151,13 +1151,14 @@ impl Operator {
         );
         self.check_fences()?;
         let id = self.machine().id()?.to_owned();
-        if self.machine().activation != Activation::Unrequested {
+        let phase = self.machine().activation;
+        if phase != Activation::Unrequested {
             ensure!(
                 self.machine().activation_request.is_some(),
                 "legacy activation has no pause ID; use pause --refresh before activating"
             );
         }
-        if self.machine().activation == Activation::Unrequested {
+        if phase == Activation::Unrequested {
             let pause_id = self.state.maintenance.pause_id()?.clone();
             let WorkerKey::Issued { key } = &self.machine().worker_key else {
                 return Err(anyhow!(
@@ -1204,15 +1205,28 @@ impl Operator {
                 && request.sha256 == pin.sha256,
             "saved activation does not match the recorded restore pin and machine"
         );
-        let confirmed = self.machine().activation == Activation::Confirmed;
-        if !confirmed {
+        if phase != Activation::Confirmed {
             ensure!(
                 &request.pause_id == self.state.maintenance.pause_id()?,
                 "saved activation does not match the recorded pause"
             );
         }
-        self.edge().activate(request)?;
-        if confirmed {
+        if phase == Activation::Unrequested {
+            self.edge().activate(request)?;
+        } else {
+            match self.edge().activation_status(request)? {
+                ActivationStatus::Committed => (),
+                ActivationStatus::Paused if phase == Activation::Pending => {
+                    self.edge().activate(request)?
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "Worker status did not confirm the saved activation"
+                    ));
+                }
+            }
+        }
+        if phase == Activation::Confirmed {
             return Ok(());
         }
         self.state.machine.activation = Activation::Confirmed;

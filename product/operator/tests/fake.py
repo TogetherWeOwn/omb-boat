@@ -358,24 +358,42 @@ def curl():
                 pause_id = "INVALID" if state.get("invalidPauseId") else state["pauseId"]
                 reply({"paused": True, "pauseId": pause_id})
         elif url.path == "/_omb/status":
-            reply({"paused": bool(state.get("paused"))})
+            paused = bool(state.get("paused"))
+            receipt = state.get("acceptedActivation")
+            if (paused or not receipt or receipt["boatMachineId"] != state.get("workerMachine")
+                    or receipt["boatMachineId"] != state.get("boundMachine")):
+                receipt = None
+            result = {
+                "paused": paused,
+                "generation": state.get("statusGeneration", state.get("head", {}).get("generation", 0)),
+            }
+            if not state.get("omitStatusReceipt"):
+                result["lastActivation"] = state.get("statusReceipt", receipt)
+            if not state.get("omitStatusBoatMachineId"):
+                result["boatMachineId"] = state.get("statusBoatMachineId", state.get("boundMachine", state.get("workerMachine")))
+            reply(result)
         elif url.path == "/_omb/activate":
             body = json.loads(json.loads(dict(config)["data-binary"]))
             target = body["boatMachineId"]
+            if state.get("dropActivationRequest"):
+                die()
             if target != state["workerMachine"]:
                 status = 409
-                reply({"paused": True})
+                reply({"paused": state["paused"]})
+            elif any(body[k] != state["head"][k] for k in ("generation", "sha256")):
+                status = 503
+                reply({"paused": state["paused"]})
             elif not state["paused"] and body == state.get("acceptedActivation"):
                 reply({"paused": False, "boatMachineId": target})
             elif (not state["paused"]
                   or ((not state.get("allowMissingPauseId") or "pauseId" in body)
-                      and body.get("pauseId") != state.get("pauseId"))
-                  or any(body[k] != state["head"][k] for k in ("generation", "sha256"))):
-                status = 409
+                      and body.get("pauseId") != state.get("pauseId"))):
+                status = 503
                 reply({"paused": state["paused"]})
             else:
                 assert all(m["state"] != "ready" for m in state["machines"] if m["id"] != target)
                 state["paused"] = False
+                state["boundMachine"] = target
                 state["acceptedActivation"] = body
                 save(state)
                 log("worker:activated")

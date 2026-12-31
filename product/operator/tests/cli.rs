@@ -710,7 +710,7 @@ fn lost_restore_reply_reconciles_the_verified_stage_before_publication() {
 }
 
 #[test]
-fn lost_activation_reply_replays_the_same_intent_after_worker_progress() {
+fn lost_activation_reply_reconciles_the_receipt_after_worker_progress() {
     let lab = Lab::new();
     lab.start_fixture();
     let first = lab.snapshot(1, None, "synthetic-write");
@@ -730,9 +730,66 @@ fn lost_activation_reply_replays_the_same_intent_after_worker_progress() {
     });
     lab.snapshot(2, Some(&first), "worker-advanced");
     lab.ok(&export);
+    assert_eq!(lab.settings()["machine"]["activation"], "pending");
+
+    let committed = lab.provider();
+    let receipt = &committed["acceptedActivation"];
+    for (field, wrong) in [
+        ("boatMachineId", json!("bx_other")),
+        ("pauseId", json!("f0000000000000000000000000000001")),
+        ("generation", json!(2)),
+        ("sha256", json!("a".repeat(64))),
+    ] {
+        let mut mismatched = receipt.clone();
+        mismatched[field] = wrong;
+        lab.provider_change(|p| p["statusReceipt"] = mismatched);
+        lab.fails(&activate, "status did not confirm the saved activation");
+        assert_eq!(lab.settings()["machine"]["activation"], "pending");
+        lab.set_provider(&committed);
+    }
+    for (field, wrong) in [
+        ("omitStatusReceipt", json!(true)),
+        ("statusReceipt", Value::Null),
+        ("statusGeneration", json!(0)),
+        ("omitStatusBoatMachineId", json!(true)),
+        ("statusBoatMachineId", Value::Null),
+        ("statusBoatMachineId", json!("bx_other")),
+    ] {
+        lab.provider_change(|p| p[field] = wrong);
+        lab.fails(&activate, "status did not confirm the saved activation");
+        assert_eq!(lab.settings()["machine"]["activation"], "pending");
+        lab.set_provider(&committed);
+    }
+
     lab.ok(&activate);
     lab.ok(&activate);
-    assert_eq!(lab.count("https:/_omb/activate"), 3);
+    assert_eq!(lab.settings()["machine"]["activation"], "confirmed");
+    assert_eq!(lab.count("https:/_omb/activate"), 1);
+    assert_eq!(lab.count("worker:activated"), 1);
+}
+
+#[test]
+fn pending_activation_can_retry_while_the_original_pause_is_current() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    lab.ok(&lab.install_args("recover"));
+    lab.ok(&["start"]);
+    lab.issue();
+
+    let activate = ["activate", "--vault", lab.vault()];
+    lab.provider_change(|p| p["dropActivationRequest"] = json!(true));
+    lab.fails(&activate, "private HTTPS request failed");
+    assert_eq!(lab.provider()["paused"], true);
+    assert_eq!(lab.settings()["machine"]["activation"], "pending");
+
+    lab.provider_change(|p| p["dropActivationRequest"] = json!(false));
+    lab.ok(&activate);
+    assert_eq!(lab.settings()["machine"]["activation"], "confirmed");
+    assert_eq!(lab.count("https:/_omb/activate"), 2);
+    assert_eq!(lab.count("https:/_omb/pause"), 1);
     assert_eq!(lab.count("worker:activated"), 1);
 }
 
@@ -766,10 +823,12 @@ fn delayed_activation_cannot_clear_a_newer_pause() {
         p["paused"] = json!(true);
         p["pauseRevision"] = json!(2);
         p["pauseId"] = json!("00000000000000000000000000000002");
+        p["statusReceipt"] = p["acceptedActivation"].clone();
         p["lostActivationReply"] = json!(false);
     });
-    lab.fails(&activate, "HTTP 409");
+    lab.fails(&activate, "HTTP 503");
     assert_eq!(lab.provider()["paused"], true);
+    assert_eq!(lab.settings()["machine"]["activation"], "pending");
     assert_eq!(lab.count("worker:activated"), 1);
     lab.fails(&["pause"], "activation is unresolved");
     assert_eq!(lab.count("https:/_omb/pause"), 1);
@@ -787,8 +846,9 @@ fn delayed_activation_cannot_clear_a_newer_pause() {
         p["pauseRevision"] = json!(4);
         p["pauseId"] = json!("00000000000000000000000000000004");
     });
-    lab.fails(&activate, "HTTP 409");
+    lab.fails(&activate, "status did not confirm the saved activation");
     assert_eq!(lab.provider()["paused"], true);
+    assert_eq!(lab.count("https:/_omb/activate"), 3);
     assert_eq!(lab.count("worker:activated"), 2);
 }
 
