@@ -2,7 +2,49 @@
 
 This personal experiment asks whether one bookmark can wake an unmodified OpenMausBot home on Boat. A scheduled routine should run even if nobody opens the page.
 
-This repository contains the experiment plan. It has no running service. Use disposable data only.
+The [handoff](docs/t3-handoff.md) records the first pilot and the remaining work. The
+[decision log](docs/progress.tsv) tracks milestones, review evidence, and blockers.
+Use disposable data for the pilot.
+
+## Integrated pilot status
+
+The Rust [Worker](product/edge/README.md), [Home adapter](product/home/README.md),
+[private runtime](product/runtime/README.md), [backup and restore tools](product/vault/README.md),
+[operator CLI](product/operator/README.md), and [acceptance suite](product/acceptance/README.md)
+are on main.
+
+On December 31, 2026, the pilot completed a normal stop at **05:08:52 UTC**.
+The generation 1 export verified in external storage, and an isolated restore
+recovered **345 files**. A cold visit received HTTP 202 at **05:19:01.980 UTC**.
+Two sessions opened. The earlier exercise detected the starter before
+attempting any routine write.
+
+An isolated Chrome session submitted the owner form with an opaque origin
+under the page's referrer policy and received HTTP 403. With the owner form
+policy changed to same-origin, the same browser returned HTTP 303 on sign-in.
+Two tabs loaded the app, reused the secure cookies and stock owner session,
+read both APIs, and each received a WebSocket frame. See the [browser fix](https://github.com/TogetherWeOwn/omb-boat/pull/22).
+
+At **05:39:56.778 UTC**, the pilot received HTTP 200 on resume, but the
+Worker missed the acknowledgement count. The runner verified that it stopped
+before creating a routine. [PR #23](https://github.com/TogetherWeOwn/omb-boat/pull/23)
+fixed the count by confirming the same ready machine and live expiry on a fresh
+read and recording the confirmation once. At **05:53:49.637 UTC**, two cold
+clients recorded one confirmed resume period with HTTP 200 and opened two sessions.
+
+From **06:04:40.270 to 06:04:48.013 UTC**, the pilot completed a normal stop.
+It committed generation 4 with a **108,212-byte** incremental archive. An
+isolated restore of the external backup recovered **349 files**. The routine
+was still pending, with an alarm set for **06:14:53.817 UTC**, exactly seven
+minutes before the routine was due.
+
+[PR #24](https://github.com/TogetherWeOwn/omb-boat/pull/24) added in-place
+renewal of scoped Worker keys to the operator CLI.
+
+The [Boat pilot report](docs/boat-pilot.md) records the stock scheduler and
+fresh-machine recovery exercise. An unattended scheduled wake and recovery
+on a replacement machine still need live proof. The pilot remains on hold.
+Follow the [release verification and private handoff](docs/t3-handoff.md#release-and-prove-it).
 
 ## Language
 
@@ -38,3 +80,28 @@ Keep this repo limited to controller code, synthetic examples, and reproducible 
 From the repository root, run `scripts/test-check-probes` to exercise the CI script with two disposable offline Rust crates. This check also runs before the first experiment lands.
 
 Run `scripts/check-probes` to test the experiments. Each entry under `probes/` must be a separate crate directory with its own committed `Cargo.toml` and `Cargo.lock`. Each probe must be a package at its own workspace root. The checker uses jq to inspect Cargo metadata and tests every workspace member, including the root package regardless of workspace defaults. CI lists the directories it tests and fails if any test fails.
+
+### Product checks
+
+Put each Rust product crate under `product/<name>/`. Commit a `Cargo.toml` that
+declares the root package and a `Cargo.lock` owned by that workspace. The
+Cloudflare Worker crate goes in `product/edge/`.
+
+The **Rust product** workflow runs on pull requests and pushes to main. It
+lists each crate, checks formatting, runs locked workspace tests, and runs
+Clippy on all native targets with warnings treated as errors. It also builds
+the edge workspace for `wasm32-unknown-unknown` when the edge crate exists.
+The workflow uses Node 24 and the matching wasm-bindgen CLI to build the
+Worker module and run the edge tests on workerd. Run `scripts/check-edge-runtime`
+to run the same suite locally with those tools installed.
+
+To run the same checks, install Git, jq, and the Rust components below. The
+first script uses temporary offline crates and covers empty discovery, invalid
+files, and Rust check failures. It also runs before the first product crate lands.
+
+```sh
+rustup component add rustfmt clippy
+rustup target add wasm32-unknown-unknown
+scripts/test-check-product
+scripts/check-product
+```

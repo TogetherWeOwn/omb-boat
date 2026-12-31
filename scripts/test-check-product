@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/scripts"
+cp scripts/check-product "$scratch/scripts/"
+check="$scratch/scripts/check-product"
+cd "$scratch"
+git init -q
+export CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR="$scratch/target"
+
+expect_failure() {
+    if "$check" >output 2>&1 || ! grep -F -- "$1" output; then
+        echo "Expected product CI to fail with $1" >&2
+        cat output >&2
+        exit 1
+    fi
+}
+
+expect_success() {
+    if ! "$check" >output 2>&1 || ! grep -Fx -- "$1" output; then
+        cat output >&2
+        exit 1
+    fi
+}
+
+manifest() {
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$1"
+}
+
+expect_success 'Ran checks for 0 product crates'
+mkdir product
+expect_success 'Ran checks for 0 product crates'
+crate='product/.first crate'
+mkdir -p "$crate/src"
+printf '#[test]\nfn works() {}\n' >"$crate/src/lib.rs"
+expect_failure "Expected a nonempty regular file at $crate/Cargo.toml"
+touch "$crate/Cargo.toml"
+expect_failure "Expected a nonempty regular file at $crate/Cargo.toml"
+manifest first >"$crate/Cargo.toml"
+git add -- "$crate/Cargo.toml"
+expect_failure "Expected a nonempty regular file at $crate/Cargo.lock"
+touch "$crate/Cargo.lock"
+expect_failure "Expected a nonempty regular file at $crate/Cargo.lock"
+cargo generate-lockfile --manifest-path "$crate/Cargo.toml"
+git rm --cached -q -- "$crate/Cargo.toml"
+expect_failure "Track $crate/Cargo.toml in Git"
+git add -- "$crate/Cargo.toml"
+expect_failure "Track $crate/Cargo.lock in Git"
+git add -- "$crate/Cargo.lock"
+
+echo '[invalid' >"$crate/Cargo.toml"
+expect_failure "Expected $crate to own its workspace and declare a package"
+manifest first >"$crate/Cargo.toml"
+echo 'invalid lockfile' >"$crate/Cargo.lock"
+expect_failure 'failed to parse lock file'
+rm -- "$crate/Cargo.lock"
+cargo generate-lockfile --manifest-path "$crate/Cargo.toml"
+sed -i 's/version = "0.1.0"/version = "0.2.0"/' "$crate/Cargo.toml"
+expect_failure '--locked'
+manifest first >"$crate/Cargo.toml"
+
+mkdir -p "$crate/helper/src"
+manifest helper >"$crate/helper/Cargo.toml"
+printf 'pub fn works() {}\n' >"$crate/helper/src/lib.rs"
+cat >>"$crate/Cargo.toml" <<'TOML'
+[workspace]
+members = ["helper"]
+default-members = ["helper"]
+TOML
+cargo generate-lockfile --manifest-path "$crate/Cargo.toml"
+
+edge=product/edge
+mkdir -p "$edge/src"
+manifest edge >"$edge/Cargo.toml"
+printf '[lib]\ncrate-type = ["cdylib"]\n' >>"$edge/Cargo.toml"
+printf 'pub fn works() {}\n' >"$edge/src/lib.rs"
+cargo generate-lockfile --manifest-path "$edge/Cargo.toml"
+git add -- "$edge/Cargo.toml" "$edge/Cargo.lock"
+
+cat >"$crate/src/lib.rs" <<'RUST'
+#[test]
+fn broken() {
+    panic!("root product test failed");
+}
+RUST
+expect_failure 'root product test failed'
+grep -Fx 'Checking product/edge' output
+
+printf 'pub fn spacing( ){}\n' >"$crate/src/lib.rs"
+expect_failure 'Diff in '
+cat >"$crate/src/lib.rs" <<'RUST'
+pub fn answer() -> u32 {
+    let answer = 42;
+    answer
+}
+RUST
+expect_failure 'returning the result of a `let` binding'
+printf '#[test]\nfn works() {}\n' >"$crate/src/lib.rs"
+
+cat >"$edge/src/lib.rs" <<'RUST'
+#[cfg(target_arch = "wasm32")]
+compile_error!("edge fails to compile for Wasm");
+RUST
+expect_failure 'edge fails to compile for Wasm'
+printf 'pub fn works() {}\n' >"$edge/src/lib.rs"
+expect_success 'Ran checks for 2 product crates'
+test -s "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/edge.wasm"
+
+printf '[workspace]\nmembers = ["product/edge"]\nexclude = ["%s"]\n' "$crate" >Cargo.toml
+cargo generate-lockfile
+expect_failure 'Expected product/edge to own its workspace'
