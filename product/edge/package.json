@@ -3,5 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": { "test": "node --test test/*.mjs" },
-  "devDependencies": { "miniflare": "5.20261217.1" }
+  "devDependencies": { "miniflare": "5.20261217.1" },
+  "overrides": { "miniflare": { "ws": "8.23.4" } }
 }
