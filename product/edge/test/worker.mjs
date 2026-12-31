@@ -240,7 +240,6 @@ for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TT
       [{team:null},{teamRole:"owner"}],
       [{team:null},{teamRole:""}],
       [{team:null},{teamRole:42}],
-      [{team:null},{hasSeatPlan:true}],
       [{team:null},{linearSeats:1}],
       [{team:null},{nextSeat:{}}],
       [{team:null,teamRole:"member"},{}],
@@ -257,7 +256,7 @@ for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TT
       assert.ok(received.every(c=>c.path.startsWith("/api/v1/")))
     }
     delete sandbox.teamRole
-    lab.capacity={...limits(),hasSeatPlan:false,linearSeats:0,nextSeat:null}
+    lab.capacity={...limits(),hasSeatPlan:true,linearSeats:0,nextSeat:null}
     const result=await lab.visit("/app")
     const mutations=lab.calls.filter(c=>c.method!=="GET")
     assert.equal(mutations.length,1)
@@ -266,6 +265,16 @@ for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TT
     assert.equal(result.status,state==="archived"?503:200)
   })
 }
+
+test("completed stopped snapshot resumes once with personal seat-plan limits",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  Object.assign(lab.machine,{state:"stopped",stop:{status:"completed"},archiveAfter:null,access:"owner"})
+  lab.capacity.hasSeatPlan=true
+  await lab.visit("/app")
+  await lab.visit("/app")
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+})
 
 test("no control or app traffic before authentication or on invalid origins",async t=>{
   const lab=await fixture(t)

@@ -59,8 +59,15 @@ publish the port token in a link.
 Every cold check verifies the sandbox ID, subdomain, size, state and TTL.
 [Boat bills an existing sandbox to its own wallet](https://docs.boat.dev/organizations/active-wallet).
 Both resume and TTL extension require an explicit null `sandbox.team`.
-A team ID, organization visibility or non-owner access disqualifies it.
-The limits response must independently describe the personal wallet.
+A team ID, team role, organization visibility or non-owner access
+disqualifies it. The [limits response](https://docs.boat.dev/api/reference/account/get-boat-limits)
+must independently describe the personal wallet. A team role alone
+blocks both writes, as do an organization seat offer or positive
+linearSeats. Personal wallets can also have hasSeatPlan enabled.
+The [sandbox endpoint](https://docs.boat.dev/api/reference/sandboxes/get-sandbox)
+uses archived for a stopped snapshot. The Worker also recognizes
+stopped with a completed stop, owner access and no active TTL. Both
+require a retained snapshot and a valid stop timestamp.
 A resume requires a restorable archive, fresh personal wallet limits,
 an available concurrent slot and start in every window, a zero next start
 charge, and enough included time for the 15-minute TTL plus one minute.

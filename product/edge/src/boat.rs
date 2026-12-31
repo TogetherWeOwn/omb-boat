@@ -28,6 +28,7 @@ struct Sandbox {
     id: String,
     team: serde_json::Value,
     team_id: Option<String>,
+    team_role: Option<String>,
     access: Option<String>,
     visibility: Option<String>,
     subdomain: String,
@@ -54,6 +55,7 @@ pub fn inspect(body: &[u8], id: &str, origin: &str) -> Option<Machine> {
         || s.id != id
         || !s.team.is_null()
         || s.team_id.is_some()
+        || s.team_role.is_some()
         || s.access.as_deref().is_some_and(|access| access != "owner")
         || s.visibility.is_some()
         || origin != format!("https://{}-8787.on.boat.dev", s.subdomain)
@@ -64,15 +66,22 @@ pub fn inspect(body: &[u8], id: &str, origin: &str) -> Option<Machine> {
     {
         return None;
     }
-    match s.stop.as_ref().map(|op| op.status.as_str()) {
+    let stop = s.stop.as_ref().map(|op| op.status.as_str());
+    match stop {
         Some("pending" | "failing") => return Some(Machine::Stopping),
         Some("completed" | "failed" | "superseded") | None => (),
         _ => return None,
     }
-    match s.state.as_str() {
-        "archived" if s.snapshot_available => Some(Machine::Off {
+    let completed = s.state == "stopped"
+        && stop == Some("completed")
+        && s.access.as_deref() == Some("owner")
+        && s.archive_after.is_none();
+    if s.snapshot_available && (s.state == "archived" || completed) {
+        return Some(Machine::Off {
             stopped_at: millis(s.stopped_at.as_deref()?)?,
-        }),
+        });
+    }
+    match s.state.as_str() {
         "archiving" => Some(Machine::Stopping),
         "provisioning" | "provisioned" | "init" | "cloning" => Some(Machine::Starting),
         "ready" | "idle" | "running" => Some(Machine::Ready {
@@ -90,7 +99,10 @@ struct Limits {
     active_sandboxes: u32,
     max_active_sandboxes: u32,
     team_id: Option<String>,
+    team_role: Option<String>,
     team: Option<serde_json::Value>,
+    linear_seats: Option<u32>,
+    next_seat: Option<serde_json::Value>,
     keep_going: Option<KeepGoing>,
     plan_included: Plan,
     next_start_dollars: Option<f64>,
@@ -129,6 +141,9 @@ pub fn included(body: &[u8], now: i64, resume: bool) -> bool {
     let plan = l.plan_included;
     l.ok && l.team_id.is_none()
         && l.team.is_none()
+        && l.team_role.is_none()
+        && l.linear_seats.unwrap_or(0) == 0
+        && l.next_seat.is_none()
         && !l.keep_going.is_some_and(|v| v.enabled)
         && plan.vm_hours_remaining * 3600.0 >= (TTL_SECONDS + 60) as f64
         && millis(&plan.period_end)
@@ -154,6 +169,16 @@ mod tests {
         "nextStartDollars":0,"starts":{"minute":{"remaining":1},"hour":{"remaining":1},"day":{"remaining":1}}});
         let allowed = |v: &serde_json::Value| included(v.to_string().as_bytes(), 0, true);
         assert!(allowed(&limits));
+        for has_seat_plan in [true, false] {
+            let mut personal = limits.clone();
+            personal["hasSeatPlan"] = json!(has_seat_plan);
+            for resume in [true, false] {
+                assert!(included(personal.to_string().as_bytes(), 0, resume));
+                personal["teamRole"] = json!("owner");
+                assert!(!included(personal.to_string().as_bytes(), 0, resume));
+                personal.as_object_mut().unwrap().remove("teamRole");
+            }
+        }
         let mut paid = limits.clone();
         paid["keepGoing"] = json!({"enabled":true});
         assert!(!allowed(&paid));
@@ -202,12 +227,45 @@ mod tests {
         assert_eq!(observe(&info), Some(Machine::Ready { expires: 600000 }));
         for (field, value) in [
             ("teamId", "team"),
+            ("teamRole", "owner"),
             ("access", "view"),
             ("visibility", "private"),
         ] {
             let mut denied = info.clone();
             denied["sandbox"][field] = json!(value);
             assert_eq!(observe(&denied), None);
+        }
+    }
+
+    #[test]
+    fn stopped_requires_a_completed_personal_snapshot() {
+        let info = json!({"ok":true,"sandbox":{"id":"fixture","team":null,"access":"owner",
+            "subdomain":"test","type":"default","billingMultiplier":1,"state":"stopped",
+            "snapshotAvailable":true,"stoppedAt":"1970-01-01T00:01:00Z","archiveAfter":null,
+            "stop":{"status":"completed"}}});
+        let observe = |v: &serde_json::Value| {
+            inspect(
+                v.to_string().as_bytes(),
+                "fixture",
+                "https://test-8787.on.boat.dev",
+            )
+        };
+        assert_eq!(observe(&info), Some(Machine::Off { stopped_at: 60000 }));
+        for (field, value) in [
+            ("state", json!("unknown")),
+            ("stop", json!(null)),
+            ("stop", json!({"status":"failed"})),
+            ("stop", json!({"status":"superseded"})),
+            ("snapshotAvailable", json!(false)),
+            ("stoppedAt", json!(null)),
+            ("archiveAfter", json!("1970-01-01T00:01:00Z")),
+            ("access", json!(null)),
+            ("team", json!({"id":"team"})),
+            ("dataExpiredAt", json!("1970-01-01T00:01:00Z")),
+        ] {
+            let mut invalid = info.clone();
+            invalid["sandbox"][field] = value;
+            assert_eq!(observe(&invalid), None, "{field}");
         }
     }
 
