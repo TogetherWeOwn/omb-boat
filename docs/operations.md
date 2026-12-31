@@ -29,7 +29,7 @@ verified backup chain.
   `--org personal --no-update` and uses the CLI's existing sign-in. Keep owner
   access available privately for scoped key issuance and retirement.
   [Official Boat CLI](https://docs.boat.dev/cli-reference)
-- Use the intended personal Boat wallet. Check `boat limits` in that scope,
+- Use the intended personal Boat wallet. Check `boat limits --all` in that scope,
   your current reservations and the sandbox list before any start. For the
   included-only run, configure extra starts to fail and keep paid continuation
   disabled under your approved account settings. Keep disk retention and
@@ -101,7 +101,7 @@ Check the personal wallet and existing Home reservations privately before
 starting.
 
 ```sh
-"$boat_cli" --org personal --no-update limits
+"$boat_cli" --org personal --no-update limits --all
 "$boat_cli" --org personal --no-update data-retention status
 "$boat_cli" --org personal --no-update list --all \
   --label project=omb-boat --label task=personal-home
@@ -227,12 +227,11 @@ normal resume and sleep.
 [Wrangler deploy](https://developers.cloudflare.com/workers/wrangler/commands/workers/#deploy)
 [Deploying a secrets file](https://developers.cloudflare.com/workers/configuration/secrets/#upload-secrets-alongside-code)
 
-For the browser login check, use a candidate containing the owner-form
-fix in PR #22. The original form's `no-referrer` policy can cause Chrome
-to send an opaque `Origin` and receive HTTP 403. The candidate sets
-`Referrer-Policy: same-origin` on the owner form and keeps the exact
-same-origin POST check. Missing, null and other origins are still refused.
-It is a candidate fix beyond the main revision recorded below.
+The owner-form fix from PR #22 is on main. The original form's
+`no-referrer` policy could cause Chrome to send an opaque `Origin` and
+receive HTTP 403. The current Worker sets `Referrer-Policy: same-origin`
+on the owner form and keeps the exact same-origin POST check. Missing,
+null and other origins are still refused.
 
 ## Sleep, alarms and independent backups
 
@@ -267,6 +266,16 @@ needed for recovery. An older copy of operator storage can miss newer pins.
 Retain older known-good receipts and their chains. Only writes captured in
 the selected verified generation are recoverable from that generation.
 
+Before a planned pause you intend to reverse, export and independently
+verify the current committed pin. On a new Home, wait for the first
+backup. A fresh Worker can
+acknowledge a pause at generation zero, when there is no backup head.
+Activation requires a committed pin, so the operator has no supported
+way to reopen that bookmark from a generation-zero pause. If an
+emergency requires pausing before the first backup, apply the hold and
+record that limitation. Preserve the Worker namespace, machine and
+operator journal for recovery.
+
 The reviewed edge caps each encrypted generation at 32 MiB. It reserves
 under 800 million bytes of SQLite storage and up to 16,384 archive chunk
 writes per UTC day, including attempted transfers. It keeps committed
@@ -282,6 +291,40 @@ For a planned replacement, finish app writes and let the normal signed
 sleep flow capture them. Verify the resulting external pin and keep clients
 off the bookmark through cutover. For an unexpected loss, start with the
 last available verified generation and account for writes it missed.
+
+### Verify replacement prerequisites before fencing
+
+Check the approved personal Boat profile for the replacement while the
+old writer and its scoped key are still available. Confirm that the
+profile can provision the owned default sandbox with snapshots and
+retention, included capacity, the required private networking, Docker,
+and sufficient disk space for staging and publication. Use the same
+image, runtime user, sudo policy and filesystem layout in an approved
+disposable recovery rehearsal. `op recover` provisions the real
+replacement after fencing. Before fencing, confirm with Boat that the
+profile for the next machine provides the permissions and tools exercised
+in the rehearsal. Recheck them on the actual replacement before startup.
+
+- Confirm the runtime user can run the exact noninteractive `sudo -n`
+  operations recovery needs. These include root-owned staging and
+  copying with `install`, path and inode checks with `test` and
+  `stat`, `sha256sum`, execution of the root-staged trusted
+  `omb-vault restore`, `sync -f`, and the final `mv`. Exercise a
+  disposable encrypted restore with numeric ownership in the rehearsal.
+  Successful `sudo -n setcap` during install only proves that one command
+  is permitted.
+- Verify GNU `mv --no-copy --no-clobber -T` works under that sudo policy
+  on the target filesystem. Coreutils 9.4 supported it in the pilot.
+  Check the effective binary on each replacement. The publication
+  rehearsal must move the staged tree to an absent sibling on the
+  same filesystem and preserve its device and inode. Vault also needs
+  Linux `openat2` and atomic no-replace rename support.
+
+If these prerequisites are unconfirmed, stop before retiring the old
+key or fencing the writer. Keep existing provider and sudo protections
+in place while resolving the gap.
+
+### Fence and restore
 
 1. Run `op pause`. On HTTP 409, let in-flight control drain and retry.
    The operator saves the returned `pauseId` in its private journal.
@@ -316,8 +359,8 @@ last available verified generation and account for writes it missed.
    Worker**. Run `op activate --vault "$vault_bin"`. Activation requires
    the latest acknowledged pause ID, exact pinned generation and SHA-256,
    and deployed replacement Boat ID. Confirm authenticated access at the
-   old bookmark, read back a known restored
-   write, and verify a new durable write and the resumed sleep/wake schedule.
+   old bookmark and read back a known restored write. Complete the
+   [post-replacement durability and scheduled wake checks](#post-replacement-durability-and-scheduled-wake).
    Record the last acknowledged write and the actual loss window.
 
 If a pause reply is lost and the Worker still reports paused, repeat
@@ -341,8 +384,9 @@ Committed activation switches the reported ID.
 ## Change credentials, update or roll back
 
 Record exact code revisions, version output, the current verified pin,
-active machine and current binding-file reference privately. Pause and drain
-the Worker for a lifecycle change. Keep the bookmark and namespace stable
+active machine and current binding-file reference privately. For a planned
+lifecycle change, verify the committed pin before pausing and draining
+the Worker. Keep the bookmark and namespace stable
 and use the current machine's complete bindings when deploying compatible
 Worker code. Check compatibility with the newest stored archive format and
 operator state. A deployment keeps omitted Cloudflare secrets. Supply the
@@ -394,7 +438,7 @@ before reopening access.
 | No alarm, missed wake or rejected stop | Compare the alarm and UTC clock with the final consent deadline, the Worker's stored state and provider wake and stop receipts. A null deadline has no scheduled workload wake. Check account limits and any paused state, then let the control loop reconcile. Keep the release hold if the unattended workload has no persisted receipt. |
 | Archive too large, interrupted transfer, or restore reply lost | Keep earlier pins, ciphertext, private staging and the journal. Retry an export in the same operator directory. Retry a lost restore or publication reply with the same journal and binaries. The operator can reconcile a completed tree against the recorded staging identity and final device and inode. Keep the target offline until that readback succeeds. |
 | Worker rejects a key or the port | Check the exact current bindings, expiry, scoped key rights and the issued private-port cookie. The Boat cookie alone is expected to reach the runtime and still receive 401 without the runtime credential. For a lost key-creation reply, an owner can inspect the exact key name and retire a confirmed orphan before reissuing. Never substitute an account-wide key. |
-| Owner form loads, but submitting it returns 403 | Check the Worker revision and the owner's actual bookmark origin. On the candidate with the form fix, the login page sends `Referrer-Policy: same-origin` and a successful same-origin POST returns 303. An HTTP script with an explicit Origin header does not prove that the browser form works. |
+| Owner form loads, but submitting it returns 403 | Check the Worker revision and the owner's actual bookmark origin. With the merged form fix, the login page sends `Referrer-Policy: same-origin` and a successful same-origin POST returns 303. An HTTP script with an explicit Origin header does not exercise browser form behavior. |
 
 ## Release checks
 
@@ -480,14 +524,43 @@ insufficient evidence for reuse. `INCOMPLETE` leaves acceptance unproven.
 Separately test browser login and WebSocket traffic, active-work sleep
 refusal, delayed alarms, and the recovery loss window.
 
-**Integration checks.** Read authenticated `GET /_omb/status` before and
+### Post-replacement durability and scheduled wake
+
+`omb-acceptance recovery` immediately reads back its new disabled routine.
+For durability evidence, record that write's identity and acknowledgement
+on the replacement. Let the signed sleep flow commit a subsequent backup,
+then export and verify the newer pin off Boat. Use a disposable Vault
+restore to confirm the write is in the backup. Read it again through the
+bookmark after the replacement resumes.
+
+Collect separate scheduled-wake evidence on that same disposable
+replacement. After `recovery` finishes, schedule one approved synthetic
+native routine with no external effects. Verify the alarm from the final
+signed consent and a normal stop with its independent Boat receipt.
+Leave the bookmark untouched through the wake. Check the exact replacement
+ID, one new Boat period aligned with the alarm, and the Worker's dispatch
+and acceptance counters. After the routine is due, confirm its persisted
+effect predates the first app read and that the earlier recovery write
+still matches. Record the backup and later readback alongside the wake
+evidence before marking replacement verification complete.
+
+### Interpret wake evidence
+
+Read authenticated `GET /_omb/status` before and
 after cutover. Check the exact `boatMachineId` and the saved activation
 receipt. For wakes, the Worker records dispatch separately from acceptance.
 It records `lastResumeHttpStatus` when headers arrive and increments
-`resumeAccepted` only for HTTP 202. A null status means no HTTP status
-was recorded for the last dispatch or no dispatch was made. A lost
-response can leave a provider start uncounted. Reconcile with Boat periods
-before retrying. Keep the acceptance check and private evidence intact.
+`resumeAccepted` only for HTTP 202 on current main. That response
+acknowledges a resume request. Confirm the exact sandbox enters a new Boat
+period and reaches authenticated Home readiness. If Boat returns HTTP 200
+for a quick resume, separately confirm the exact sandbox is `ready`,
+`running` or `idle` with an active TTL and no pending stop. Corroborate
+that with a new Boat period. The current Worker does not
+count HTTP 200 as an acceptance, so a ready sandbox and period can still
+leave the current acceptance drill incomplete. A null status means no
+HTTP status was recorded for the last dispatch or no dispatch was made.
+Reconcile with Boat before retrying and keep both sources of evidence.
+[Boat resume reference](https://docs.boat.dev/snapshots/resume-and-fork)
 
 **Observed scope.** The operator installed a separate disposable Home and
 imported Boat's scoped UUID key. Cloudflare later triggered a normal
@@ -516,7 +589,7 @@ unattended routine and replacement restore. [Redacted pilot record](https://gith
 
 | Reference | Revision | Source |
 | --- | --- | --- |
-| `origin/main` | `436defe` | Merged Worker, Home adapter, runtime, Vault, operator and acceptance CLI |
+| `origin/main` | `5d360e2a` | Integrated Worker with owner-form fix, Home adapter, runtime, Vault, operator and acceptance CLI |
 | PR #16 merged head | `7171d1fa` | `product/acceptance` |
-| PR #22 candidate | `d3dda0ab` | `product/edge/worker.mjs` |
+| PR #22 merged on main | `18f6788` | `product/edge/worker.mjs` |
 | `origin/docs/operational-evidence` | `3f242e0` | Redacted `docs/boat-pilot.md` |
