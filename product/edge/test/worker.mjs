@@ -1716,6 +1716,51 @@ test("Devices keeps the HTTPS computer link and renders the native phone QR from
   assert.equal((await offer()).bookmarkQr,undefined)
 })
 
+test("Devices extends compressed and decoded bookmark shells without changing other pages",async t=>{
+  const {gzipSync,gunzipSync}=await import("node:zlib")
+  const lab=await phoneFixture(t)
+  const stock=lab.phone
+  const html="<!doctype html><html><head><title>Home</title></head><body>"+"home ".repeat(512)+"</body></html>"
+  let mode="gzip"
+  let validators
+  lab.phone=(req,path,body)=>{
+    if (path!=="/" && path!=="/other") return stock(req,path,body)
+    validators=["if-none-match","if-modified-since"].map(k=>req.headers.has(k))
+    const bytes=mode==="gzip" ? gzipSync(html) : Buffer.from(html)
+    return new Response(bytes,{encodeBody:"manual",headers:{
+      "content-type":"text/html; charset=utf-8","content-length":String(bytes.length),
+      "content-security-policy":"frame-ancestors 'none'","x-frame-options":"DENY",
+      etag:'W/"stock"',vary:"Accept-Encoding",
+      ...(mode==="plain"?{}:{"content-encoding":"gzip"}),
+    }})
+  }
+  for(const [site,path,encoding] of [[origin,"/","gzip"],[bookmark,"/other","gzip"],
+      [bookmark,"/","gzip"],[bookmark,"/","decoded"],[bookmark,"/","plain"]]){
+    mode=encoding
+    const login=await lab.send("/_omb/login",{method:"POST",body:"key="+key,
+      headers:{origin:site,"content-type":"application/x-www-form-urlencoded"},redirect:"manual"},site)
+    const cookie=login.headers.get("set-cookie").split(";")[0]+"; "+lab.session
+    const r=await lab.send(path,{headers:{cookie,"accept-encoding":"gzip","if-none-match":'W/"stock"',
+      "if-modified-since":"Fri, 01 Jan 2021 12:00:00 GMT"},redirect:"manual"},site)
+    assert.equal(r.status,200)
+    assert.equal(r.headers.get("content-security-policy"),"frame-ancestors 'none'")
+    assert.equal(r.headers.get("x-frame-options"),"DENY")
+    const raw=Buffer.from(await r.arrayBuffer())
+    const decoded=(raw[0]===31 && raw[1]===139 ? gunzipSync(raw) : raw).toString()
+    if (site===bookmark && path==="/") {
+      assert.deepEqual(validators,[false,false])
+      assert.equal(decoded.split("Create computer link").length,2,encoding)
+      assert.ok(decoded.includes("<title>Home</title>"))
+      assert.equal(r.headers.get("etag"),null)
+      assert.equal(r.headers.get("content-encoding"),null)
+    } else {
+      assert.deepEqual(validators,[true,true])
+      assert.equal(decoded,html)
+      assert.equal(r.headers.get("etag"),'W/"stock"')
+    }
+  }
+})
+
 if (process.env.OMB_EDGE_BROWSER_TEST==="1") {
   test("Devices browser pairs from the bookmark and scans the actual SVG",{timeout:60000},async t=>{
     const {deviceBrowser}=await import("./browser/devices.mjs")

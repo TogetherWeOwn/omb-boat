@@ -118,6 +118,12 @@ async function proxy(req, env, native = false, signal) {
   headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
   headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
   if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
+  // Home's own validators describe the original HTML, before the Devices
+  // adapter. A 304 would leave a previously cached browser without it.
+  if (url.origin===env.BOOKMARK_ORIGIN && url.pathname==="/" && req.method==="GET") {
+    headers.delete("if-none-match")
+    headers.delete("if-modified-since")
+  }
   const response = await fetch(env.BOAT_ORIGIN + url.pathname + url.search, {
     method:req.method, body:req.body, headers, redirect:"manual", cache:"no-store", signal,
   })
@@ -146,6 +152,23 @@ async function proxy(req, env, native = false, signal) {
 const invalidPair = () => Response.json({code:"pairing_code_wrong",error:"Open a fresh invitation in Home settings."},
   {status:401,headers:{"cache-control":"no-store"}})
 const utf8 = body => new TextDecoder("utf-8",{fatal:true}).decode(body)
+
+async function devicesShell(response) {
+  const headers=new Headers(response.headers)
+  let body=response.body
+  if (headers.has("content-encoding")) {
+    // Stock Home may gzip its proxied index. Fetch can also expose decoded
+    // bytes with the original header. Never decompress plain HTML twice.
+    const bytes=await bounded(body,1024*1024)
+    body=bytes[0]===0x1f && bytes[1]===0x8b
+      ? new Response(bytes).body.pipeThrough(new DecompressionStream("gzip"))
+      : bytes
+  }
+  for (const key of ["content-encoding","content-length","etag","last-modified"]) headers.delete(key)
+  return new HTMLRewriter().on("head",{element(head) {
+    head.prepend("<script>"+devices_script()+"</script>",{html:true})
+  }}).transform(new Response(body,{headers}))
+}
 
 // Read only small JSON replies involved in admission. Leave all other
 // responses, including the live event stream, on the streaming path.
@@ -196,9 +219,7 @@ async function visit(io, req) {
   if ((desktop || route===Route.Visit) && url.origin===io.env.BOOKMARK_ORIGIN &&
       path==="/" && req.method==="GET" && response.status===200 &&
       response.headers.get("content-type")?.split(";")[0]==="text/html") {
-    return new HTMLRewriter().on("head",{element(head) {
-      head.prepend("<script>"+devices_script()+"</script>",{html:true})
-    }}).transform(response)
+    return devicesShell(response)
   }
   if (req.method==="DELETE" && (response.ok || response.status===404) && /^\/api\/auth\/(pairing|sessions)\/[\w-]+$/.test(path)) {
     phone_revoke(io,path,"")
