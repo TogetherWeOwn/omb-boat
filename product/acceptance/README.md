@@ -2,9 +2,11 @@
 
 Use `omb-acceptance` on the operator's Linux machine after independent review
 of the integrated release. Prepare a dedicated, disposable stock personal Home
-with one default bot, no routines, and no model or external messaging credentials.
-Start with the exact Boat sandbox stopped after a completed normal stop. The
-stopped sandbox must have a snapshot. Keep the edge active with no alarm.
+with one default bot and no model or external messaging credentials. Its
+routine list can be empty or contain only the unmodified stock starter,
+`Keep an eye on my day`. The drill checks the starter's configuration and
+keeps it untouched. Start with the exact Boat sandbox stopped after a completed
+normal stop. The stopped sandbox must have a snapshot.
 Reserve included Boat capacity for the drill and keep other clients off the
 bookmark. Use an operator clock synchronized to UTC. The deployed edge must
 enforce zero-cost admission on each real resume.
@@ -94,8 +96,17 @@ off observation.
 On success the output begins `PASS exercise`. The private checkpoint contains
 the accepted pin and exact routine receipt. `INCOMPLETE` identifies where the
 drill lost or rejected evidence. Keep the private state for diagnosis. An
-interrupted exercise requires a new disposable target and empty state directory.
-This avoids repeating a routine write that may already have reached the app.
+interrupted exercise requires a new disposable target and empty state directory
+because a routine write may already have reached the app.
+
+A verified pre-write rejection is a separate case. Preserve the old directory
+and its output. The original `the synthetic Home already has routines` failure
+from the older drill, or an `exercise.prewrite-rejected` record from this
+version, identifies a baseline rejection before any acceptance routine POST.
+When the exact prior run and target are verified, a new exercise can start on
+that same disposable target after it returns to a fresh cold baseline with zero
+acceptance routines. Use a new empty state directory. A timeout, lost response,
+or unknown prior outcome cannot establish a pre-write rejection.
 
 ## Verify the controlled replacement
 
@@ -117,8 +128,9 @@ product/acceptance/target/release/omb-acceptance recovery /private/replacement.j
 The drill checks the replacement and the original pin before logging in.
 Recovery has its own fixed ten-minute window. A background alarm inside
 that window blocks recovery. The drill
-reads the exact restored receipt through the bookmark. It writes and reads
-back a new disabled routine on the replacement. If the write reply was lost,
+reads the exact restored receipt through the bookmark, including confirming the
+stock starter is still present in its original configuration if the exercise
+recorded one. It writes and reads back a new disabled routine on the replacement. If the write reply was lost,
 rerun the same command against that replacement. The drill can confirm the
 existing exact write by reading it. If the replacement has gone idle, wait
 for the operator to confirm it is ready again before retrying. An absent,

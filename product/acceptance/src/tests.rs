@@ -73,6 +73,7 @@ struct Fixtures {
 
 #[derive(Default)]
 struct Home {
+    background_routines: Vec<Value>,
     original: Option<Value>,
     fresh: Option<Value>,
     visits: u64,
@@ -442,7 +443,12 @@ impl Web for Fixtures {
                     old["scriptRun"] =
                         json!({"at":at,"outcome":"quiet","runs":runs,"state":marker});
                 }
-                let routines: Vec<_> = home.original.iter().chain(home.fresh.iter()).collect();
+                let routines: Vec<_> = home
+                    .background_routines
+                    .iter()
+                    .chain(home.original.iter())
+                    .chain(home.fresh.iter())
+                    .collect();
                 Ok(reply(200, json!({"routines":routines})))
             }
             _ => panic!("unexpected synthetic request"),
@@ -598,6 +604,108 @@ impl Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn stock_starter_fixture() -> Value {
+    json!({
+        "id": "stock-starter", "name": "Keep an eye on my day",
+        "botId": "bot", "prompt": crate::app::STOCK_STARTER_PROMPT,
+        "enabled": true, "target": "bot", "runOn": "maus",
+        "deliver": "brief", "access": "read-and-draft",
+        "durationMinutes": 30, "timeoutMinutes": 15, "attachments": [],
+        "checks": ["calendar", "mail", "runs"],
+        "schedule": {"type": "interval", "everyMinutes": 15, "anchorAt": EPOCH},
+        "createdAt": EPOCH - 900_000, "updatedAt": EPOCH - 900_000,
+        "checkedAt": EPOCH - 500, "nextRunAt": EPOCH,
+    })
+}
+
+#[test]
+fn exercises_and_recovers_with_the_unchanged_stock_starter() {
+    let dir = Temp::new();
+    let state = State::open(&dir.0).unwrap();
+    let io = Fixtures::new(Fault::None);
+    let primary = dir.config("bx_23456789");
+    let replacement = dir.config("bx_abcdefgh");
+    let starter = stock_starter_fixture();
+    io.inner.lock().unwrap().background_routines = vec![starter.clone()];
+    assert_eq!(exercise(&io, &primary, &state), Ok(()));
+    assert_eq!(
+        io.inner.lock().unwrap().background_routines,
+        vec![starter.clone()]
+    );
+    assert!(!dir.0.join("exercise.prewrite-rejected").exists());
+
+    io.replacement();
+    let mut modified = starter.clone();
+    modified["enabled"] = json!(false);
+    io.inner.lock().unwrap().background_routines = vec![modified];
+    assert!(recovery(&io, &replacement, &state).is_err());
+    assert_eq!(io.inner.lock().unwrap().posts, 1);
+
+    let mut advanced = starter;
+    advanced["checkedAt"] = json!(EPOCH + MINUTE);
+    advanced["nextRunAt"] = json!(EPOCH + 900_000);
+    io.inner.lock().unwrap().background_routines = vec![advanced.clone()];
+    assert_eq!(recovery(&io, &replacement, &state), Ok(()));
+    assert_eq!(recovery(&io, &replacement, &state), Ok(()));
+    let home = io.inner.lock().unwrap();
+    assert_eq!(home.posts, 2);
+    assert_eq!(home.background_routines, vec![advanced]);
+}
+
+#[test]
+fn refuses_nonstock_routines_before_any_acceptance_write() {
+    for (field, value) in [
+        ("/name", json!("an unrelated routine")),
+        ("/botId", json!("another bot")),
+        ("/enabled", json!(false)),
+        ("/schedule/everyMinutes", json!(16)),
+        ("/schedule/anchorAt", json!(EPOCH + 1)),
+        ("/updatedAt", json!(EPOCH)),
+        ("/checks", json!(["calendar"])),
+        ("/prompt", json!("customized instructions")),
+        ("/access", json!("full")),
+        ("/attachments", json!([{"id":"unexpected"}])),
+        ("/nextRunAt", Value::Null),
+    ] {
+        let dir = Temp::new();
+        let state = State::open(&dir.0).unwrap();
+        let primary = dir.config("bx_23456789");
+        let io = Fixtures::new(Fault::None);
+        let mut modified = stock_starter_fixture();
+        *modified.pointer_mut(field).unwrap() = value;
+        io.inner.lock().unwrap().background_routines = vec![modified];
+        assert_eq!(
+            exercise(&io, &primary, &state),
+            Err("unexpected or modified stock Home routines"),
+            "{field}"
+        );
+        assert_eq!(io.inner.lock().unwrap().posts, 0);
+        assert!(dir.0.join("exercise.prewrite-rejected").exists());
+        assert!(!dir.0.join("exercise.completed").exists());
+        assert!(exercise(&io, &primary, &state).is_err());
+    }
+}
+
+#[test]
+fn refuses_duplicate_starters_and_added_execution_options() {
+    let stock = stock_starter_fixture();
+    let duplicate = [stock.clone(), stock.clone()];
+    assert!(crate::app::stock_starter(&duplicate, "bot", &[]).is_err());
+    for (field, value) in [
+        ("script", json!({"code":"return 1"})),
+        ("runOnStartup", json!(true)),
+        ("accounts", json!({"gmail":"another-account"})),
+        ("botIds", json!(["bot", "other"])),
+    ] {
+        let mut modified = stock.clone();
+        modified[field] = value;
+        assert!(
+            crate::app::stock_starter(&[modified], "bot", &[]).is_err(),
+            "{field}"
+        );
     }
 }
 
@@ -826,6 +934,7 @@ fn lost_exercise_reply_cannot_replay_or_authorize_recovery() {
     assert!(exercise(&io, &primary, &state).is_err());
     assert_eq!(io.inner.lock().unwrap().posts, 1);
     assert!(!dir.0.join("exercise.completed").exists());
+    assert!(!dir.0.join("exercise.prewrite-rejected").exists());
 }
 
 #[test]

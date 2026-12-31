@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    app::{Bookmark, Http, Pin, Reply, Routine, Session, Status, Web, text},
+    app::{Bookmark, Http, Pin, Reply, Routine, Session, Status, Web, stock_starter, text},
     boat::{Boat, BudgetStage, Machine, Period, StopObservation, StopReceipt},
     local::{Config, State, marker},
 };
@@ -101,6 +101,8 @@ struct Checkpoint {
     machine: MachineIdentity,
     routine: Routine,
     routine_id: String,
+    #[serde(default)]
+    stock_starter_id: Option<String>,
     effect_at: u64,
     effect_read_at: u64,
     pin: Pin,
@@ -277,6 +279,18 @@ fn unique_routine<'a>(spec: &Routine, routines: &'a [Value]) -> Result<&'a Value
         .ok_or("the exact synthetic routine was not present")
 }
 
+fn match_stock_starter(
+    routines: &[Value],
+    bot_id: &str,
+    known_ids: &[&str],
+    expected_starter: Option<&str>,
+) -> Result<()> {
+    if stock_starter(routines, bot_id, known_ids)? != expected_starter {
+        return Err("the stock starter changed during the drill");
+    }
+    Ok(())
+}
+
 pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result<()> {
     if state.read::<Value>("exercise.started")?.is_some() {
         return Err(
@@ -327,9 +341,14 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
 
     io.budget(BudgetStage::ReadySession, 1800)?;
     let bot_id = app.default_bot(&first)?;
-    if !app.routines(&first)?.is_empty() {
-        return Err("the synthetic Home already has routines");
-    }
+    let baseline_routines = app.routines(&first)?;
+    let stock_starter_id = match stock_starter(&baseline_routines, &bot_id, &[]) {
+        Ok(starter) => starter.map(str::to_owned),
+        Err(error) => {
+            state.record("exercise.prewrite-rejected", &MachineIdentity::from(config))?;
+            return Err(error);
+        }
+    };
     let routine = Routine {
         name: format!("acceptance-{token}"),
         bot_id,
@@ -343,11 +362,17 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
     window.ensure_remaining(io, SCHEDULE_AHEAD + COLD_WAIT + EFFECT_GRACE + IDLE_WAIT)?;
     let routine_id = app.create(&first, &routine)?;
     let pending = app.routines(&first)?;
-    let pending = unique_routine(&routine, &pending)?;
-    routine.check_pending(pending)?;
-    if pending["id"] != routine_id {
+    let readback = unique_routine(&routine, &pending)?;
+    routine.check_pending(readback)?;
+    if readback["id"] != routine_id {
         return Err("created routine and app readback have different identities");
     }
+    match_stock_starter(
+        &pending,
+        &routine.bot_id,
+        &[&routine_id],
+        stock_starter_id.as_deref(),
+    )?;
     let acknowledged_at = io.now()?;
 
     let mut shutdown = Shutdown::new(initial.stop_requests, acknowledged_at);
@@ -428,6 +453,12 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
     if effect_at < alarm {
         return Err("routine effect predates the accepted wake alarm");
     }
+    match_stock_starter(
+        &routines,
+        &routine.bot_id,
+        &[&routine_id],
+        stock_starter_id.as_deref(),
+    )?;
     let read_completed = io.now()?;
 
     let mut shutdown = Shutdown::new(slept.stop_requests, read_completed);
@@ -480,6 +511,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
             machine: MachineIdentity::from(config),
             routine,
             routine_id,
+            stock_starter_id,
             effect_at,
             effect_read_at,
             pin,
@@ -574,6 +606,10 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
     {
         return Err("replacement changed the exact restored effect");
     }
+    let bot_id = app.default_bot(&session)?;
+    if bot_id != original.routine.bot_id {
+        return Err("replacement changed the restored stock bot");
+    }
     if let Some(intent) = resumed {
         let routine = unique_routine(&intent.routine, &routines)
             .map_err(|_| "interrupted recovery write is unconfirmed; its POST was not replayed")?;
@@ -582,14 +618,21 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
         if id == original.routine_id {
             return Err("replacement routine write reused the restored identity");
         }
+        match_stock_starter(
+            &routines,
+            &bot_id,
+            &[&original.routine_id, id],
+            original.stock_starter_id.as_deref(),
+        )?;
         window.ensure_open(io)?;
         return finish_recovery(state, id);
     }
-    if routines.len() != 1 {
-        return Err("replacement contains unexpected synthetic or scheduled work");
-    }
-
-    let bot_id = app.default_bot(&session)?;
+    match_stock_starter(
+        &routines,
+        &bot_id,
+        &[&original.routine_id],
+        original.stock_starter_id.as_deref(),
+    )?;
     let intent = RecoveryIntent {
         machine: replacement,
         routine: Routine {
@@ -613,6 +656,12 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
     if fresh["id"] != id || id == original.routine_id {
         return Err("fresh replacement write did not retain a distinct identity");
     }
+    match_stock_starter(
+        &routines,
+        &intent.routine.bot_id,
+        &[&original.routine_id, &id],
+        original.stock_starter_id.as_deref(),
+    )?;
     window.ensure_open(io)?;
     finish_recovery(state, &id)
 }

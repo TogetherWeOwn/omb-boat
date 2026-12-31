@@ -324,6 +324,78 @@ impl<W: Web> Bookmark<'_, W> {
     }
 }
 
+// Pinned stock definition: server/host/default-watch.ts and server/host/proactive.ts.
+pub const STOCK_STARTER_PROMPT: &str = concat!(
+    "Keep an eye on my day for me.\n",
+    "- Email: pick what I must not miss: mail that needs my reply, mail from someone I meet today, and anything with a deadline. Leave out newsletters, receipts and notifications.\n",
+    "- Meetings: before a meeting with other people, prepare me in a few lines: who they are, why we are meeting, what is still open, and one next step.",
+);
+
+pub fn stock_starter<'a>(
+    routines: &'a [Value],
+    bot_id: &str,
+    known_ids: &[&str],
+) -> Result<Option<&'a str>> {
+    let mismatch = "unexpected or modified stock Home routines";
+    let mut remaining = routines
+        .iter()
+        .filter(|routine| !known_ids.iter().any(|id| routine["id"] == *id));
+    let starter = remaining.next();
+    if remaining.next().is_some()
+        || routines.len() != known_ids.len() + usize::from(starter.is_some())
+    {
+        return Err(mismatch);
+    }
+    let Some(starter) = starter else {
+        return Ok(None);
+    };
+    let id = text(&starter["id"], mismatch)?;
+    let created_at = starter["createdAt"]
+        .as_u64()
+        .filter(|at| *at > 0)
+        .ok_or(mismatch)?;
+    let anchor = created_at.checked_add(900_000).ok_or(mismatch)?;
+    if starter["nextRunAt"].as_u64().is_none_or(|at| at == 0)
+        || starter
+            .get("checkedAt")
+            .is_some_and(|at| at.as_u64().is_none_or(|at| at == 0))
+    {
+        return Err(mismatch);
+    }
+
+    let mut fields = starter.as_object().ok_or(mismatch)?.clone();
+    for runtime in [
+        "nextRunAt",
+        "checkedAt",
+        "checkTrouble",
+        "checkTroubleCode",
+        "wakeAt",
+        "failureStreak",
+        "noStartStreak",
+        "lastSkippedAt",
+        "skippedRuns",
+        "weekRuns",
+        "warning",
+        "checkRunTimes",
+    ] {
+        fields.remove(runtime);
+    }
+    if Value::Object(fields)
+        != json!({
+            "id": id, "name": "Keep an eye on my day", "prompt": STOCK_STARTER_PROMPT,
+            "botId": bot_id, "enabled": true, "target": "bot", "runOn": "maus",
+            "deliver": "brief", "access": "read-and-draft",
+            "durationMinutes": 30, "timeoutMinutes": 15, "attachments": [],
+            "checks": ["calendar", "mail", "runs"],
+            "schedule": {"type": "interval", "everyMinutes": 15, "anchorAt": anchor},
+            "createdAt": created_at, "updatedAt": created_at
+        })
+    {
+        return Err(mismatch);
+    }
+    Ok(Some(id))
+}
+
 pub fn text<'a>(value: &'a Value, error: &'static str) -> Result<&'a str> {
     value.as_str().filter(|s| !s.is_empty()).ok_or(error)
 }
