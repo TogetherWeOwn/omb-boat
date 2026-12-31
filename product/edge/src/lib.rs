@@ -1,3 +1,4 @@
+mod android;
 mod auth;
 mod backup;
 pub mod boat;

@@ -1,4 +1,5 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
+  android_page, android_style_hash,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
@@ -55,6 +56,7 @@ export default {
       if (!req.url.startsWith(url.origin + "/")) return denied()
       const route = classify(req,env,url)
       if (route === Route.Deny) return denied()
+      if (route === Route.Android) return await android(req,env,url.origin)
       // The public phone reachability probe identifies the service only.
       if (route === Route.Identity) return Response.json({app:"openmausbot"},{headers:{"cache-control":"no-store"}})
       if (route === Route.Status) return await home(env).fetch("https://status.invalid/")
@@ -77,6 +79,30 @@ export default {
   async scheduled(_, env) {
     await home(env).fetch("https://clock.invalid/")
   },
+}
+
+async function android(req,env,site) {
+  let offer
+  if (req.method==="POST") {
+    try { if (utf8(await bounded(req.body,32))!=="create=1") return denied() }
+    catch { return denied() }
+    // Use the ordinary authenticated Home offer path. Only this fixed
+    // request can be sent by the form. Home checks the admin session.
+    const reply=await home(env).fetch(new Request(site+"/api/auth/pairing",{
+      method:"POST",headers:{origin:site,cookie:req.headers.get("cookie"),"content-type":"application/json"},
+      body:JSON.stringify({scopes:["admin","client"],ttlMs:120000,label:"Android"}),
+    }))
+    if (!reply.ok) return page(reply.status===503 ? 503 : 403,
+      'Open <a href="/">Home</a> and sign in as the owner, then return to create a QR.')
+    offer=utf8(await bounded(reply.body,65536))
+  }
+  const body=android_page(site,offer)
+  if (!body) return unavailable()
+  return new Response(body,{headers:{
+    "content-type":"text/html;charset=UTF-8","cache-control":"private, no-store, no-transform",
+    "referrer-policy":"same-origin","x-content-type-options":"nosniff","x-robots-tag":"noindex, nofollow",
+    "content-security-policy":"default-src 'none'; style-src 'sha256-"+android_style_hash()+"'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  }})
 }
 
 async function proxy(req, env, native = false, signal) {

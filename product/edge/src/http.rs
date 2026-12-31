@@ -9,6 +9,7 @@ pub enum Route {
     Prompt,
     Login,
     Visit,
+    Android,
     Identity,
     Discovery,
     Pair,
@@ -199,6 +200,19 @@ impl Request {
             && self.content_type.split(';').next() == Some("application/x-www-form-urlencoded")
         {
             return Route::Login;
+        }
+        if !primary
+            && self.path == "/_omb/android"
+            && !self.query
+            && !self.upgrade
+            && self.authorization.is_empty()
+            && (self.method == "GET"
+                || (self.method == "POST"
+                    && self.content_type.split(';').next()
+                        == Some("application/x-www-form-urlencoded")))
+            && auth::authorize(owner, &self.site, &self.cookies, now)
+        {
+            return Route::Android;
         }
         if path.contains(['%', '\\'])
             || path.contains("//")

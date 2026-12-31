@@ -1509,7 +1509,10 @@ async function phoneFixture(t) {
     }
     if (path==="/api/auth/pairing" && req.method==="POST") {
       assert.match(req.headers.get("cookie"),/app=active/)
-      return Response.json({...invitation,expiresAt:Date.now()+600000})
+      lab.inviteRequest=JSON.parse(body)
+      if (lab.refuseOffer) return Response.json({error:"private denial"},{status:403})
+      const inviteUrl=lab.inviteUrl ?? "openmausbot://pair?address="+encodeURIComponent(bookmark)+"&token="+invitation.credential+"&name=Fixture"
+      return Response.json({...invitation,inviteUrl,expiresAt:Date.now()+600000})
     }
     if(req.method==="DELETE" && path.startsWith("/api/auth/"))return Response.json({ok:true})
     if (path==="/api/pair"||path==="/api/auth/pair"){
@@ -1534,6 +1537,66 @@ async function phoneFixture(t) {
   }
   return lab
 }
+
+const androidPath="/_omb/android"
+const androidForm={method:"POST",body:"create=1",headers:{origin:bookmark,"content-type":"application/x-www-form-urlencoded"}}
+
+test("Android QR requires the bookmark owner, a deliberate action and a live Home session",async t=>{
+  const lab=await phoneFixture(t)
+  const primary=await lab.login()
+  const before=lab.calls.length
+  for (const opts of [{},androidForm,{headers:phoneHeaders}]) {
+    assert.equal((await lab.mobile(androidPath,opts)).status,403)
+    assert.equal((await primary(androidPath,opts)).status,403)
+  }
+  const prompt=await lab.owner(androidPath)
+  assert.equal(prompt.status,200)
+  const html=await prompt.text()
+  assert.match(html,/Create Android QR/)
+  assert.doesNotMatch(html,/<svg|omb_pair_|<script/)
+  const style=createHash("sha256").update(html.match(/<style>([^<]+)<\/style>/)[1]).digest("base64")
+  assert.ok(prompt.headers.get("content-security-policy").includes("style-src 'sha256-"+style+"'"))
+  assert.equal(prompt.headers.get("referrer-policy"),"same-origin")
+  for (const opts of [{...androidForm,body:"create=0"}, {...androidForm,body:"x".repeat(33)},
+    {...androidForm,headers:{...androidForm.headers,origin}},jsonPost({}, {origin:bookmark}),
+    {...androidForm,headers:{"content-type":"application/x-www-form-urlencoded"}},
+    {...androidForm,headers:{...androidForm.headers,"sec-fetch-site":"cross-site"}}]) {
+    assert.equal((await lab.owner(androidPath,opts)).status,403)
+  }
+  assert.equal((await lab.owner(androidPath+"?create=1",androidForm)).status,403)
+  assert.equal(lab.calls.length,before)
+  lab.refuseOffer=true
+  const refused=await lab.owner(androidPath,androidForm)
+  assert.equal(refused.status,403)
+  assert.doesNotMatch(await refused.text(),/private denial|svg|omb_pair_/)
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,401)
+})
+
+test("Android QR is rendered in the Worker from the stock direct invite and is single use",async t=>{
+  const lab=await phoneFixture(t)
+  const reply=await lab.owner(androidPath,androidForm)
+  assert.equal(reply.status,200)
+  assert.deepEqual(lab.inviteRequest,{scopes:["admin","client"],ttlMs:120000,label:"Android"})
+  assert.match(reply.headers.get("cache-control"),/no-store/)
+  assert.match(reply.headers.get("content-security-policy"),/frame-ancestors 'none'/)
+  const html=await reply.text()
+  assert.match(html,/<svg .*<path d="M4 4h1v1h-1z/)
+  assert.ok(html.includes(invitation.code))
+  assert.doesNotMatch(html,/omb_pair_|omb_sess_|<script|<img|openmausbot:\/\//)
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode))).status,401)
+})
+
+test("Android QR never advertises an unexpected destination or credential",async t=>{
+  const lab=await phoneFixture(t)
+  const expected="openmausbot://pair?address="+encodeURIComponent(bookmark)+"&token="+invitation.credential
+  for (const invite of [expected.replace("bookmark","other"),expected+"x",expected+"&name=X&hosts=other",expected+"#x"]) {
+    lab.inviteUrl=invite
+    const r=await lab.owner(androidPath,androidForm)
+    assert.equal(r.status,503)
+    assert.doesNotMatch(await r.text(),/svg|omb_pair_/)
+  }
+})
 
 test("phone discovery and unknown invitations cannot cause a Boat start",async t=>{
   const lab=await phoneFixture(t)

@@ -33,15 +33,18 @@ Use the custom HTTPS bookmark for both devices. The phone needs an
 internet connection. It can use the same address on or off a VPN.
 The operator address on workers.dev remains browser-only.
 
-1. Sign in to the bookmark in a browser. In Home, open **Settings →
-   Devices → Phones and tablets → Add a phone**. Create a fresh invitation
-   after the upgrade. Keep that panel open while pairing.
-2. Scan the QR inside the Android app. If the scanner does not accept a
-   web link, use the app's server address and code fields. Enter the HTTPS
-   bookmark and the 12-character code from the same panel. Keep the
-   invitation, device token and owner key private. Never enter the browser
-   owner key as a pairing code. Personal Cloud Home grants owner access,
-   so pair only devices you control.
+1. Sign in to the bookmark in a browser on a second screen. In that tab,
+   replace the path with `/_omb/android`. Select **Create Android QR**.
+   The signed-in page asks Home for a two-minute invitation. Rust renders
+   the stock `openmausbot://pair` link as an inline QR without an external
+   image service. Opening the page alone issues nothing and cannot wake Boat.
+2. Scan the QR inside the Android app. Some Android scanners require this
+   format. Home's standard Devices panel can display an HTTPS link instead.
+   If the app has address and code fields, enter the HTTPS bookmark and
+   the 12-character code from the same invitation. Keep the invitation,
+   device token and owner key private. Never enter the browser owner key as
+   a pairing code. Personal Cloud Home grants owner access, so pair only
+   devices you control.
 3. Check that the phone appears in Devices. Read a conversation on the
    phone, switch networks and reopen the same Home. If it is sleeping,
    allow time for Boat to resume and retry the read. The browser bookmark
@@ -71,7 +74,13 @@ tickets. Replacing the machine, changing the custom host or owner key, or
 reaching the 30-day phone admission limit requires a fresh pairing.
 
 If a code fails, confirm that both devices use the exact custom origin and
-create a new invitation. Closing the panel can cancel it. A generic browser
+create a new invitation. Signing in again at the bookmark and entering
+the Android path in the same tab resolves a missing owner cookie. A
+cross-site link may be rejected. Invitations issued before the upgrade
+need replacing. For **Settings → Devices → Phones and tablets → Add a
+phone**, keep that panel open while pairing. Closing it can cancel the
+code. The separate Android page's invitation expires after two minutes
+even when you leave it open. A generic browser
 login prompt on the root is expected. Check the app's version and the
 HTTPS address before changing any network settings. To roll back, restore
 the prior Worker code with the same bindings and namespace. This disables
