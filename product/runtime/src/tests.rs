@@ -658,3 +658,14 @@ fn config_rejects_non_stock_bootstrap_variables_and_unsafe_permissions() {
         assert!(Config::load(&config).is_err());
     });
 }
+
+#[test]
+fn disconnected_start_caller_does_not_fail_the_startup_receipt() {
+    let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    crate::announce_ready(writer).unwrap();
+
+    let mut output = Vec::new();
+    crate::announce_ready(&mut output).unwrap();
+    assert_eq!(output, b"runtime ready\n");
+}

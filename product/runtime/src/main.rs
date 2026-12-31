@@ -4,7 +4,7 @@ mod maintenance;
 mod proxy;
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ use proxy::Proxy;
 
 const LISTEN: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 const HOME: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+const READY: &[u8] = b"runtime ready\n";
 const USAGE: &str = "Usage: omb-runtime [--config FILE] start|serve";
 
 fn main() {
@@ -48,8 +49,7 @@ fn run() -> Result<()> {
                 .enable_all()
                 .build()?
                 .block_on(serve(config, LISTEN, HOME, Path::new("docker"), |_| {
-                    println!("runtime ready");
-                    Ok(std::io::stdout().flush()?)
+                    announce_ready(io::stdout())
                 }))?;
         }
         _ => bail!(USAGE),
@@ -76,12 +76,18 @@ fn start(path: &Path) -> Result<()> {
     BufReader::new(child.stdout.take().context("missing startup pipe")?)
         .read_line(&mut ready)
         .context("could not read runtime startup receipt")?;
-    if ready != "runtime ready\n" {
+    if ready.as_bytes() != READY {
         let _ = child.wait();
         bail!("supervisor startup failed; check the protected runtime.log");
     }
-    println!("runtime ready");
-    Ok(())
+    announce_ready(io::stdout())
+}
+
+fn announce_ready(mut output: impl Write) -> Result<()> {
+    match output.write_all(READY).and_then(|()| output.flush()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.context("could not write runtime startup receipt"),
+    }
 }
 
 async fn serve(
