@@ -1,0 +1,41 @@
+# What the Boat pilot proved
+
+The December 31, 2026 pilot used a dedicated personal sandbox and synthetic
+data. The release is still held. A person had to pull the image again after a
+fresh-machine resume. The Cloudflare bookmark and alarm still need a live test.
+
+## What ran
+
+The pilot used the stock image from the [compatibility record](compatibility.md)
+at digest `sha256:34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767`.
+It had a new volume and identity, outbound networking and no inherited
+environment. Boat CLI 1.0.210 managed the machine. Times below are UTC.
+
+| Time | Observation | Scope |
+| --- | --- | --- |
+| 03:45 | A signed idle request returned 200 with the deadline of a one-time routine. Home had earlier refused sleep with 409 during the wake guard. | [Stock pilot at c112a61](https://github.com/TogetherWeOwn/omb-boat/commit/c112a61b01398d9e11520ec213bdff42c7793dd7) |
+| 03:47:47 | A timer on the running VM restarted the stopped container. Home persisted one quiet receipt before the first post-wake HTTP request. | The timer exercised the stock scheduler while the VM stayed on. |
+| 03:58 | A second fresh Home behind the runtime refused an anonymous session with 403. Signed browser pairing, cookie redemption and session readback returned 200. The owner read the default bot. | [Home adapter at 483ff8a](https://github.com/TogetherWeOwn/omb-boat/commit/483ff8a4605b6a848fead577f89a0622176b43c1) and [runtime at a4dd9be](https://github.com/TogetherWeOwn/omb-boat/commit/a4dd9be310b983b36fe800c760cca5f15e9296ab) |
+| 04:00 | Native consent changed the deadline from the earlier power read. The runtime paused Docker, captured 13,408,459 encrypted bytes, confirmed the lease and thawed Home. | [Vault at 72bd1fe](https://github.com/TogetherWeOwn/omb-boat/commit/72bd1feecb1862d30b4df91cd36dea17b4456193). See the later correction in [#13](https://github.com/TogetherWeOwn/omb-boat/pull/13). |
+| 04:00:58 | The first restore failed because the staging directory belonged to the runtime user. With private root-owned staging the restore recovered 334 files, the same identity marker bytes and data directory owner 1001 with mode 0700. | This was a separate destination on the same VM. |
+| 04:01 | The managed HTTPS port returned 404 without a port cookie. Boat issued a cookie on a 302. A request with only that cookie reached the runtime and returned 401. | The runtime requires its own credential. Use Boat's issued cookie. |
+| 04:04:37 | The second generation contained 96,401 encrypted bytes. Both generations verified as a chain. Both ciphertexts matched their digests after transfer to another machine. The lease was still valid at the last check before stop. | Only ciphertext and receipts went off the VM in this test. The pilot key stayed on the VM. |
+| 04:04:46 | Boat completed the stop with a verified snapshot. The CLI showed `stopped`, a completed stop operation and an available snapshot. | This stop used the CLI after signed consent. |
+| 04:06:30–04:07:06 | A fresh-machine resume reached provider readiness in 36 seconds. The Docker daemon was still starting. The first container lookup timed out and a second attempt failed to create the container. | The bind-mounted data survived. The image was absent. |
+| 04:08:43–04:09:50 | A manual pull of the pinned digest followed by runtime start restored signed owner access and the default bot. | This was an assisted recovery on the same sandbox ID. |
+
+## Checks for the next run
+
+1. Rehearse the same cold start without manual intervention. Measure time to
+   an authenticated Home, including Docker readiness, image fetch and app boot.
+2. Verify that two visits share one resume. Compare independent Boat wake
+   periods with controller receipts. Keep a browser closed through another
+   wake and prove a scheduled effect existed before the first application read.
+3. Use the deadline in the final signed consent. A changed deadline is normal.
+   Never dispatch a stop without a verified external generation and alarm.
+   The initial 8 MiB archive limit rejected the first real generation.
+4. Recover a separately held key and pinned chain on a different sandbox ID.
+   Fence the old writer first. Verify the last accepted write, the observed
+   loss window and a new durable write through the same bookmark.
+5. Have a non-author repeat the release checks against the deployed revision.
+   Keep identifiers, credentials, contents and the bookmark out of public logs.
