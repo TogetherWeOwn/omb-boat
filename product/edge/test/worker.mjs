@@ -194,6 +194,10 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
       }
       assert.equal(req.headers.get("x-omb-runtime"),bindings.RUNTIME_TOKEN)
       assert.match(req.headers.get("cookie"),/_port_auth=synthetic-port/)
+      if (lab.phone) {
+        const reply=await lab.phone(req,url.pathname,body)
+        if (reply) return reply
+      }
       if (url.pathname.startsWith("/api/cloud/")) {
         const stamp=req.headers.get("x-omb-cloud-timestamp")
         const nonce=req.headers.get("x-omb-cloud-nonce")
@@ -1474,4 +1478,172 @@ test("an alarm failure or a head changed during arming leaves maintenance closed
   assert.equal(state.generation,2)
   assert.equal(state.paused,true)
   assert.equal(state.boatMachineId,bindings.BOAT_MACHINE_ID)
+})
+
+// Native requests use the stock server's JSON contracts, never an owner cookie.
+const invitation={id:"test-offer",code:"7KQ2-M9XD-H4TP",credential:"omb_pair_"+Buffer.alloc(32,5).toString("base64url")}
+const phoneToken="omb_sess_"+Buffer.alloc(32,6).toString("base64url")
+const streamTicket="omb_tick_"+Buffer.alloc(24,7).toString("base64url")
+const phoneHeaders={authorization:"Bearer "+phoneToken}
+const discovery="/.well-known/openmausbot/environment"
+const byQr={credential:invitation.credential,deviceName:"Android",platform:"android",pairRequestId:"fixture-retry"}
+const byCode={code:"7kq2m9xdh4tp",label:"Android",attemptId:"fixture-code"}
+const jsonPost=(input,headers={})=>({method:"POST",body:JSON.stringify(input),headers:{"content-type":"application/json; charset=utf-8",...headers}})
+
+async function phoneFixture(t) {
+  const lab=await fixture(t,{bookmarkOrigin:bookmark})
+  lab.machine.state="idle"
+  const browser=await lab.login(bookmark)
+  lab.owner=browser
+  lab.open=async()=>{
+    const r=await browser("/api/auth/pairing",jsonPost({scopes:["admin","client"]},{origin:bookmark}))
+    assert.equal(r.status,200)
+    assert.equal((await r.json()).credential,invitation.credential)
+  }
+  lab.mobile=(path,opts={})=>lab.send(path,opts,bookmark)
+  lab.phone=async(req,path,body)=>{
+    if(path===discovery && !req.headers.has("authorization")){
+      assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+      return Response.json({environmentId:"fixture",label:"private",platform:"linux",version:"1.2.3",
+        capabilities:{remoteSessions:true,jobs:true,cloudHome:true,selfUpdate:"operator",ignored:"private"}})
+    }
+    if (path==="/api/auth/pairing" && req.method==="POST") {
+      assert.match(req.headers.get("cookie"),/app=active/)
+      return Response.json({...invitation,expiresAt:Date.now()+600000})
+    }
+    if(req.method==="DELETE" && path.startsWith("/api/auth/"))return Response.json({ok:true})
+    if (path==="/api/pair"||path==="/api/auth/pair"){
+      assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+      assert.equal(req.headers.get("authorization"),null)
+      assert.deepEqual(JSON.parse(body),path==="/api/pair"?byQr:byCode)
+      if(lab.onPair)await lab.onPair()
+      if (lab.pairStatus)return Response.json({code:"pairing_code_wrong"},{status:lab.pairStatus})
+      const details=path==="/api/pair"? {device:{id:"phone"},serverName:"Fixture"}:
+        {session:{id:"phone",expiresAt:Date.now()+3600000},environment:{environmentId:"fixture"}}
+      return Response.json({token:phoneToken,...details},{headers:{"set-cookie":"app=must-not-be-sent"}})
+    }
+    if (req.headers.get("authorization")===phoneHeaders.authorization) {
+      assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+      assert.equal(req.headers.get("x-openmausbot-companion"),null)
+      if(path==="/api/auth/stream-ticket")return Response.json({ticket:streamTicket,expiresAt:Date.now()+300000})
+      if(path==="/api/auth/session" && lab.expired)return Response.json({code:"session_expired"},{status:401})
+      return Response.json({path,body},{headers:{"set-cookie":"app=hidden"}})
+    }
+    if(path==="/api/events")return new Response("data: live\n\n",{headers:{"content-type":"text/event-stream"}})
+  }
+  return lab
+}
+
+test("phone discovery and unknown invitations cannot cause a Boat start",async t=>{
+  const lab=await phoneFixture(t)
+  lab.machine.state="archived"
+  assert.deepEqual(await (await lab.mobile("/api/health")).json(),{app:"openmausbot"})
+  assert.equal((await lab.mobile(discovery)).status,403)
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,401)
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode))).status,401)
+  assert.equal((await lab.mobile("/api/bots",{headers:phoneHeaders})).status,403)
+  assert.equal((await lab.mobile("/api/events?ticket="+streamTicket)).status,403)
+  assert.equal((await lab.send("/api/pair",jsonPost(byQr))).status,403)
+  assert.equal(lab.calls.length,0)
+})
+
+test("phone QR, retry, fresh bearer after object restart, single-use events and removal",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  const base=lab.calls.length
+  assert.deepEqual(await (await lab.mobile(discovery)).json(),{environmentId:"fixture",label:"",version:"1.2.3",
+    capabilities:{remoteSessions:true,jobs:true,cloudHome:true,selfUpdate:"operator"}})
+  for(const headers of [{origin:bookmark},{cookie:"some=value"},phoneHeaders,{"sec-fetch-site":"cross-site"}]){
+    assert.equal((await lab.mobile("/api/pair",jsonPost(byQr,headers))).status,403)
+  }
+  for(const input of [{...byCode,browser:true},{...byCode,cookie:true},{code:"7KQ2-M9XD-H4TA"},{}]){
+    assert.equal((await lab.mobile("/api/auth/pair",jsonPost(input))).status,401)
+  }
+  assert.equal((await lab.mobile("/api/pair?x",jsonPost(byQr))).status,403)
+  assert.equal((await lab.mobile("/api/pair",jsonPost({...byQr,deviceName:"x".repeat(9000)}))).status,403)
+  assert.equal(lab.calls.length,base)
+  for(let n=0;n<2;n++){
+    const reply=await lab.mobile("/api/pair",jsonPost(byQr))
+    assert.equal(reply.status,200)
+    assert.equal(reply.headers.get("set-cookie"),null)
+    assert.equal((await reply.json()).token,phoneToken)
+  }
+  const paired=lab.calls.length
+  assert.equal((await lab.mobile(discovery)).status,403)
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode))).status,401)
+  assert.equal((await lab.mobile("/api/pair",jsonPost({...byQr,pairRequestId:"new-attempt"}))).status,401)
+  assert.equal((await lab.mobile("/",{headers:phoneHeaders})).status,401)
+  for(const path of ["/_omb/status","/api/cloud/power","/api/auth/pair","/api/bots?_token=fixture","/api/auth/pairing"]){
+    assert.equal((await lab.mobile(path,{headers:phoneHeaders})).status,403,path)
+  }
+  assert.equal((await lab.send("/api/bots",{headers:phoneHeaders})).status,403)
+  assert.equal(lab.calls.length,paired)
+  await lab.restart()
+  const app=await lab.mobile("/api/bots",{headers:{...phoneHeaders,"x-openmausbot-companion":"1"}})
+  assert.equal((await app.json()).path,"/api/bots")
+  assert.equal(app.headers.get("set-cookie"),null)
+  const ticket=await lab.mobile("/api/auth/stream-ticket",jsonPost({},phoneHeaders))
+  assert.equal((await ticket.json()).ticket,streamTicket)
+  const stream="/api/events?ticket="+streamTicket
+  assert.equal((await lab.mobile(stream+"&ticket=other")).status,403)
+  assert.equal(await (await lab.mobile(stream)).text(),"data: live\n\n")
+  assert.equal((await lab.mobile(stream)).status,403)
+  assert.equal((await lab.owner("/api/auth/sessions/phone",{method:"DELETE",headers:{origin:bookmark}})).status,200)
+  const removed=lab.calls.length
+  assert.equal((await lab.mobile("/api/bots",{headers:phoneHeaders})).status,403)
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,401)
+  assert.equal(lab.calls.length,removed)
+})
+
+test("phone link code reaches Home, rejected pair grants nothing, expired session stops visits",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  lab.pairStatus=401
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode))).status,401)
+  assert.equal((await lab.mobile("/api/bots",{headers:phoneHeaders})).status,403)
+  lab.pairStatus=null
+  const paired=await lab.mobile("/api/auth/pair",jsonPost(byCode))
+  assert.equal((await paired.json()).session.id,"phone")
+  const reply=await lab.mobile("/api/bots",jsonPost({example:true},phoneHeaders))
+  assert.deepEqual(JSON.parse((await reply.json()).body),{example:true})
+  lab.expired=true
+  assert.equal((await lab.mobile("/api/auth/session",{headers:phoneHeaders})).status,401)
+  assert.equal((await lab.mobile("/api/bots",{headers:phoneHeaders})).status,403)
+})
+
+test("phone invitation cancelled during delayed pairing cannot register the reply",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  lab.onPair=async()=>{
+    const reply=await lab.owner("/api/auth/pairing/test-offer",{method:"DELETE",headers:{origin:bookmark}})
+    assert.equal(reply.status,200)
+  }
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,401)
+  assert.equal((await lab.mobile("/api/bots",{headers:phoneHeaders})).status,403)
+  await lab.open()
+  await lab.restart(601000)
+  const before=lab.calls.length
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode))).status,401)
+  assert.equal(lab.calls.length,before)
+})
+
+test("phone session can wake once and logout removes later wake permission",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  await lab.restart()
+  Object.assign(lab.machine,{state:"stopped",stop:{status:"completed"},archiveAfter:null,access:"owner"})
+  const read=()=>lab.mobile("/api/bots",{headers:phoneHeaders})
+  const before=lab.calls.length
+  await lab.mobile("/api/bots",{headers:{authorization:"Bearer omb_sess_"+"A".repeat(43)}})
+  assert.equal(lab.calls.length,before)
+  await Promise.all([read(),read()])
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  lab.machine.state="idle"
+  lab.machine.archiveAfter=new Date(Date.now()+900000).toISOString()
+  assert.equal((await read()).status,200)
+  assert.equal((await lab.mobile("/api/auth/logout",jsonPost({},phoneHeaders))).status,200)
+  const after=lab.calls.length
+  assert.equal((await read()).status,403)
+  assert.equal(lab.calls.length,after)
 })
