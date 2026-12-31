@@ -7,7 +7,7 @@ use wasm_bindgen::prelude::*;
 pub const COOKIE: &str = "__Host-omb-edge";
 const LIFE: i64 = 7 * 86400;
 
-fn key_shape(value: &str) -> bool {
+pub(crate) fn key_shape(value: &str) -> bool {
     value.len() == 43 && URL_SAFE_NO_PAD.decode(value).is_ok_and(|v| v.len() == 32)
 }
 

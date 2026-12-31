@@ -42,8 +42,9 @@ Worker secrets and out of Git, logs and build output.
 | BOAT_API_KEY | Key restricted to that sandbox, with sandbox.read, sandbox.update, sandbox.resume, sandbox.stop, exec and account.read for limits |
 | RUNTIME_TOKEN | Separate supervisor key |
 | OWNER_KEY | Separate personal bookmark key |
+| EXPORT_KEY | Separate administrator key for read-only evidence |
 
-Generate each personal and supervisor key from 32 random bytes, encoded as
+Generate each personal, administrator and supervisor key from 32 random bytes, encoded as
 unpadded base64url. Authenticate at the root with a form POST. The signed
 host-only cookie lasts seven days. Rotate OWNER_KEY to invalidate it.
 The private supervisor must strip the port cookie and runtime header,
@@ -62,9 +63,17 @@ not reserve capacity against other users of a shared account. Disable
 paid starts and overage at the account before live use.
 
 A lost resume reply leaves the archive timestamp in durable storage.
-Repeated visits inspect the sandbox. They never resend for the same
-archive without a definite rejection. If the machine remains archived,
-check the provider before intervention. There is no automatic replacement.
+Repeated visits inspect the sandbox. The next attempt needs a definite rejection or two matching archived
+observations at least five seconds apart after 90 seconds of uncertainty.
+That delay covers a crash before dispatch. Boat has no resume idempotency
+key, so a provider that hides a pending resume past this window can still
+receive a second request. There is no automatic replacement.
+
+Read `GET /_omb/status` using `Authorization: Bearer EXPORT_KEY` without
+an Origin header to compare resume dispatches and accepted replies.
+This reads only the object's stored counters. A crash or transport failure
+can separate a dispatch from a provider receipt. Check Boat independently
+before inferring how many starts it billed.
 
 A running machine needs a valid stock health response. A failed check
 allows only the fixed supervisor start command, at most once per minute.

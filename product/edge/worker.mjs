@@ -1,4 +1,4 @@
-import { initSync, authorize, login, reconcile } from "./pkg/omb_edge.js"
+import { initSync, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -14,7 +14,7 @@ const page = (status, body, extra = {}) => new Response(
 )
 const denied = () => page(403, "Access denied.")
 const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
-const waiting = req => req.method === "GET" && !req.headers.has("upgrade") && req.headers.get("accept")?.includes("text/html")
+const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
   ? page(503, 'Home is starting. This page will refresh in three seconds. <a href="/">Try now</a>.', {refresh:"3", "retry-after":"3"})
   : unavailable()
 
@@ -35,54 +35,45 @@ async function bounded(body, max) {
   return bytes
 }
 
-function configured(env) {
-  return /^https:\/\/[a-z0-9.-]+\.workers\.dev$/.test(env.PUBLIC_ORIGIN)
-    && /^https:\/\/[a-z0-9-]+-8787\.on\.boat\.dev$/.test(env.BOAT_ORIGIN)
-    && /^bx_[a-z0-9]{8}$/.test(env.BOAT_MACHINE_ID)
-    && /^[A-Za-z0-9_-]{43}$/.test(env.RUNTIME_TOKEN)
-    && /^[^\s;,]+$/.test(env.BOAT_PORT_AUTH || "") && env.BOAT_API_KEY
-}
-
+const settings = env => ({ setting:name=>env[name] ?? "", now:()=>Date.now() })
 const home = env => env.HOME.getByName("home")
 export default {
   async fetch(req, env) {
     try {
       const url = new URL(req.url)
-      const origin = req.headers.get("origin")
-      const read = ["GET","HEAD","OPTIONS"].includes(req.method) && !req.headers.has("upgrade")
-      if (!configured(env) || url.origin !== env.PUBLIC_ORIGIN ||
-          (origin !== null || !read) && origin !== url.origin ||
-          req.headers.get("sec-fetch-site") === "cross-site" || url.searchParams.has("_token")) return denied()
-      const path = decodeURIComponent(url.pathname).toLowerCase()
-      if (path === "/_omb/login" && req.method === "POST" && !url.search &&
-          req.headers.get("content-type")?.split(";")[0] === "application/x-www-form-urlencoded") {
+      const h = req.headers
+      const route = ingress(settings(env),JSON.stringify({
+        site:url.origin, path:decodeURIComponent(url.pathname), query:!!url.search,
+        token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
+        cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
+        content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
+        authorization:h.get("authorization") || "",
+      }))
+      if (route === Route.Deny) return denied()
+      if (route === Route.Status) return await home(env).fetch("https://status.invalid/")
+      if (route === Route.Login) {
         const form = new URLSearchParams(new TextDecoder().decode(await bounded(req.body, 128)))
         const cookie = login(env.OWNER_KEY, url.origin, form.get("key") || "", Date.now()/1000)
         return cookie ? page(303, "", {location:"/", "set-cookie":cookie}) : denied()
       }
-      if (/^\/(?:_omb|api\/cloud|api\/auth\/pair)(?:\/|$)/.test(path) ||
-          /[%\\]|\/\/|(?:^|\/)\.{1,2}(?:\/|$)/.test(path)) return denied()
-      if (!authorize(env.OWNER_KEY, url.origin, req.headers.get("cookie") || "", Date.now()/1000)) {
-        return req.method === "GET" && path === "/" && !url.search
-          ? page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>')
-          : denied()
+      if (route === Route.Prompt) {
+        return page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>')
       }
       return await home(env).fetch(req)
     } catch { return unavailable() }
   },
   async scheduled(_, env) {
-    if (configured(env)) await home(env).fetch("https://clock.invalid/")
+    await home(env).fetch("https://clock.invalid/")
   },
 }
 
-const privateCookie = pair => /^(?:__Host-omb-edge|_port_auth)\s*=/i.test(pair.trim())
 async function proxy(req, env) {
   const url = new URL(req.url)
   const headers = new Headers(req.headers)
   for (const key of [...headers.keys()]) {
-    if (/^(?:host$|forwarded$|x-forwarded-|x-real-ip$|cf-|x-omb-|proxy-|x-original-|x-rewrite-)/i.test(key)) headers.delete(key)
+    if (!forward_header(key)) headers.delete(key)
   }
-  const cookies = (headers.get("cookie") || "").split(";").filter(v => v.trim() && !privateCookie(v))
+  const cookies = (headers.get("cookie") || "").split(";").filter(v => !private_cookie(v))
   headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
   headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
   if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
@@ -93,12 +84,12 @@ async function proxy(req, env) {
   const location = out.get("location")
   if (location) {
     const target = new URL(location, req.url)
-    if (![env.BOAT_ORIGIN, env.PUBLIC_ORIGIN].includes(target.origin) || target.searchParams.has("_token")) return denied()
+    if (!allow_redirect(settings(env),target.origin,target.searchParams.has("_token"))) return denied()
     out.set("location", env.PUBLIC_ORIGIN + target.pathname + target.search + target.hash)
   }
   out.delete("set-cookie")
   for (const value of response.headers.getAll("set-cookie")) {
-    if (!privateCookie(value)) out.append("set-cookie", value)
+    if (!private_cookie(value)) out.append("set-cookie", value)
   }
   out.set("cache-control", "no-store, no-transform")
   return new Response(response.body, {status:response.status, headers:out, webSocket:response.webSocket})
@@ -108,14 +99,14 @@ export class Home {
   constructor(ctx, env) {
     this.storage = ctx.storage
     this.env = env
-    this.busy = false
-    this.readyUntil = 0
+    this.controller = new Controller()
   }
 
   now() { return Date.now() }
-  setting(name) { return this.env[name] }
+  setting(name) { return this.env[name] ?? "" }
   read(key) { return this.storage.kv.get(key) }
   write(key, value) { this.storage.kv.put(key, value) }
+  delay(ms) { return new Promise(resolve=>setTimeout(resolve,ms)) }
   sync() { return this.storage.sync() }
 
   async arm(at) {
@@ -132,33 +123,17 @@ export class Home {
     } finally { clearTimeout(timer) }
   }
 
-  async cycle(visit) {
-    if (!configured(this.env)) return false
-    const machine = this.read("machine")
-    if (machine && machine !== this.env.BOAT_MACHINE_ID) return false
-    if (!machine && visit) this.write("machine", this.env.BOAT_MACHINE_ID)
-    if (visit) {
-      this.write("visits", (this.read("visits") || 0) + 1)
-      for (let i=0; this.busy && i<40; i++) await new Promise(resolve=>setTimeout(resolve,50))
-      if (!this.busy && this.readyUntil > this.now()) return true
-    }
-    if (this.busy) return false
-    this.busy = true
-    this.readyUntil = 0
-    try {
-      const ready = await reconcile(this, visit)
-      if (ready) this.readyUntil = this.now() + 10000
-      return ready
-    } finally { this.busy = false }
-  }
-
-  async alarm() { await this.cycle(false) }
+  async alarm() { await this.controller.cycle(this,false) }
 
   async fetch(req) {
-    if (new URL(req.url).origin === "https://clock.invalid") {
+    const origin = new URL(req.url).origin
+    if (origin === "https://status.invalid") {
+      return new Response(this.controller.status(this), {headers:{"content-type":"application/json","cache-control":"no-store"}})
+    }
+    if (origin === "https://clock.invalid") {
       await this.alarm()
       return new Response(null, {status:204})
     }
-    return await this.cycle(true) ? proxy(req, this.env) : waiting(req)
+    return await this.controller.cycle(this,true) ? proxy(req, this.env) : waiting(req)
   }
 }

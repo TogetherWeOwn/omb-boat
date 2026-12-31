@@ -10,7 +10,7 @@ const key = Buffer.alloc(32, 1).toString("base64url")
 const bindings = {
   PUBLIC_ORIGIN:origin, BOAT_ORIGIN:boat, BOAT_MACHINE_ID:"bx_23456789",
   BOAT_PORT_AUTH:"synthetic-port", BOAT_API_KEY:"synthetic-boat",
-  OWNER_KEY:key, RUNTIME_TOKEN:Buffer.alloc(32,2).toString("base64url"),
+  EXPORT_KEY:Buffer.alloc(32,3).toString("base64url"), OWNER_KEY:key, RUNTIME_TOKEN:Buffer.alloc(32,2).toString("base64url"),
 }
 const limits = () => ({
   ok:true, canStart:true, activeSandboxes:0, maxActiveSandboxes:1, nextStartDollars:0,
@@ -27,9 +27,14 @@ async function fixture(t) {
   }
   const lab = {machine, calls, capacity:limits(), health:{app:"openmausbot"}}
   const persist = await mkdtemp(tmpdir()+"/edge-")
-  const launch = () => new Miniflare({
+  const launch = (offset=0) => new Miniflare({
     compatibilityDate:"2026-07-01", bindings,
     modules:[
+      {type:"ESModule",path:"test-clock.mjs",contents:`
+        import worker, {Home as Base} from "./worker.mjs"
+        export default worker
+        export class Home extends Base {now(){return Date.now()+${offset}}}
+      `},
       {type:"ESModule",path:"worker.mjs"},
       {type:"ESModule",path:"pkg/omb_edge.js"},
       {type:"CompiledWasm",path:"pkg/omb_edge_bg.wasm"},
@@ -84,7 +89,7 @@ async function fixture(t) {
   })
   let mf = launch()
   t.after(()=>mf.dispose())
-  lab.restart = async()=>{await mf.dispose(); mf=launch()}
+  lab.restart = async(offset=0)=>{await mf.dispose(); mf=launch(offset)}
   lab.send = (path="/",opts={})=>mf.dispatchFetch(origin+path,opts)
   lab.login = async()=>{
     const r=await lab.send("/_omb/login",{method:"POST",body:"key="+key,
@@ -123,7 +128,7 @@ test("concurrent visits, ambiguous resume, eviction and delayed health",async t=
   assert.equal((await lab.visit()).status,503)
   assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
   lab.machine.state="ready"
-  lab.health={ok:true}
+  lab.health={app:"openmausbot",ok:false}
   assert.equal((await lab.visit()).status,503)
   const command=lab.calls.find(c=>c.path.endsWith("/commands"))
   assert.deepEqual(JSON.parse(command.body),{command:"/home/user/omb/bin/omb-runtime start",detached:true})
@@ -193,4 +198,31 @@ test("late health cannot authorize traffic",async t=>{
   lab.delay=3200
   assert.equal((await lab.visit()).status,503)
   assert.ok(!lab.calls.some(c=>c.path==="/"))
+})
+
+test("read-only evidence and bounded reconciliation after an interrupted dispatch",async t=>{
+  const lab=await fixture(t)
+  const status=async()=>await (await lab.send("/_omb/status",{headers:{authorization:"Bearer "+bindings.EXPORT_KEY}})).json()
+  assert.equal((await status()).resumeRequests,0)
+  assert.equal(lab.calls.length,0)
+  await lab.login()
+  assert.equal((await lab.visit("/_omb/status")).status,403)
+  lab.resumeStatus=502
+  await lab.visit()
+  const before=lab.calls.length
+  assert.equal((await status()).resumeRequests,1)
+  assert.equal(lab.calls.length,before)
+  await lab.restart(91000)
+  const expired=await lab.visit()
+  assert.equal(expired.status,503)
+  assert.equal(expired.headers.get("refresh"),null)
+  await lab.visit()
+  assert.equal((await status()).resumeRequests,1)
+  await lab.restart(97000)
+  lab.resumeStatus=202
+  await lab.visit()
+  const stats=await status()
+  assert.equal(stats.resumeRequests,2)
+  assert.equal(stats.resumeAccepted,1)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,2)
 })

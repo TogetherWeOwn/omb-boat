@@ -9,6 +9,8 @@ pub type Result<T> = std::result::Result<T, JsValue>;
 extern "C" {
     pub type Io;
     #[wasm_bindgen(method)]
+    pub async fn delay(this: &Io, ms: u32);
+    #[wasm_bindgen(method)]
     pub fn now(this: &Io) -> f64;
     #[wasm_bindgen(method)]
     pub fn setting(this: &Io, name: &str) -> String;
@@ -120,8 +122,13 @@ impl Io {
         else {
             return false;
         };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Health {
+            app: String,
+        }
         r.status == 200
-            && serde_json::from_slice::<Value>(&r.body).is_ok_and(|v| v["app"] == "openmausbot")
+            && serde_json::from_slice::<Health>(&r.body).is_ok_and(|v| v.app == "openmausbot")
             && self.ms() < until
     }
 }
