@@ -113,14 +113,39 @@ from an earlier consent.
 
 The runtime must fence writers on consent and support prepare, archive,
 HEAD verification and thaw. The lease lasts at most 85 seconds.
-The object checks SHA-256 against the runtime receipt before storage and
-after reading back the 64 KiB chunks. It publishes the pin and head
-together, keeps earlier generations, and rechecks the alarm, pause and
-visit counter before stop. It refuses snapshots over 8 MiB and new
-transfers above 800 million bytes of SQLite storage. Failed transfers
-can leave unreachable chunks. Storage exhaustion prevents further
-protected stops. A sudden disk loss can lose all changes since the last
-accepted snapshot.
+One authenticated GET streams the encrypted archive into the object.
+It reads 64 KiB at a time, requires an exact byte count and EOF, and
+compares SHA-256 with the supervisor receipt. It syncs every 16 chunks
+and at completion, then verifies each stored chunk and the full digest.
+The object checks the freeze and commits the pin, head and end of the
+immutable chunk range in one transaction. A retry can reuse only space
+after that range. Earlier lease-keyed backups remain readable.
+Before stopping, it rechecks the alarm, pause, freeze and visit counter.
+A failed transfer or verification prevents a stop. A sudden disk loss
+can lose all changes since the last accepted snapshot.
+
+## Backup limits
+
+The cap is 32 MiB per encrypted generation, or 512 SQLite values. This
+covers more than twice the initial stock archive size. Hashing and
+storage run inside the [Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/).
+The [outer Worker](https://developers.cloudflare.com/workers/platform/limits/)
+passes the export response through. The object checks the digest before
+sending headers and reads the immutable chunks again as the client
+consumes the fixed-length response.
+
+Before transfer the object reserves space under 800 million bytes of
+SQLite storage, allowing 4 KiB per chunk for overhead plus 64 KiB for
+metadata. It checks actual usage during transfer. It reserves up to
+16,384 chunk writes per UTC day across all attempts, including failures.
+That covers 32 full-sized transfers and leaves room for alarms and
+other writes within the [account's free allowance](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+These local checks cannot reserve account capacity against other users.
+Allow for prior generations and SQLite overhead when planning retention.
+No committed generations are deleted. Insufficient capacity prevents
+further protected stops. Keep an independent verified export of the
+whole chain before changing storage or reverting to an older Worker
+that cannot read streamed generations.
 
 ## Maintenance and recovery
 

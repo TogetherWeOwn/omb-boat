@@ -11,11 +11,24 @@ extern "C" {
     #[wasm_bindgen(method)]
     pub fn storage_bytes(this: &Io) -> f64;
     #[wasm_bindgen(method, catch)]
-    pub fn chunk(this: &Io, key: &str) -> Result<Uint8Array>;
+    pub fn chunk(this: &Io, key: &str) -> Result<JsValue>;
     #[wasm_bindgen(method, catch)]
-    pub fn append(this: &Io, key: &str, bytes: &[u8]) -> Result<()>;
+    pub fn stage(this: &Io, index: usize, bytes: &Uint8Array) -> Result<()>;
     #[wasm_bindgen(method, catch)]
-    pub fn publish(this: &Io, key: &str, receipt: &str) -> Result<()>;
+    pub fn publish(this: &Io, key: &str, receipt: &str, first: usize, end: usize) -> Result<()>;
+    #[wasm_bindgen(method, catch)]
+    pub async fn download(
+        this: &Io,
+        url: &str,
+        options: &str,
+        timeout: f64,
+        expected: usize,
+    ) -> Result<JsValue>;
+    pub type Download;
+    #[wasm_bindgen(method, catch)]
+    pub async fn take(this: &Download, size: usize) -> Result<JsValue>;
+    #[wasm_bindgen(method)]
+    pub fn close(this: &Download);
     #[wasm_bindgen(method, catch)]
     pub async fn alarm_time(this: &Io) -> Result<JsValue>;
     #[wasm_bindgen(method)]

@@ -5,6 +5,8 @@ import { Miniflare, convertV4MiniflareOptions, Response, WebSocketPair } from "m
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 
+const pilotBytes=13_408_459
+const maxBytes=32*1024*1024
 const origin = "https://fixture.example.workers.dev"
 const boat = "https://fixture-8787.on.boat.dev"
 const key = Buffer.alloc(32, 1).toString("base64url")
@@ -40,11 +42,38 @@ async function fixture(t) {
     modules:[
       {type:"ESModule",path:"test-clock.mjs",contents:`
         import worker, {Home as Base} from "./worker.mjs"
+        import {initSync} from "./pkg/omb_edge.js"
         export default worker
         export class Home extends Base {
+          constructor(ctx,env) {
+            super(ctx,env)
+            const legacy=${JSON.stringify(lab.legacy)}
+            if (legacy && !this.read("head")) {
+              this.write("head",JSON.stringify(legacy))
+              this.write("pin/1",JSON.stringify(legacy))
+              this.storage.kv.put("archive/"+legacy.lease+"/0",new Uint8Array(legacy.bytes).fill(41))
+            }
+          }
+          async fetch(req) {
+            const response=await super.fetch(req)
+            if (new URL(req.url).origin!=="https://status.invalid")return response
+            return Response.json({
+              ...await response.json(),
+              wasmBytes:initSync().memory.buffer.byteLength,
+              dbBytes:super.storage_bytes(),
+              committed:this.read("committed"),
+              budget:this.read("archiveBudget"),
+            })
+          }
+          storage_bytes(){return ${lab.usedBytes??"super.storage_bytes()"}}
+          read(key){
+            if (key==="archiveBudget" && ${!!lab.exhausted})return JSON.stringify([Math.floor(this.now()/86400000),16384])
+            return super.read(key)
+          }
           now(){return Date.now()+${offset}}
           async alarm_time(){return ${lab.badAlarm?"null":"super.alarm_time()"}}
           chunk(key){
+            if (key===${JSON.stringify(lab.missing)}) return undefined
             const bytes=super.chunk(key)
             if(bytes && ${!!lab.badRead})bytes[0]^=1
             return bytes
@@ -88,6 +117,7 @@ async function fixture(t) {
       assert.equal(url.origin, boat)
       if (url.pathname.startsWith("/_omb/")){
         assert.equal(req.headers.get("authorization"),"Bearer "+bindings.RUNTIME_TOKEN)
+        assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
         if (url.pathname==="/_omb/prepare"){
           const {lease,generation,expiresAt,parentSha256}=JSON.parse(body)
           lab.lease=lease
@@ -101,9 +131,11 @@ async function fixture(t) {
           return Response.json({ok:true})
         }
         assert.equal(req.headers.get("x-omb-lease"),lab.lease)
-        if(req.method==="HEAD")return new Response(null,{status:lab.frozen || 200})
+        const headers={"content-type":"application/octet-stream","cache-control":"no-store"}
+        if(req.method==="HEAD")return new Response(null,{status:lab.frozen || 200,headers:{...headers,"content-length":String(lab.data.length)}})
         if(lab.onArchive)await lab.onArchive()
-        return new Response(lab.corrupt?Buffer.alloc(lab.data.length):lab.data)
+        if(lab.stream)return new Response(lab.stream(),{headers})
+        return new Response(lab.corrupt?Buffer.alloc(lab.data.length):lab.data,{headers})
       }
       assert.equal(req.headers.get("x-omb-runtime"),bindings.RUNTIME_TOKEN)
       assert.match(req.headers.get("cookie"),/_port_auth=synthetic-port/)
@@ -477,7 +509,7 @@ test("failed storage readback, excess size, clock skew and unconfirmed alarm pre
   lab.badRead=false
   lab.badAlarm=true
   await lab.restart()
-  lab.receipt={bytes:8388609}
+  lab.receipt={bytes:maxBytes+1}
   await lab.tick()
   assert.equal((await lab.status()).generation,0)
   lab.receipt={}
@@ -500,6 +532,7 @@ test("visit after dispatch wakes once, even with no next scheduled deadline",asy
   lab.onStop=async()=>{started();await gate}
   const tick=lab.tick()
   await stop
+  assert.equal((await lab.status()).wakeAt,null)
   const visit=await lab.visit("/app")
   release()
   await tick
@@ -522,14 +555,138 @@ test("workerd alarm reconciles a committed stop with no browser or cron delivery
   assert.equal(status.wakeAt,lab.due-120000)
 })
 
-test("maximum encrypted archive round-trips through SQLite storage",async t=>{
+function fragmented(data) {
+  let n=0
+  return new ReadableStream({
+    pull(controller) {
+      if(n===data.length)return controller.close()
+      const end=Math.min(n+17011,data.length)
+      controller.enqueue(data.subarray(n,end))
+      n=end
+    },
+  })
+}
+
+async function exported(lab,generation,expected) {
+  const response=await lab.admin("export/"+generation)
+  assert.equal(response.status,200)
+  assert.equal(response.headers.get("content-length"),String(expected.length))
+  const hash=createHash("sha256")
+  for await (const chunk of response.body) hash.update(chunk)
+  assert.equal(hash.digest("hex"),createHash("sha256").update(expected).digest("hex"))
+}
+
+for(const bytes of [pilotBytes-1,pilotBytes,pilotBytes+1,maxBytes-1,maxBytes]) {
+  test("pilot and cap round-trip "+bytes+" encrypted bytes after restart",async t=>{
+    const lab=await fixture(t)
+    lab.data=Buffer.alloc(bytes,23)
+    lab.data[bytes-1]=79
+    if(bytes===pilotBytes)lab.stream=()=>fragmented(lab.data)
+    await lab.idle()
+    assert.notEqual(lab.power.nextDueAt,lab.due)
+    const start=lab.calls.length
+    await lab.tick()
+    const requests=lab.calls.slice(start)
+    const state=await lab.status()
+    assert.equal(state.stopRequests,1)
+    assert.equal(state.wakeAt,lab.due-120000)
+    assert.equal(requests.filter(c=>c.method==="GET"&&c.path==="/_omb/archive").length,1)
+    assert.ok(requests.length<50)
+    assert.equal(Number(state.committed),Math.ceil(bytes/65536))
+    assert.equal(JSON.parse(state.budget)[1],Math.ceil(bytes/65536))
+    assert.ok(state.wasmBytes<4*1024*1024)
+    await lab.restart()
+    await exported(lab,1,lab.data)
+    const after=await lab.status()
+    assert.ok(after.wasmBytes<4*1024*1024)
+    t.diagnostic(JSON.stringify({bytes,requests:requests.length,sqlite:state.dbBytes,backupWasm:state.wasmBytes,exportWasm:after.wasmBytes}))
+  })
+}
+
+test("refuse before download on empty or excessive receipt, insufficient storage or exhausted daily writes",async t=>{
   const lab=await fixture(t)
-  lab.data=Buffer.alloc(8*1024*1024,23)
   await lab.idle()
+  lab.data=Buffer.alloc(maxBytes+1,19)
+  for(const [bytes,usedBytes,exhausted] of [[maxBytes+1,0,false],[0,0,false],[maxBytes,790_000_000,false],[pilotBytes,800_000_000,false],[pilotBytes,0,true]]) {
+    Object.assign(lab,{receipt:{bytes},usedBytes,exhausted})
+    await lab.restart()
+    await lab.tick()
+    assert.equal(lab.lease,null)
+    assert.equal((await lab.status()).generation,0)
+  }
+  assert.equal(lab.calls.filter(c=>c.path==="/_omb/thaw").length,3)
+  assert.ok(!lab.calls.some(c=>c.path==="/_omb/archive"||c.path.endsWith("/stop")))
+})
+
+test("short, trailing and corrupted pilot transfers reuse only uncommitted chunks",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.badAlarm=true
+  await lab.restart()
+  const previous=lab.data
+  await lab.tick()
+  const pin=await (await lab.admin("export/head")).json()
+  lab.data=Buffer.alloc(pilotBytes,57)
+  let highWater
+  for(const delta of [-1,1,0]){
+    const body=Buffer.alloc(pilotBytes+delta,57)
+    if(!delta)body[body.length-1]^=1
+    lab.stream=()=>fragmented(body)
+    await lab.tick()
+    assert.equal(lab.lease,null)
+    const state=await lab.status()
+    assert.equal(state.generation,1)
+    assert.equal(state.stopRequests,0)
+    assert.deepEqual(await (await lab.admin("export/head")).json(),pin)
+    assert.equal(Number(state.committed),3)
+    highWater??=state.dbBytes
+    assert.ok(state.dbBytes<highWater+1024*1024)
+    await lab.restart()
+  }
+  lab.stream=null
+  lab.badAlarm=false
+  lab.missing="chunk/207"
+  await lab.restart()
+  await lab.tick()
+  assert.equal((await lab.status()).generation,1)
+  assert.equal(lab.lease,null)
+  lab.missing=undefined
+  await lab.restart()
   await lab.tick()
   assert.equal((await lab.status()).stopRequests,1)
+  assert.equal(lab.parent,pin.sha256)
+  await exported(lab,1,previous)
+  await exported(lab,2,lab.data)
+  lab.badRead=true
   await lab.restart()
-  const restored=await lab.admin("export/1")
-  assert.equal(restored.status,200)
-  assert.equal(createHash("sha256").update(Buffer.from(await restored.arrayBuffer())).digest("hex"),lab.sha)
+  assert.notEqual((await lab.admin("export/2")).status,200)
+})
+
+test("signed sleep consent moves, cancels or brings the power deadline too close",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.due=Date.now()+180000
+  await lab.tick()
+  assert.ok(!lab.calls.some(c=>c.path==="/_omb/prepare"||c.path.endsWith("/stop")))
+  lab.due=lab.power.nextDueAt+3600000
+  await lab.tick()
+  assert.equal((await lab.status()).wakeAt,lab.due-120000)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/sleep")&&c.method==="POST").length,2)
+})
+
+
+test("legacy lease pins stay readable before and after the first streamed generation",async t=>{
+  const lab=await fixture(t)
+  const data=Buffer.alloc(512,41)
+  const sha256=createHash("sha256").update(data).digest("hex")
+  lab.legacy={generation:1,lease:"a".repeat(32),bytes:data.length,sha256,expiresAt:1}
+  await lab.restart()
+  await lab.idle()
+  await exported(lab,1,data)
+  await lab.tick()
+  assert.equal(lab.parent,sha256)
+  assert.equal((await lab.status()).stopRequests,1)
+  await lab.restart()
+  await exported(lab,1,data)
+  await exported(lab,2,lab.data)
 })

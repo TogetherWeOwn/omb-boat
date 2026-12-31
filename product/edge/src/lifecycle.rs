@@ -245,6 +245,7 @@ impl State {
                 && visits == counter(io, "visits")?
                 && !paused(io)?
                 && io.ms() < until
+                && io.archive_budget(1)?.is_some()
             {
                 self.suspend(io, visits, until).await?;
                 return Ok(false);

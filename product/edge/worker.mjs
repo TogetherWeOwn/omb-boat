@@ -1,4 +1,4 @@
-import { initSync, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
+import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -113,13 +113,14 @@ export class Home {
   delay(ms) { return new Promise(resolve=>setTimeout(resolve,ms)) }
   storage_bytes() { return this.storage.sql.databaseSize }
   chunk(key) { return this.storage.kv.get(key) }
-  append(key, bytes) {
-    if (this.chunk(key) !== undefined) throw new Error("Immutable chunk")
-    this.storage.kv.put(key, bytes.slice())
+  stage(index, bytes) {
+    if (index < Number(this.read("committed") ?? 0)) throw new Error("Immutable chunk")
+    this.storage.kv.put("chunk/"+index, bytes)
   }
-  publish(key, receipt) {
+  publish(key, receipt, first, end) {
     this.storage.transactionSync(()=>{
-      if (this.read(key) !== undefined) throw new Error("Immutable pin")
+      if (this.read(key) !== undefined || first !== Number(this.read("committed") ?? 0)) throw new Error("Immutable pin")
+      this.write("committed",String(end))
       this.write(key,receipt)
       this.write("head",receipt)
     })
@@ -141,6 +142,28 @@ export class Home {
     } finally { clearTimeout(timer) }
   }
 
+  async download(url, options, timeout, expected) {
+    const abort = new AbortController()
+    const timer = setTimeout(()=>abort.abort(), timeout)
+    const close = () => { clearTimeout(timer); abort.abort() }
+    try {
+      const r = await fetch(url, {...JSON.parse(options), signal:abort.signal, redirect:"manual", cache:"no-store"})
+      const length = r.headers.get("content-length")
+      if (r.status !== 200 || (length !== null && length !== String(expected))) throw new Error("Invalid archive")
+      const reader = r.body.getReader({mode:"byob"})
+      return {
+        close,
+        async take(size) {
+          const {value,done} = await reader.readAtLeast(size,new Uint8Array(size))
+          return done ? new Uint8Array() : value
+        },
+      }
+    } catch (error) {
+      close()
+      throw error
+    }
+  }
+
   async alarm() { await this.controller.cycle(this,false) }
 
   async fetch(req) {
@@ -150,8 +173,18 @@ export class Home {
     if (origin === "https://activate.invalid") return json(await this.controller.activate(this,await req.text()))
     if (origin === "https://export.invalid") {
       const target = new URL(req.url).pathname.slice(1)
-      const bytes = export_archive(this,target)
-      return target==="head" ? json(bytes) : new Response(bytes,{headers:{"content-type":"application/octet-stream","cache-control":"no-store"}})
+      if (target==="head") return json(export_head(this))
+      const archive = export_archive(this,target)
+      const {readable,writable} = new FixedLengthStream(archive.bytes)
+      const source = new ReadableStream({
+        pull(controller) {
+          const chunk = archive.next_chunk()
+          if (chunk) controller.enqueue(chunk)
+          else controller.close()
+        },
+      })
+      source.pipeTo(writable).finally(()=>archive.free()).catch(()=>{})
+      return new Response(readable,{headers:{"content-type":"application/octet-stream","cache-control":"no-store, no-transform"}})
     }
     if (origin === "https://status.invalid") {
       return new Response(this.controller.status(this), {headers:{"content-type":"application/json","cache-control":"no-store"}})
