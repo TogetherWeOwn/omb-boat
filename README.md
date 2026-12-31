@@ -6,6 +6,22 @@ The [handoff](docs/t3-handoff.md) records the first pilot and the remaining work
 [decision log](docs/progress.tsv) tracks milestones, review evidence, and blockers.
 Use disposable data for the pilot.
 
+## Integrated pilot status
+
+The Rust [Worker](product/edge/README.md), [Home adapter](product/home/README.md),
+[private runtime](product/runtime/README.md), and [backup and restore tools](product/vault/README.md)
+are on main.
+
+On December 31, 2026, the pilot completed a normal stop at **05:08:52 UTC**.
+The generation 1 export verified in external storage, and an isolated restore
+recovered **345 files**. A cold visit received HTTP 202 at **05:19:01.980 UTC**.
+Two sessions opened before the pilot verified that a write for one stock
+starter routine was rejected before it could change Home.
+
+An unattended scheduled wake and recovery on a replacement machine still need
+live proof. The pilot remains on hold. Follow the
+[release verification and private handoff](docs/t3-handoff.md#release-and-prove-it).
+
 ## Language
 
 Use Rust for the controller, Boat client, wake scheduling, backup and restore tools, and the experiments that test them. Target Rust compiled to WebAssembly for the Cloudflare Worker. Keep any required JavaScript bindings small and explain why they are needed. Keep OpenMausBot on its original upstream release.
