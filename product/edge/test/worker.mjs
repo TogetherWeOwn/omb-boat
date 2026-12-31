@@ -122,7 +122,7 @@ async function fixture(t,{metrics=false}={}) {
         }
         if (url.pathname === base+"/resume") {
           assert.deepEqual(JSON.parse(body),{ttlSeconds:900})
-          return new Response(null,{status:lab.resumeStatus || 202})
+          return new Response(lab.resumeBody ?? null,{status:lab.resumeStatus || 202})
         }
         if (url.pathname === base+"/stop") {
           if (lab.onStop) await lab.onStop()
@@ -402,6 +402,22 @@ test("late health cannot authorize traffic",async t=>{
   lab.delay=3200
   assert.equal((await lab.visit()).status,503)
   assert.ok(!lab.calls.some(c=>c.path==="/"))
+})
+
+test("a resume keeps its HTTP status even when the unused body exceeds the control limit",async t=>{
+  for(const status of [202,503]) {
+    const lab=await fixture(t)
+    await lab.login()
+    lab.resumeStatus=status
+    lab.resumeBody=new Uint8Array(300_000)
+    await lab.visit()
+    await lab.restart()
+    const report=await lab.status()
+    assert.equal(report.resumeRequests,1)
+    assert.equal(report.lastResumeHttpStatus,status)
+    assert.equal(report.resumeAccepted,status===202 ? 1 : 0)
+    assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  }
 })
 
 test("read-only evidence and bounded reconciliation after an interrupted dispatch",async t=>{
@@ -811,6 +827,7 @@ async function maintenance(t) {
   await lab.tick()
   const {generation,sha256}=await (await lab.admin("export/head")).json()
   const auth={authorization:"Bearer "+bindings.EXPORT_KEY}
+  lab.activationReceipt=(pauseId=lab.pauseId)=>({generation,sha256,boatMachineId:lab.machine.id,pauseId})
   lab.pause=()=>lab.send("/_omb/pause",{method:"POST",headers:auth})
   lab.beginPause=async()=>{
     const reply=await lab.pause()
@@ -832,6 +849,22 @@ async function maintenance(t) {
   return lab
 }
 
+test("a lost activation receipt survives a newer backup without replaying the old write",async t=>{
+  const lab=await maintenance(t)
+  lab.loseReply=true
+  await lab.replace()
+  assert.equal((await lab.activate()).status,503)
+  lab.loseReply=false
+  await lab.tick()
+  await lab.restart()
+  const advanced=await lab.status()
+  assert.equal(advanced.generation,2)
+  assert.deepEqual(advanced.lastActivation,lab.activationReceipt())
+  assert.notEqual((await lab.activate()).status,200)
+  await lab.beginPause()
+  assert.equal((await lab.status()).lastActivation,null)
+})
+
 test("status identifies the initial target before any visit without binding or waking",async t=>{
   const lab=await fixture(t)
   lab.noWrites=true
@@ -841,6 +874,7 @@ test("status identifies the initial target before any visit without binding or w
   assert.equal(response.headers.get("cache-control"),"no-store")
   assert.deepEqual(await response.json(),{
     boatMachineId:bindings.BOAT_MACHINE_ID,paused:false,generation:0,wakeAt:null,
+    lastActivation:null,lastResumeHttpStatus:null,
     resumeRequests:0,resumeAccepted:0,stopRequests:0,
   })
   lab.noWrites=false
@@ -862,7 +896,7 @@ test("status follows the committed binding across deployment and activation",asy
   const reply=await lab.activate()
   assert.equal(reply.status,200)
   assert.deepEqual(await reply.json(),{paused:false,boatMachineId:replacement})
-  assert.deepEqual(await lab.status(),{...before,boatMachineId:replacement})
+  assert.deepEqual(await lab.status(),{...before,boatMachineId:replacement,lastActivation:lab.activationReceipt()})
   assert.equal(lab.calls.length,n)
 })
 
@@ -943,7 +977,7 @@ test("a delayed replacement activation cannot clear a newer pause without its ID
   assert.equal((await lab.activate()).status,200)
   assert.equal(arms,1)
   assert.equal(lab.calls.length,calls)
-  assert.deepEqual(await lab.status(),{...paused,paused:false,boatMachineId:replacement})
+  assert.deepEqual(await lab.status(),{...paused,paused:false,boatMachineId:replacement,lastActivation:lab.activationReceipt()})
 })
 
 test("legacy pause markers require a fresh pause before replacement activation",async t=>{
@@ -972,7 +1006,7 @@ test("a lost pause reply can be recovered before cancelling maintenance on the o
   assert.notEqual((await lab.activate({pauseId:undefined})).status,200)
   assert.deepEqual(await lab.status(),{...before,paused:true})
   assert.equal((await lab.activate()).status,200)
-  assert.deepEqual(await lab.status(),before)
+  assert.deepEqual(await lab.status(),{...before,lastActivation:lab.activationReceipt()})
 })
 
 test("a new pause blocks prior activation retries and allows an explicit same-machine rollback",async t=>{
@@ -989,7 +1023,7 @@ test("a new pause blocks prior activation retries and allows an explicit same-ma
   assert.equal((await lab.activate({pauseId:second.pauseId})).status,200)
   assert.notEqual((await lab.activate()).status,200)
   assert.equal((await lab.activate({pauseId:second.pauseId})).status,200)
-  assert.deepEqual(await lab.status(),{...original,boatMachineId:replacement})
+  assert.deepEqual(await lab.status(),{...original,boatMachineId:replacement,lastActivation:lab.activationReceipt(second.pauseId)})
 })
 
 test("a failed activation transaction leaves the original binding paused through restart",async t=>{

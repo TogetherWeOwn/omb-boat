@@ -149,6 +149,10 @@ export class Home {
     const timer = setTimeout(() => abort.abort(), timeout)
     try {
       const r = await fetch(url, {...JSON.parse(options), signal:abort.signal, redirect:"manual", cache:"no-store"})
+      if (max === 0) {
+        r.body?.cancel().catch(()=>{})
+        return [r.status, new Uint8Array(), []]
+      }
       return [r.status, await bounded(r.body, max), r.headers.getAll("set-cookie")]
     } finally { clearTimeout(timer) }
   }

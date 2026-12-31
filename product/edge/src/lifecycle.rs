@@ -188,6 +188,7 @@ impl State {
                     observed_at: None,
                 };
                 self.save(io)?;
+                io.write("lastResumeHttpStatus", "0")?;
                 increment(io, "resumeRequests")?;
                 let r = io
                     .boat(
@@ -197,6 +198,7 @@ impl State {
                         until,
                     )
                     .await?;
+                io.write("lastResumeHttpStatus", &r.status.to_string())?;
                 if r.status == 202 {
                     increment(io, "resumeAccepted")?;
                 }
@@ -468,11 +470,28 @@ impl Controller {
         let head = pin(io, "head")?;
         let machine = match io.read("machine")? {
             Some(bound) if paused || bound == configured => bound,
-            None if head.is_none() => configured,
+            None if head.is_none() => configured.clone(),
             _ => return Err(JsValue::NULL),
         };
+        let last_activation = if !paused && machine == configured && head.is_some() {
+            io.read("activation")?
+                .map(|s| serde_json::from_str::<Activation>(&s).map_err(|_| JsValue::NULL))
+                .transpose()?
+                .filter(|a| a.boat_machine_id == machine)
+                .map(|a| {
+                    json!({
+                        "generation":a.generation, "sha256":a.sha256,
+                        "boatMachineId":a.boat_machine_id, "pauseId":a.pause_id,
+                    })
+                })
+        } else {
+            None
+        };
+        let last_status = counter(io, "lastResumeHttpStatus")?;
         Ok(json!({
             "boatMachineId":machine,
+            "lastActivation":last_activation,
+            "lastResumeHttpStatus":(last_status != 0).then_some(last_status),
             "resumeRequests":counter(io,"resumeRequests")?,
             "resumeAccepted":counter(io,"resumeAccepted")?,
             "stopRequests":counter(io,"stopRequests")?,

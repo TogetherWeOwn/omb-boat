@@ -124,7 +124,11 @@ impl Io {
             &format!("https://boat.dev/api/v1{target}"),
             options,
             until.min(self.ms() + 6000),
-            256 * 1024,
+            if method == "POST" && path == "/resume" {
+                0
+            } else {
+                256 * 1024
+            },
         )
         .await
     }

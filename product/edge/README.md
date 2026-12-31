@@ -89,8 +89,16 @@ receive a second request. There is no automatic replacement.
 Read `GET /_omb/status` using `Authorization: Bearer EXPORT_KEY` without
 an Origin header. The private, uncached JSON includes `boatMachineId`,
 `paused`, `generation`, `wakeAt` (Unix milliseconds or null),
-`resumeRequests`, `resumeAccepted` and `stopRequests`. Reading it makes
-no Boat or app request, schedules no alarm and writes no state.
+`resumeRequests`, `resumeAccepted`, `lastResumeHttpStatus`, `lastActivation`
+and `stopRequests`. Reading it makes no Boat or app request, schedules no
+alarm and writes no state. Keep the entire response private.
+
+The Worker records each resume dispatch before sending it. Only an HTTP
+202 response increments the acceptance count. It records the status as
+soon as headers arrive and discards the unused body. A null status means
+no response was recorded for the last dispatch or no resume was issued.
+Compare the counters with Boat's periods before assuming the machine is
+still off. A lost reply can leave an accepted start uncounted.
 Before the first authenticated visit the ID is the configured
 `BOAT_MACHINE_ID`. That visit records the binding. While paused, status
 continues to identify the recorded machine even after replacement
@@ -203,8 +211,12 @@ If the activation reply is lost, repeat the same request with the same
 pause ID. While the binding and pin are still current, an exact retry
 reads the receipt without scheduling another alarm or resetting lifecycle
 state. A newer pin, another pause or a retired machine invalidates that
-retry. If a pause races activation, confirm a fresh pause and verify the
-pin and target again before proceeding.
+retry. If a backup advanced the pin, read `lastActivation` from status.
+The receipt identifies the committed machine, pause ID, generation and
+SHA-256. Require all four to match the saved request and verify that the
+current generation is at least the restored generation. A paused or
+unactivated Home has no active receipt. If a pause races activation,
+confirm a fresh pause and verify the pin and target again before proceeding.
 
 For an intentional cancellation **before fencing**, retain the current
 bindings and use the latest pause ID and verified pin to reactivate the
