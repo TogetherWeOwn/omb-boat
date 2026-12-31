@@ -277,16 +277,29 @@ impl Boat {
         self.run(&["stop", id, "--json"], "stop")
     }
 
-    pub fn exec(&self, id: &str, argv: &[&str]) -> Result<()> {
+    fn exec_output(&self, id: &str, argv: &[&str]) -> Result<Output> {
         self.check_holds(id)?;
         let args = ["exec", id, "--timeout", "300", "--"];
+        let reply = self.output(args.into_iter().chain(argv.iter().copied()))?;
         ensure!(
-            self.output(args.into_iter().chain(argv.iter().copied()))?
-                .status
-                .success(),
+            reply.status.success(),
             "Boat runtime command failed; remote stage remains unconfirmed"
         );
+        Ok(reply)
+    }
+
+    pub fn exec(&self, id: &str, argv: &[&str]) -> Result<()> {
+        self.exec_output(id, argv)?;
         Ok(())
+    }
+
+    pub fn exec_text(&self, id: &str, argv: &[&str]) -> Result<String> {
+        let reply = self.exec_output(id, argv)?;
+        ensure!(
+            reply.stdout.len() <= 1024,
+            "Boat command reply exceeded its receipt limit"
+        );
+        String::from_utf8(reply.stdout).map_err(|_| anyhow!("Boat command reply is not UTF-8"))
     }
 
     pub fn put(&self, id: &str, local: &Path, remote: &str) -> Result<()> {
@@ -394,7 +407,7 @@ impl Boat {
         Ok(())
     }
 
-    pub fn host(&self, id: &str) -> Result<Hosting> {
+    pub fn host(&self, id: &str, directory: &Path) -> Result<Hosting> {
         self.check_holds(id)?;
         let value = self.json(
             &["host", id, "8787", "--private", "--localhost"],
@@ -423,18 +436,26 @@ impl Boat {
                 && url.password().is_none(),
             "unexpected Boat port origin"
         );
-        let pairs = url.query_pairs().collect::<Vec<_>>();
-        let [(name, port_auth)] = pairs.as_slice() else {
-            return Err(anyhow!("invalid Boat port authentication"));
-        };
-        ensure!(
-            name == "_token" && credential(port_auth),
-            "invalid Boat port authentication"
-        );
-        Ok(Hosting {
-            origin,
-            port_auth: port_auth.to_string(),
-        })
+        let mut token = None;
+        let mut generation = None;
+        for (name, value) in url.query_pairs() {
+            ensure!(credential(&value), "invalid private port query value");
+            match name.as_ref() {
+                "_token" if token.is_none() => token = Some(value),
+                "_generation" if generation.is_none() => generation = Some(value),
+                _ => return Err(anyhow!("unexpected Boat private port query parameters")),
+            }
+        }
+        ensure!(token.is_some(), "Boat private port token is missing");
+        let query = url.query().context("Boat private port query is missing")?;
+        let port_auth = Request {
+            origin: &origin,
+            path: &format!("/?{query}"),
+            headers: &[],
+            body: None,
+        }
+        .port_cookie(directory)?;
+        Ok(Hosting { origin, port_auth })
     }
 
     pub fn create_key(&self, id: &str, name: &str) -> Result<Key> {

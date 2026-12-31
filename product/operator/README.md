@@ -54,7 +54,8 @@ before it creates a machine. The task label is `personal-home` so this
 persistent VM stays outside issue-based build sandbox cleanup. The VM gets
 no account environment secrets, open
 outbound networking, Boat-only inbound access, and token-gated HTTPS on
-localhost port 8787. The operator installs both binaries under
+localhost port 8787. It exchanges the token URL privately for Boat's issued
+port cookie. The operator installs both binaries under
 `/home/user/omb/bin`, verifies their uploaded hashes, and stages the private
 configuration under `/home/user/omb`. The sandbox needs the stock runtime's
 Docker prerequisites and passwordless `sudo -n setcap`. The trusted Vault
@@ -150,7 +151,11 @@ generation.
    machine contradicts the loss claim.
 6. Run `op recover --runtime "$runtime_bin" --vault "$vault_bin"`.
    Recovery verifies the pin off-Boat, copies its ciphertext ancestry to
-   the replacement, and invokes Vault restore to the absent data directory.
+   the replacement, and verifies the root-owned staging executable against
+   the trusted binary digest. Vault restores with numeric UID and GID
+   preservation inside root-only staging. GNU `mv --no-copy --no-clobber`
+   publishes the verified directory on the same filesystem. The operator
+   checks the published device and inode before permitting startup.
    The original Home UUID and bootstrap secret remain bound to the restored
    data. The replacement gets a new VM, private port and runtime token.
 7. Run `op start` and export replacement bindings using a new scoped key.
@@ -177,12 +182,14 @@ The operator reconciles exact labels and owner identity. It blocks a second
 request when the first outcome remains unresolved or the labels match multiple
 machines. Preserve the journal and use Boat's provider records for resolution.
 
-A failed transfer leaves the prior pin in place. Retry the export with the same
-operator directory. If restore lost its success reply and Boat already has the
-destination, keep it offline. Vault refuses a second publication over that
-path. Verify and reconcile this staging result with the operator's private
-records before moving to another clean replacement. Keep every accepted
-archive and pin. The operator does not delete sandboxes or user data.
+A failed backup transfer leaves the prior pin in place. Retry the export with
+the same operator directory. If restore completed with a lost reply and no
+local staging receipt exists, keep the replacement offline. Vault refuses a
+second restore at that staging path. Verify the staging result against the
+private records before proceeding. A lost publication reply after a recorded
+restore can be reconciled by matching the final directory's device and inode.
+Keep every accepted archive and pin. The operator never deletes sandboxes or
+user data. Root-only staging retains its encrypted inputs and protected key.
 
 ## Run the synthetic checks
 

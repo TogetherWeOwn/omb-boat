@@ -28,6 +28,16 @@ pub fn credential(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
 }
 
+fn cookie_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && value.bytes().all(|byte| {
+            matches!(
+                byte, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e
+            )
+        })
+}
+
 pub struct Request<'a> {
     pub origin: &'a str,
     pub path: &'a str,
@@ -36,12 +46,22 @@ pub struct Request<'a> {
 }
 
 impl Request<'_> {
-    fn send(&self, file: &File, max_bytes: u64, timeout_seconds: u32) -> Result<u16> {
+    fn send(
+        &self,
+        file: &File,
+        max_bytes: u64,
+        timeout_seconds: u32,
+        headers: Option<&Path>,
+    ) -> Result<u16> {
         let quoted = |value: &str| serde_json::to_string(value).expect("serialize string");
         let mut config = format!(
             "url = {}\nmax-filesize = {max_bytes}\nmax-time = {timeout_seconds}\n",
             quoted(&format!("{}{}", self.origin, self.path)),
         );
+        if let Some(path) = headers {
+            let path = path.to_str().context("private header path is not UTF-8")?;
+            config.push_str(&format!("dump-header = {}\n", quoted(path)));
+        }
         for (name, value) in self.headers {
             config.push_str(&format!(
                 "header = {}\n",
@@ -97,7 +117,7 @@ impl Request<'_> {
 
     pub fn response<T: DeserializeOwned>(&self) -> Result<(u16, T)> {
         let mut file = tempfile::tempfile()?;
-        let status = self.send(&file, 128 * 1024, 20)?;
+        let status = self.send(&file, 128 * 1024, 20, None)?;
         ensure!(
             file.metadata()?.len() <= 128 * 1024,
             "private response too large"
@@ -114,9 +134,45 @@ impl Request<'_> {
         Ok(value)
     }
 
+    pub fn port_cookie(&self, directory: &Path) -> Result<String> {
+        let mut headers = NamedTempFile::new_in(directory)?;
+        let body = tempfile::tempfile()?;
+        let status = self.send(&body, 128 * 1024, 20, Some(headers.path()))?;
+        ensure!(
+            status == 302,
+            "Boat private port did not issue an authentication redirect"
+        );
+        headers.as_file_mut().rewind()?;
+        let mut text = String::new();
+        headers
+            .as_file()
+            .take(32 * 1024 + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| anyhow!("invalid Boat private port headers"))?;
+        ensure!(
+            text.len() <= 32 * 1024,
+            "Boat private port headers were too large"
+        );
+        let mut cookies = text.lines().filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.eq_ignore_ascii_case("set-cookie") {
+                return None;
+            }
+            value.trim().split(';').next()?.strip_prefix("_port_auth=")
+        });
+        let value = cookies
+            .next()
+            .context("Boat did not set a private port cookie")?;
+        ensure!(
+            cookie_value(value) && cookies.next().is_none(),
+            "invalid Boat private port cookie"
+        );
+        Ok(value.to_owned())
+    }
+
     pub fn download(&self, directory: &Path, max_bytes: u64) -> Result<NamedTempFile> {
         let mut tempfile = NamedTempFile::new_in(directory)?;
-        let status = self.send(tempfile.as_file(), max_bytes, 300)?;
+        let status = self.send(tempfile.as_file(), max_bytes, 300, None)?;
         ensure!(status == 200, "encrypted export returned HTTP {status}");
         ensure!(
             tempfile.as_file().metadata()?.len() <= max_bytes,

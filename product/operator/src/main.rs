@@ -20,6 +20,11 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 const TASK_LABEL: &str = "personal-home";
+const RESTORE_ROOT: &str = "/home/user/omb/restore-stage";
+const RESTORE_CHAIN: &str = "/home/user/omb/restore-stage/chain";
+const RESTORE_DATA: &str = "/home/user/omb/restore-stage/data";
+const RESTORE_KEY: &str = "/home/user/omb/restore-stage/vault.key";
+const RESTORE_VAULT: &str = "/home/user/omb/restore-stage/omb-vault";
 const ROOT: &str = "/home/user/omb";
 const DATA: &str = "/home/user/omb/data";
 const STATE: &str = "/home/user/omb/runtime-state";
@@ -208,6 +213,12 @@ struct Binaries {
     vault_sha256: String,
 }
 
+#[derive(Copy, Clone, Deserialize, Eq, PartialEq, Serialize)]
+struct TreeIdentity {
+    device: u64,
+    inode: u64,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Machine {
     incarnation: String,
@@ -217,6 +228,7 @@ struct Machine {
     host: Option<Hosting>,
     binaries: Option<Binaries>,
     restore: Option<Pin>,
+    restored_tree: Option<TreeIdentity>,
     resume_pending: bool,
     transfer: Option<Ipv4Addr>,
     worker_key: WorkerKey,
@@ -232,6 +244,7 @@ impl Machine {
             host: None,
             binaries: None,
             restore,
+            restored_tree: None,
             resume_pending: false,
             transfer: None,
             worker_key: WorkerKey::Unissued,
@@ -474,7 +487,7 @@ impl Operator {
         )?;
         self.boat
             .exec(&id, &["chmod", "700", "/home/user/omb/bin", STATE, CHAIN])?;
-        let hosting = self.boat.host(&id)?;
+        let hosting = self.boat.host(&id, &self.dir)?;
         if let Some(source) = source {
             self.state.machine.transfer = Some(source);
             self.save()?;
@@ -504,8 +517,8 @@ impl Operator {
             &id,
             &["sudo", "-n", "setcap", "cap_dac_read_search=ep", VAULT],
         )?;
-        if let Some(pin) = &self.machine().restore {
-            self.restore(&id, pin)?;
+        if let Some(pin) = self.machine().restore.clone() {
+            self.restore(&id, &pin)?;
         } else {
             self.boat.exec(&id, &["mkdir", "-p", "-m", "700", DATA])?;
             self.boat.exec(&id, &["chmod", "700", DATA])?;
@@ -562,26 +575,113 @@ impl Operator {
         Ok(())
     }
 
-    fn restore(&self, id: &str, pin: &Pin) -> Result<()> {
-        self.boat
-            .exec(
+    fn tree_identity(&self, id: &str, path: &str) -> Result<TreeIdentity> {
+        let metadata = self
+            .boat
+            .exec_text(id, &["sudo", "-n", "stat", "--format=%d:%i", "--", path])?;
+        let (device, inode) = metadata
+            .trim()
+            .split_once(':')
+            .context("Boat did not return the restored tree identity")?;
+        Ok(TreeIdentity {
+            device: device.parse()?,
+            inode: inode.parse()?,
+        })
+    }
+
+    fn restore(&mut self, id: &str, pin: &Pin) -> Result<()> {
+        if self.machine().restored_tree.is_none() {
+            self.boat.exec(
                 id,
                 &[
-                    VAULT,
-                    "restore",
-                    "--vault",
-                    CHAIN,
-                    "--key",
-                    VAULT_KEY,
-                    "--generation",
-                    &pin.generation.to_string(),
-                    "--sha256",
-                    &pin.sha256,
-                    "--destination",
+                    "sudo",
+                    "-n",
+                    "install",
+                    "-d",
+                    "-m",
+                    "700",
+                    "-o",
+                    "0",
+                    "-g",
+                    "0",
+                    RESTORE_ROOT,
+                    RESTORE_CHAIN,
+                ],
+            )?;
+            self.boat
+                .exec(id, &["sudo", "-n", "test", "!", "-e", DATA])?;
+            self.boat
+                .exec(id, &["sudo", "-n", "test", "!", "-L", DATA])?;
+            self.copy_restore_input(id, VAULT, RESTORE_VAULT, "700")?;
+            let observed = self
+                .boat
+                .exec_text(id, &["sudo", "-n", "sha256sum", "--", RESTORE_VAULT])?;
+            let binaries = self
+                .machine()
+                .binaries
+                .as_ref()
+                .context("missing Vault binary receipt")?;
+            ensure!(
+                observed.trim() == format!("{}  {RESTORE_VAULT}", binaries.vault_sha256),
+                "root-owned Vault executable does not match the trusted build"
+            );
+            self.copy_restore_input(id, VAULT_KEY, RESTORE_KEY, "600")?;
+            for generation in 1..=pin.generation {
+                self.copy_restore_input(
+                    id,
+                    &format!("{CHAIN}/{generation}.ombv"),
+                    &format!("{RESTORE_CHAIN}/{generation}.ombv"),
+                    "600",
+                )?;
+            }
+            self.boat.exec(id, &[
+                "sudo", "-n", RESTORE_VAULT, "restore", "--vault", RESTORE_CHAIN,
+                "--key", RESTORE_KEY, "--generation", &pin.generation.to_string(),
+                "--sha256", &pin.sha256, "--destination", RESTORE_DATA,
+            ]).context("restore must acknowledge a clean root-owned staging destination before startup")?;
+            self.state.machine.restored_tree = Some(self.tree_identity(id, RESTORE_DATA)?);
+            self.save()?;
+        }
+
+        let restored = self
+            .machine()
+            .restored_tree
+            .context("missing verified restore receipt")?;
+        if self.tree_identity(id, DATA).ok() != Some(restored) {
+            ensure!(
+                self.tree_identity(id, RESTORE_DATA)? == restored,
+                "staged data identity differs from the verified restore"
+            );
+            let _ = self.boat.exec(
+                id,
+                &[
+                    "sudo",
+                    "-n",
+                    "mv",
+                    "--no-copy",
+                    "--no-clobber",
+                    "-T",
+                    "--",
+                    RESTORE_DATA,
                     DATA,
                 ],
-            )
-            .context("restore must acknowledge a clean destination before startup")
+            );
+            ensure!(
+                self.tree_identity(id, DATA).ok() == Some(restored),
+                "restore publication is unresolved; expected the verified tree at the absent data path"
+            );
+        }
+        self.boat
+            .exec(id, &["sudo", "-n", "sync", "-f", "--", ROOT])
+    }
+
+    fn copy_restore_input(&self, id: &str, source: &str, target: &str, mode: &str) -> Result<()> {
+        self.boat.exec(
+            id,
+            &[
+                "sudo", "-n", "install", "-m", mode, "-o", "0", "-g", "0", source, target,
+            ],
+        )
     }
 
     fn start(&mut self) -> Result<()> {

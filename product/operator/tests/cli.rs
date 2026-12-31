@@ -417,14 +417,23 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     lab.provider_change(|p| {
         p["failRestore"] = json!(false);
         p["denyFilePut"] = json!(true);
+        p["failPublish"] = json!(true);
     });
     let transfer = [
         recover.as_slice(),
         &["--transfer-source-ipv4", "192.0.2.24"],
     ]
     .concat();
+    lab.fails(&transfer, "publication is unresolved");
+    lab.fails(&["start"], "incomplete");
+    lab.provider_change(|p| {
+        p["failPublish"] = json!(false);
+        p["lostPublishReply"] = json!(true);
+    });
     lab.ok(&transfer);
     lab.ok(&recover);
+    assert_eq!(lab.count("vault:restore:bx_sample2"), 2);
+    assert_eq!(lab.count("vault:publish:bx_sample2"), 1);
     assert_eq!(lab.count("boat:new"), 2);
     assert_eq!(lab.count("runtime:start:bx_sample2"), 0);
     let replacement = lab.root.path().join("bx_sample2/omb");
@@ -448,6 +457,7 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     lab.ok(&["start"]);
     lab.ok(&["bindings", "--approved-private-deployment", "--issue-key"]);
     let second_bindings = lab.bindings();
+    assert_eq!(second_bindings["BOAT_PORT_AUTH"], "synthetic-cookie:gen17");
     for field in ["BOAT_MACHINE_ID", "BOAT_API_KEY", "RUNTIME_TOKEN"] {
         assert_ne!(first_bindings[field], second_bindings[field]);
     }

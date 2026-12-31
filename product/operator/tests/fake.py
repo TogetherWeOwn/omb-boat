@@ -39,6 +39,68 @@ def sandbox_path(machine, remote):
     return ROOT / machine / remote.removeprefix("/home/user/")
 
 
+def sudo_exec(machine, params, state):
+    assert params[0] == "-n"
+    command, *args = params[1:]
+    def remote(path):
+        return sandbox_path(machine, path)
+
+    if command == "setcap":
+        assert args == ["cap_dac_read_search=ep", "/home/user/omb/bin/omb-vault"]
+    elif command == "install":
+        if args[0] == "-d":
+            assert args[:7] == ["-d", "-m", "700", "-o", "0", "-g", "0"]
+            for path in args[7:]:
+                assert path.startswith("/home/user/omb/restore-stage")
+                remote(path).mkdir(mode=0o700, exist_ok=True)
+        else:
+            assert args[:1] == ["-m"] and args[2:6] == ["-o", "0", "-g", "0"]
+            source, target = args[6:]
+            assert target.startswith("/home/user/omb/restore-stage/")
+            shutil.copyfile(remote(source), remote(target))
+            remote(target).chmod(int(args[1], 8))
+    elif command == "test":
+        assert args[:2] in [["!", "-e"], ["!", "-L"]]
+        path = remote(args[2])
+        if (path.exists() if args[1] == "-e" else path.is_symlink()):
+            die()
+    elif command == "sha256sum":
+        assert args[0] == "--"
+        print(hashlib.sha256(remote(args[1]).read_bytes()).hexdigest() + "  " + args[1])
+    elif command == "stat":
+        assert args[:2] == ["--format=%d:%i", "--"]
+        path = remote(args[2])
+        if not path.exists():
+            die()
+        stat = path.stat()
+        print(f"{stat.st_dev}:{stat.st_ino}")
+    elif command == "mv":
+        assert args[:4] == ["--no-copy", "--no-clobber", "-T", "--"]
+        source, target = map(remote, args[4:])
+        assert source.parent.name == "restore-stage" and target.name == "data"
+        if target.exists() or state.get("failPublish"):
+            return
+        source.rename(target)
+        log("vault:publish:" + machine)
+        if state.get("lostPublishReply"):
+            die()
+    elif command == "sync":
+        assert args == ["-f", "--", "/home/user/omb"]
+    elif command == "/home/user/omb/restore-stage/omb-vault":
+        assert args[0] == "restore"
+        assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
+        assert remote(command).stat().st_mode & 0o777 == 0o700
+        assert remote("/home/user/omb/restore-stage/vault.key").stat().st_mode & 0o777 == 0o600
+        assert remote("/home/user/omb/restore-stage/chain").stat().st_mode & 0o777 == 0o700
+        assert args[-1] == "/home/user/omb/restore-stage/data"
+        log("vault:restore:" + machine)
+        if state.get("failRestore"):
+            die()
+        vault_command([remote(p) if p.startswith("/home/user/") else p for p in args])
+    else:
+        die()
+
+
 def boat():
     args = sys.argv[1:]
     assert args[:3] == ["--org", "personal", "--no-update"]
@@ -119,7 +181,7 @@ def boat():
         assert args[2:5] == ["8787", "--private", "--localhost"]
         reply({"ok": True, "port": 8787, "access": "private", "isProtected": True,
                "localhost": True, "sandboxId": args[1],
-               "url": f"https://{args[1]}-8787.on.boat.dev/?_token=synthetic-port"})
+               "url": f"https://{args[1]}-8787.on.boat.dev/?_token=synthetic-port&_generation=17"})
     elif kind in {"files", "scp"}:
         if kind == "files":
             assert args[1] == "put"
@@ -182,7 +244,7 @@ def boat():
                 sha, path = check.split("  ")
                 assert hashlib.sha256(remote(path).read_bytes()).hexdigest() == sha
         elif command == "sudo":
-            assert params == ["-n", "setcap", "cap_dac_read_search=ep", "/home/user/omb/bin/omb-vault"]
+            sudo_exec(machine, params, state)
         elif command.endswith("/omb-runtime"):
             assert params == ["start"]
             assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
@@ -190,13 +252,6 @@ def boat():
             assert remote("/home/user/omb/home.env").stat().st_mode & 0o777 == 0o600
             log("runtime:start:" + machine)
             (ROOT / machine / "healthy").touch()
-        elif command.endswith("/omb-vault"):
-            assert params[0] == "restore"
-            assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
-            log("vault:restore:" + machine)
-            if state.get("failRestore"):
-                die()
-            vault_command([remote(p) if p.startswith("/home/user/") else p for p in params])
         else:
             die()
     else:
@@ -208,14 +263,25 @@ def curl():
     config = [line.split(" = ", 1) for line in sys.stdin.read().splitlines()]
     headers = dict(json.loads(value).split(": ", 1) for name, value in config if name == "header")
     url = urlparse(json.loads(dict(config)["url"]))
-    assert url.scheme == "https" and not url.query and not url.username
+    assert url.scheme == "https" and not url.username
     assert not any(value in sys.argv for value in headers.values())
     state = load()
     log("https:" + url.path)
     status = 200
-    if url.path == "/api/health":
+    if url.query:
+        assert url.path == "/" and url.hostname.endswith("-8787.on.boat.dev")
+        assert url.query == "_token=synthetic-port&_generation=17"
+        assert not any(url.query in arg for arg in sys.argv)
+        header_file = Path(json.loads(dict(config)["dump-header"]))
+        assert header_file.stat().st_mode & 0o777 == 0o600
+        header_file.write_bytes(
+            b"HTTP/2 302\r\nset-cookie: _port_auth=synthetic-cookie:gen17; Path=/; Secure\r\n"
+            b"location: /\r\n\r\n"
+        )
+        status = 302
+    elif url.path == "/api/health":
         machine = url.hostname.removesuffix("-8787.on.boat.dev")
-        assert headers["Cookie"] == "_port_auth=synthetic-port"
+        assert headers["Cookie"] == "_port_auth=synthetic-cookie:gen17"
         assert headers["X-Omb-Runtime"] == sandbox_path(machine, "/home/user/omb/runtime.token").read_text()
         assert (ROOT / machine / "healthy").exists()
         reply({"app": "openmausbot"})
