@@ -1173,20 +1173,20 @@ test("the current pause ID is restricted to authenticated status on the primary 
   assert.equal(status.headers.get("cache-control"),"no-store")
   assert.equal((await status.json()).pauseId,pauseId)
   const auth={authorization:"Bearer "+bindings.EXPORT_KEY}
-  const denied=[
-    await lab.send("/_omb/status"),
-    await lab.visit("/_omb/status"),
-    await lab.send("/_omb/status",{headers:auth},bookmark),
-    await alias("/_omb/status"),
-    await lab.send("/_omb/status",{headers:{...auth,origin}}),
-    await lab.send("/_omb/status?probe=1",{headers:auth}),
-    await lab.send("/_omb/status",{headers:auth},"https://other.invalid"),
-    await lab.send("/_omb/status",{headers:auth},"https://status.invalid"),
-  ]
-  for(const response of denied) {
+  // Finish reading each refusal before starting the next workerd request.
+  const checkDenied=async request=>{
+    const response=await request
     assert.equal(response.status,403)
     assert.ok(!(await response.text()).includes(pauseId))
   }
+  await checkDenied(lab.send("/_omb/status"))
+  await checkDenied(lab.visit("/_omb/status"))
+  await checkDenied(lab.send("/_omb/status",{headers:auth},bookmark))
+  await checkDenied(alias("/_omb/status"))
+  await checkDenied(lab.send("/_omb/status",{headers:{...auth,origin}}))
+  await checkDenied(lab.send("/_omb/status?probe=1",{headers:auth}))
+  await checkDenied(lab.send("/_omb/status",{headers:auth},"https://other.invalid"))
+  await checkDenied(lab.send("/_omb/status",{headers:auth},"https://status.invalid"))
   assert.ok(!(await (await lab.send("/",{},bookmark)).text()).includes(pauseId))
   assert.ok(!(await (await lab.send()).text()).includes(pauseId))
   assert.equal((await lab.status()).pauseId,pauseId)

@@ -282,10 +282,14 @@ value out of Git and public release evidence.
    form to start a separate host-bound session. Check redirects, page
    loads and read-only APIs on the custom host. For an explicit app origin,
    start browser sign-in at the custom bookmark and verify the callback
-   there. Cross-site OAuth and OAuth started from the old address are
-   unverified. Check authenticated Worker status on workers.dev and confirm
-   the same request on the custom hostname returns HTTP 403. Record results
-   privately.
+   there. On both hosts the Worker blocks browser callbacks marked
+   `Sec-Fetch-Site: cross-site`. Starting OAuth at the old address is
+   unsupported because the hosts have separate sessions and a redirect
+   from the old address to the custom app origin is blocked. If the
+   provider supports manual completion, use the original Home tab and
+   keep the full callback URL private. Check authenticated Worker status
+   on workers.dev. Confirm the same request on the custom hostname
+   returns HTTP 403. Record results privately.
 
 Use disposable data for app write checks and full browser drills,
 including WebSocket traffic.
