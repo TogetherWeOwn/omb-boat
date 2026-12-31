@@ -18,10 +18,23 @@ Use curl 8.4 or newer with its standard certificate store and the official Boat 
 option omitted the operator resolves `boat` from the process's trusted PATH.
 The CLI needs an existing personal sign-in with access to the sandbox operations
 and key list. An account owner can create and revoke scoped keys separately.
-Keep Boat's paid continuation disabled, its wallet empty, and normal disk
-retention and snapshots enabled. The operator reads these settings without
-changing them. Each new or resumed machine needs an included start and at least
-30 minutes of included type-default runtime.
+Keep paid continuation disabled and normal disk retention and snapshots
+enabled. Immediately before a create or resume, the operator requires a
+fresh personal quote with a zero-dollar next start, available default
+capacity, and at least three included starts in each rolling window.
+It requires 35 minutes of included time and 35 minutes before the current
+period ends. The sandbox TTL is 30 minutes. A wallet balance can coexist
+with this included capacity.
+
+Boat documents an account setting that refuses extra starts. The CLI and
+API expose no per-request no-spend reservation. With wallet mode, a
+concurrent start can consume included starts after a zero-dollar quote.
+Other workloads can also consume included VM time after the quote. The
+operator checks headroom and reconciles ambiguous replies. It leaves
+account policy and wallet settings untouched. Use an account with controlled
+concurrent usage when operating under a strict no-spend requirement.
+[Boat extra starts](https://docs.boat.dev/limits#extra-starts)
+[Boat VM overage and wallet](https://docs.boat.dev/billing#wallet)
 
 Create an empty directory with mode 0700. Put the configuration file alongside
 the directory, with mode 0600. Set both origins to exact HTTPS origins
@@ -71,8 +84,10 @@ entries. If the process is interrupted or closure fails, retry the same
 installation to reconcile the recorded exception before proceeding.
 [Boat network policy and SCP](https://docs.boat.dev/cli-reference#boat-network)
 
-`start` checks the stock app health response through the authenticated private port. Allow the
-Worker to manage normal wake, stop, and alarms once its key has been issued.
+`start` allows up to seven minutes for Docker bootstrap and two more minutes
+for the stock app health response through the authenticated private port.
+Allow the Worker to manage normal wake, stop, and alarms once its key has
+been issued.
 [Stock health response](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L12412-L12415)
 
 ## Export Worker bindings privately

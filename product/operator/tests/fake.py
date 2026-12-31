@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Boat, HTTPS and Vault subprocess fixtures for the native operator tests."""
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
+import time
 from urllib.parse import urlparse
 
 ROOT = Path(os.environ["OMB_OPERATOR_FIXTURE"])
@@ -108,6 +110,8 @@ def boat():
     state = load()
     kind = args[0]
     log("boat:" + kind)
+    if kind in {"new", "resume"}:
+        assert (ROOT / "calls").read_text().splitlines()[-2] == "boat:limits"
     if kind == "list":
         assert "--all" in args
         if state.get("failList"):
@@ -123,6 +127,11 @@ def boat():
             matches.append(matches[0])
         reply({"ok": True, "sandboxes": matches})
     elif kind == "limits":
+        if "quoteDelaySeconds" in state:
+            time.sleep(state["quoteDelaySeconds"])
+        if "periodSeconds" in state:
+            period = datetime.now(timezone.utc) + timedelta(seconds=state["periodSeconds"])
+            state["limits"]["planIncluded"]["periodEnd"] = period.isoformat()
         reply(state["limits"])
     elif kind == "data-retention":
         assert args[1] == "status"
@@ -139,7 +148,8 @@ def boat():
         machine = f"bx_sample{len(state['machines']) + 1}"
         state["machines"].append({
             "id": machine, "state": "ready", "access": "owner", "type": "default", "snapshots": True,
-            "labels": labels,
+            "labels": labels, "team": None, "billingMultiplier": 1,
+            "subdomain": machine.removeprefix("bx_"),
         })
         (ROOT / machine).mkdir()
         save(state)
@@ -179,9 +189,10 @@ def boat():
             log("network:close")
     elif kind == "host":
         assert args[2:5] == ["8787", "--private", "--localhost"]
+        subdomain = "other" if state.get("wrongOrigin") else args[1].removeprefix("bx_")
         reply({"ok": True, "port": 8787, "access": "private", "isProtected": True,
                "localhost": True, "sandboxId": args[1],
-               "url": f"https://{args[1]}-8787.on.boat.dev/?_token=synthetic-port&_generation=17"})
+               "url": f"https://{subdomain}-8787.on.boat.dev/?_token=synthetic-port&_generation=17"})
     elif kind in {"files", "scp"}:
         if kind == "files":
             assert args[1] == "put"
@@ -246,6 +257,7 @@ def boat():
         elif command == "sudo":
             sudo_exec(machine, params, state)
         elif command.endswith("/omb-runtime"):
+            assert args[2:4] == ["--timeout", "420"]
             assert params == ["start"]
             assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
             assert remote("/home/user/omb/data").is_dir()
@@ -274,17 +286,23 @@ def curl():
         assert not any(url.query in arg for arg in sys.argv)
         header_file = Path(json.loads(dict(config)["dump-header"]))
         assert header_file.stat().st_mode & 0o777 == 0o600
-        header_file.write_bytes(
-            b"HTTP/2 302\r\nset-cookie: _port_auth=synthetic-cookie:gen17; Path=/; Secure\r\n"
-            b"location: /\r\n\r\n"
+        cookie = b"" if state.get("cookieMissing") else (
+            b"set-cookie: _port_auth=synthetic-cookie:gen17; Path=/; Secure\r\n"
         )
+        header_file.write_bytes(b"HTTP/2 302\r\n" + cookie + b"location: /\r\n\r\n")
         status = 302
     elif url.path == "/api/health":
-        machine = url.hostname.removesuffix("-8787.on.boat.dev")
+        machine = "bx_" + url.hostname.removesuffix("-8787.on.boat.dev")
         assert headers["Cookie"] == "_port_auth=synthetic-cookie:gen17"
         assert headers["X-Omb-Runtime"] == sandbox_path(machine, "/home/user/omb/runtime.token").read_text()
         assert (ROOT / machine / "healthy").exists()
-        reply({"app": "openmausbot"})
+        if state.get("healthFailures", 0):
+            state["healthFailures"] -= 1
+            save(state)
+            status = 503
+            reply({"ok": False})
+        else:
+            reply({"app": "openmausbot"})
     elif url.hostname == "boat.dev":
         assert headers["X-Boat-Org"] == "personal"
         machine = url.path.rsplit("/", 1)[-1]

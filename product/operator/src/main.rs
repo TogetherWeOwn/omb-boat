@@ -348,10 +348,17 @@ impl Operator {
                 "preflight labels already match a Boat sandbox"
             );
             self.boat.require_retention()?;
-            self.boat.limits()?;
             self.state.machine.phase = Phase::Creating;
             self.save()?;
-            let _ = self.boat.create(TASK_LABEL, &incarnation);
+            let quote = match self.boat.require_included_start() {
+                Ok(quote) => quote,
+                Err(error) => {
+                    self.state.machine.phase = Phase::Planned;
+                    self.save()?;
+                    return Err(error);
+                }
+            };
+            let _ = self.boat.create(TASK_LABEL, &incarnation, quote);
         }
 
         if self.machine().phase == Phase::Creating {
@@ -369,7 +376,7 @@ impl Operator {
         Ok(())
     }
 
-    fn running(&mut self) -> Result<String> {
+    fn running(&mut self) -> Result<Sandbox> {
         let mut sandbox = self.observed()?;
         if sandbox.stopped() {
             ensure!(
@@ -380,10 +387,17 @@ impl Operator {
                 matches!(self.machine().worker_key, WorkerKey::Unissued),
                 "Worker owns resume after key issuance"
             );
-            self.boat.limits()?;
             self.state.machine.resume_pending = true;
             self.save()?;
-            let _ = self.boat.resume(&sandbox.id);
+            let quote = match self.boat.require_included_start() {
+                Ok(quote) => quote,
+                Err(error) => {
+                    self.state.machine.resume_pending = false;
+                    self.save()?;
+                    return Err(error);
+                }
+            };
+            let _ = self.boat.resume(&sandbox.id, quote);
             sandbox = self.observed()?;
         }
         ensure!(
@@ -394,7 +408,7 @@ impl Operator {
             self.state.machine.resume_pending = false;
             self.save()?;
         }
-        Ok(sandbox.id)
+        Ok(sandbox)
     }
 
     fn upload_text(&self, id: &str, remote: &str, bytes: &[u8]) -> Result<()> {
@@ -468,13 +482,14 @@ impl Operator {
             self.state.machine.transfer = None;
             self.save()?;
         }
-        let id = self.running()?;
-        self.boat.require_network(&id)?;
+        let sandbox = self.running()?;
+        let id = &sandbox.id;
+        self.boat.require_network(id)?;
 
-        self.boat.exec(&id, &["mkdir", "-p", "-m", "700", ROOT])?;
-        self.boat.exec(&id, &["chmod", "700", ROOT])?;
+        self.boat.exec(id, &["mkdir", "-p", "-m", "700", ROOT])?;
+        self.boat.exec(id, &["chmod", "700", ROOT])?;
         self.boat.exec(
-            &id,
+            id,
             &[
                 "mkdir",
                 "-p",
@@ -486,25 +501,25 @@ impl Operator {
             ],
         )?;
         self.boat
-            .exec(&id, &["chmod", "700", "/home/user/omb/bin", STATE, CHAIN])?;
-        let hosting = self.boat.host(&id, &self.dir)?;
+            .exec(id, &["chmod", "700", "/home/user/omb/bin", STATE, CHAIN])?;
+        let hosting = self.boat.host(&sandbox, &self.dir)?;
         if let Some(source) = source {
             self.state.machine.transfer = Some(source);
             self.save()?;
             let transfer = self
                 .boat
-                .open_transfer(&id, source)
-                .and_then(|()| self.stage_files(&id, runtime, vault, &hosting));
-            self.boat.close_transfer(&id, source, true)?;
+                .open_transfer(id, source)
+                .and_then(|()| self.stage_files(id, runtime, vault, &hosting));
+            self.boat.close_transfer(id, source, true)?;
             self.state.machine.transfer = None;
             self.save()?;
             transfer?;
         } else {
-            self.stage_files(&id, runtime, vault, &hosting)?;
+            self.stage_files(id, runtime, vault, &hosting)?;
         }
-        self.boat.require_network(&id)?;
+        self.boat.require_network(id)?;
         self.boat.exec(
-            &id,
+            id,
             &[
                 "sha256sum",
                 "--check",
@@ -512,16 +527,16 @@ impl Operator {
                 "/home/user/omb/binaries.sha256",
             ],
         )?;
-        self.boat.exec(&id, &["chmod", "700", RUNTIME, VAULT])?;
+        self.boat.exec(id, &["chmod", "700", RUNTIME, VAULT])?;
         self.boat.exec(
-            &id,
+            id,
             &["sudo", "-n", "setcap", "cap_dac_read_search=ep", VAULT],
         )?;
         if let Some(pin) = self.machine().restore.clone() {
-            self.restore(&id, &pin)?;
+            self.restore(id, &pin)?;
         } else {
-            self.boat.exec(&id, &["mkdir", "-p", "-m", "700", DATA])?;
-            self.boat.exec(&id, &["chmod", "700", DATA])?;
+            self.boat.exec(id, &["mkdir", "-p", "-m", "700", DATA])?;
+            self.boat.exec(id, &["chmod", "700", DATA])?;
         }
         self.state.machine.host = Some(hosting);
         self.state.machine.phase = Phase::Installed;
@@ -690,28 +705,35 @@ impl Operator {
             "Home installation or restore is incomplete"
         );
         self.check_fences()?;
-        let id = self.running()?;
-        self.boat.require_network(&id)?;
+        let sandbox = self.running()?;
+        self.boat.require_network(&sandbox.id)?;
         if matches!(self.machine().worker_key, WorkerKey::Unissued) {
-            self.boat.exec(&id, &[RUNTIME, "start"])?;
+            self.boat.start_runtime(&sandbox.id, RUNTIME)?;
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            match self.health() {
-                Ok(()) => break,
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-                Err(error) => {
-                    return Err(error).context("Home did not pass authenticated app readiness");
-                }
+            let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+            ensure!(
+                remaining > 0,
+                "Home did not pass authenticated app readiness before the deadline"
+            );
+            let result = self.health(remaining.min(20) as u32);
+            if result.is_ok() && Instant::now() < deadline {
+                break;
             }
+            if remaining <= 1 {
+                result.context("Home did not pass authenticated app readiness")?;
+                return Err(anyhow!(
+                    "Home health reply arrived after the readiness deadline"
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
         self.state.machine.phase = Phase::Ready;
         self.save()
     }
 
-    fn health(&self) -> Result<()> {
+    fn health(&self, timeout_seconds: u32) -> Result<()> {
         let host = self
             .machine()
             .host
@@ -727,7 +749,7 @@ impl Operator {
             ],
             body: None,
         };
-        let reply: Value = request.json()?;
+        let reply: Value = request.json_with_timeout(timeout_seconds)?;
         ensure!(
             reply["app"] == "openmausbot",
             "Home health reply did not confirm readiness"
@@ -741,7 +763,7 @@ impl Operator {
             "verify Home readiness before issuing Worker bindings"
         );
         self.check_fences()?;
-        self.health()?;
+        self.health(20)?;
         let machine = self.observed()?;
         ensure!(machine.running(), "Boat machine is no longer ready");
         self.boat.require_network(&machine.id)?;
@@ -959,7 +981,7 @@ impl Operator {
         let observed = self.observed()?;
         ensure!(observed.running(), "replacement Boat machine is not ready");
         self.boat.require_network(id)?;
-        self.health()?;
+        self.health(20)?;
         let local = self.vault(vault);
         ensure!(
             local.pin()?.as_ref() == Some(pin),

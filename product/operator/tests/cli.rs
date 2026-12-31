@@ -64,12 +64,16 @@ impl Lab {
             "keys": [],
             "limits": {
                 "ok": true, "canStart": true, "nextStartDollars": 0,
-                "keepGoing": {"enabled": false, "mode": "fail"},
+                "activeSandboxes": 0, "maxActiveSandboxes": 5, "hasSeatPlan": true,
+                "keepGoing": {"enabled": false, "mode": "wallet"},
                 "subscriptionRemainingSeconds": 4000,
-                "planIncluded": {"vmHoursRemaining": 1.0},
-                "wallet": {"balanceDollars": 0},
+                "planIncluded": {"vmHours": 10, "vmHoursRemaining": 1.0, "periodEnd": "2099-12-31T23:59:59Z"},
+                "wallet": {"balanceDollars": 12.5},
                 "starts": {
-                    "minute": {"remaining": 1}, "hour": {"remaining": 1}, "day": {"remaining": 1}
+                    "unlimited": false,
+                    "minute": {"limit": 5, "used": 2, "remaining": 3},
+                    "hour": {"limit": 50, "used": 40, "remaining": 10},
+                    "day": {"limit": 100, "used": 90, "remaining": 10},
                 },
                 "machineTypes": [{"type": "default", "available": true}],
             },
@@ -211,18 +215,55 @@ fn refused_limits_and_ambiguous_lookup_never_issue_create() {
     lab.provider_change(|p| p["deleteOnStop"] = json!(true));
     lab.fails(&install, "did not confirm disk retention");
     lab.provider_change(|p| p["deleteOnStop"] = json!(false));
-    for (field, bad) in [
-        ("nextStartDollars", json!(1)),
-        ("subscriptionRemainingSeconds", json!(1799)),
-        ("keepGoing", json!({"enabled": true, "mode": "invoice"})),
-        ("starts", json!({"minute": {"remaining": 0}})),
-        ("wallet", json!({"balanceDollars": 1})),
+    for (path, bad) in [
+        ("/nextStartDollars", json!(1)),
+        ("/nextStartDollars", Value::Null),
+        ("/subscriptionRemainingSeconds", json!(2099)),
+        ("/planIncluded/vmHoursRemaining", json!(0.58)),
+        ("/planIncluded/vmHoursRemaining", json!(11)),
+        ("/planIncluded/periodEnd", json!("unknown")),
+        ("/keepGoing", json!({"enabled": true, "mode": "wallet"})),
+        ("/keepGoing", json!({"enabled": false, "mode": "invoice"})),
+        ("/keepGoing", json!({"mode": "wallet"})),
+        (
+            "/starts/minute",
+            json!({"limit": 5, "used": 3, "remaining": 2}),
+        ),
+        (
+            "/starts/hour",
+            json!({"limit": 50, "used": 48, "remaining": 2}),
+        ),
+        (
+            "/starts/day",
+            json!({"limit": 100, "used": 98, "remaining": 2}),
+        ),
+        ("/starts/day/remaining", json!(13)),
+        ("/starts/day", Value::Null),
+        ("/activeSandboxes", json!(5)),
+        ("/machineTypes/0/available", json!(false)),
+        ("/wallet/balanceDollars", json!(-1)),
     ] {
         let prior = lab.provider();
-        lab.provider_change(|p| p["limits"][field] = bad);
+        lab.provider_change(|p| *p["limits"].pointer_mut(path).unwrap() = bad);
         lab.fails(&install, "cannot confirm");
         lab.set_provider(&prior);
     }
+    for field in ["teamId", "teamRole"] {
+        let prior = lab.provider();
+        lab.provider_change(|p| p["limits"][field] = json!("organization"));
+        lab.fails(&install, "cannot confirm");
+        lab.set_provider(&prior);
+    }
+    lab.provider_change(|p| p["periodSeconds"] = json!(2099));
+    lab.fails(&install, "cannot confirm");
+    lab.provider_change(|p| {
+        p.as_object_mut().unwrap().remove("periodSeconds");
+    });
+    lab.provider_change(|p| p["quoteDelaySeconds"] = json!(11));
+    lab.fails(&install, "quote expired before dispatch");
+    lab.provider_change(|p| {
+        p.as_object_mut().unwrap().remove("quoteDelaySeconds");
+    });
     lab.provider_change(|p| p["failList"] = json!(true));
     lab.fails(&install, "Boat label lookup failed");
     assert_eq!(lab.count("boat:new"), 0);
@@ -264,6 +305,10 @@ fn lost_create_receipt_reuses_only_exact_labels_and_respects_holds() {
         p["machines"][0]["state"] = json!("stopped");
         p["resumeUnresolved"] = json!(true);
     });
+    lab.provider_change(|p| p["limits"]["nextStartDollars"] = json!(0.03));
+    lab.fails(&["start"], "cannot confirm");
+    assert_eq!(lab.count("boat:resume"), 0);
+    lab.provider_change(|p| p["limits"]["nextStartDollars"] = json!(0));
     lab.fails(&["start"], "not ready");
     lab.fails(&["start"], "resume outcome is unresolved");
     assert_eq!(lab.count("boat:resume"), 1);
@@ -312,6 +357,34 @@ fn boat_only_scp_exception_closes_on_failure_and_preserves_unrelated_entries() {
     assert_eq!(lab.count("boat:new"), 1);
     assert_eq!(lab.count("network:close"), 3);
     assert_eq!(lab.provider()["machines"][0]["inboundAllow"], json!([]));
+}
+
+#[test]
+fn private_port_needs_a_provider_cookie_and_matching_personal_sandbox() {
+    let lab = Lab::new();
+    let install = lab.install_args("install");
+    lab.provider_change(|p| p["wrongOrigin"] = json!(true));
+    lab.fails(&install, "unexpected Boat port origin");
+    assert_eq!(lab.count("https:/"), 0);
+
+    lab.provider_change(|p| {
+        p["wrongOrigin"] = json!(false);
+        p["cookieMissing"] = json!(true);
+    });
+    lab.fails(&install, "did not set a private port cookie");
+    assert_eq!(lab.count("runtime:start:bx_sample1"), 0);
+    lab.provider_change(|p| {
+        p["cookieMissing"] = json!(false);
+        p["machines"][0].as_object_mut().unwrap().remove("team");
+    });
+    lab.fails(&install, "unexpected sandbox or owner");
+    lab.provider_change(|p| p["machines"][0]["team"] = Value::Null);
+    lab.ok(&install);
+    lab.provider_change(|p| p["healthFailures"] = json!(2));
+    lab.ok(&["start"]);
+    assert_eq!(lab.count("boat:new"), 1);
+    assert_eq!(lab.count("runtime:start:bx_sample1"), 1);
+    assert_eq!(lab.count("https:/api/health"), 3);
 }
 
 #[test]

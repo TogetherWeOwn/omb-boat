@@ -116,8 +116,12 @@ impl Request<'_> {
     }
 
     pub fn response<T: DeserializeOwned>(&self) -> Result<(u16, T)> {
+        self.response_with_timeout(20)
+    }
+
+    fn response_with_timeout<T: DeserializeOwned>(&self, timeout_seconds: u32) -> Result<(u16, T)> {
         let mut file = tempfile::tempfile()?;
-        let status = self.send(&file, 128 * 1024, 20, None)?;
+        let status = self.send(&file, 128 * 1024, timeout_seconds, None)?;
         ensure!(
             file.metadata()?.len() <= 128 * 1024,
             "private response too large"
@@ -129,7 +133,11 @@ impl Request<'_> {
     }
 
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
-        let (status, value) = self.response()?;
+        self.json_with_timeout(20)
+    }
+
+    pub fn json_with_timeout<T: DeserializeOwned>(&self, timeout_seconds: u32) -> Result<T> {
+        let (status, value) = self.response_with_timeout(timeout_seconds)?;
         ensure!(status == 200, "private endpoint returned HTTP {status}");
         Ok(value)
     }

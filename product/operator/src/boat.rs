@@ -4,16 +4,21 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
 use crate::http::{Request, credential, https_origin};
 
 const PROJECT: &str = "omb-boat";
-const TTL: &str = "1800";
+const TTL_SECONDS: u32 = 1800;
+const INCLUDED_HEADROOM_SECONDS: u32 = TTL_SECONDS + 300;
+const MIN_INCLUDED_STARTS: u64 = 3;
+const MAX_QUOTE_TIME: Duration = Duration::from_secs(10);
 pub const ACTIONS: &str =
     "sandbox.read,sandbox.resume,sandbox.update,sandbox.stop,exec,account.read";
 
@@ -22,14 +27,29 @@ pub struct Boat {
     keep: PathBuf,
 }
 
+pub struct StartQuote(Instant);
+
+impl StartQuote {
+    fn require_fresh(&self) -> Result<()> {
+        ensure!(
+            self.0.elapsed() <= MAX_QUOTE_TIME,
+            "Boat limits quote expired before dispatch"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Sandbox {
     pub id: String,
     pub state: String,
+    subdomain: String,
     access: String,
     #[serde(rename = "type")]
     class: String,
     snapshots: bool,
+    #[serde(rename = "billingMultiplier")]
+    billing_multiplier: f64,
     labels: BTreeMap<String, String>,
 }
 
@@ -53,6 +73,17 @@ pub struct Hosting {
 pub struct Key {
     pub id: String,
     pub secret: String,
+}
+
+fn included_window(window: &Value) -> bool {
+    let (Some(limit), Some(used), Some(remaining)) = (
+        window["limit"].as_u64(),
+        window["used"].as_u64(),
+        window["remaining"].as_u64(),
+    ) else {
+        return false;
+    };
+    remaining >= MIN_INCLUDED_STARTS && limit.checked_sub(used) == Some(remaining)
 }
 
 fn sandbox_id(id: &str) -> bool {
@@ -129,34 +160,63 @@ impl Boat {
         Ok(())
     }
 
-    pub fn limits(&self) -> Result<()> {
+    pub fn require_included_start(&self) -> Result<StartQuote> {
+        let quote = StartQuote(Instant::now());
         let limits = self.json(&["limits"], "limits")?;
+        quote.require_fresh()?;
+
+        let plan = &limits["planIncluded"];
+        let allowance = plan["vmHours"].as_f64();
+        let end = plan["periodEnd"]
+            .as_str()
+            .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
+        let headroom = f64::from(INCLUDED_HEADROOM_SECONDS);
+        let capacity = limits["activeSandboxes"]
+            .as_u64()
+            .zip(limits["maxActiveSandboxes"].as_u64());
+        let mut defaults = limits["machineTypes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|machine| machine["type"] == "default");
+        let default_available = defaults
+            .next()
+            .is_some_and(|machine| machine["available"] == true && machine["reason"].is_null())
+            && defaults.next().is_none();
         ensure!(
-            limits["canStart"] == true
-                && limits["teamId"].is_null()
+            limits["ok"] == true
+                && limits["canStart"] == true
+                && ["teamId", "teamRole", "team", "nextSeat", "startWindowFull"]
+                    .iter()
+                    .all(|field| limits[*field].is_null())
+                && (limits["linearSeats"].is_null() || limits["linearSeats"].as_u64() == Some(0))
                 && limits["nextStartDollars"].as_f64() == Some(0.0)
                 && limits["keepGoing"]["enabled"] == false
-                && limits["keepGoing"]["mode"]
-                    .as_str()
-                    .is_none_or(|mode| mode == "fail")
-                && limits["wallet"]["balanceDollars"].as_f64() == Some(0.0)
-                && limits["planIncluded"]["vmHoursRemaining"]
+                && matches!(
+                    limits["keepGoing"]["mode"].as_str(),
+                    Some("fail" | "wallet")
+                )
+                && limits["wallet"]["balanceDollars"]
                     .as_f64()
-                    .is_some_and(|hours| hours >= 0.5)
-                && limits["subscriptionRemainingSeconds"]
-                    .as_f64()
-                    .is_some_and(|s| s >= 1800.0)
-                && ["minute", "hour", "day"].iter().all(|window| {
-                    limits["starts"][window]["remaining"]
-                        .as_u64()
-                        .is_some_and(|n| n > 0)
+                    .is_some_and(|balance| balance >= 0.0)
+                && capacity.is_some_and(|(active, maximum)| active < maximum)
+                && plan["vmHoursRemaining"].as_f64().is_some_and(|hours| {
+                    hours >= headroom / 3600.0 && allowance.is_some_and(|total| hours <= total)
                 })
-                && limits["machineTypes"].as_array().is_some_and(|types| types
+                && limits["subscriptionRemainingSeconds"]
+                    .as_u64()
+                    .is_some_and(|seconds| { seconds >= u64::from(INCLUDED_HEADROOM_SECONDS) })
+                && end.is_some_and(|end| end
+                    > OffsetDateTime::now_utc()
+                        + time::Duration::seconds(i64::from(INCLUDED_HEADROOM_SECONDS)))
+                && limits["starts"]["unlimited"] == false
+                && ["minute", "hour", "day"]
                     .iter()
-                    .any(|t| t["type"] == "default" && t["available"] == true)),
-            "Boat cannot confirm a personal included start and 30 minutes of included runtime with an empty wallet"
+                    .all(|window| included_window(&limits["starts"][window]))
+                && default_available,
+            "Boat cannot confirm a zero-dollar personal start, three included starts per rolling window, and 35 minutes of included runtime in the current period"
         );
-        Ok(())
+        Ok(quote)
     }
 
     fn check_holds(&self, id: &str) -> Result<()> {
@@ -207,7 +267,11 @@ impl Boat {
                 && sandbox.access == "owner"
                 && sandbox.class == "default"
                 && sandbox.snapshots
-                && row["team"].is_null()
+                && row.get("team") == Some(&Value::Null)
+                && row["teamId"].is_null()
+                && row["teamRole"].is_null()
+                && row["visibility"].is_null()
+                && sandbox.billing_multiplier == 1.0
                 && sandbox
                     .labels
                     .get("project")
@@ -226,8 +290,9 @@ impl Boat {
         Ok(Some(sandbox))
     }
 
-    pub fn create(&self, task: &str, incarnation: &str) -> Result<()> {
+    pub fn create(&self, task: &str, incarnation: &str, quote: StartQuote) -> Result<()> {
         self.check_holds("")?;
+        quote.require_fresh()?;
         self.run(
             &[
                 "new",
@@ -237,7 +302,7 @@ impl Boat {
                 "--type",
                 "default",
                 "--ttl",
-                TTL,
+                &TTL_SECONDS.to_string(),
                 "--fail-fast",
                 "--no-env",
                 "--network",
@@ -256,15 +321,16 @@ impl Boat {
         )
     }
 
-    pub fn resume(&self, id: &str) -> Result<()> {
+    pub fn resume(&self, id: &str, quote: StartQuote) -> Result<()> {
         self.check_holds(id)?;
+        quote.require_fresh()?;
         self.run(
             &[
                 "resume",
                 id,
                 "--no-env",
                 "--ttl",
-                TTL,
+                &TTL_SECONDS.to_string(),
                 "--fail-fast",
                 "--json",
             ],
@@ -277,9 +343,9 @@ impl Boat {
         self.run(&["stop", id, "--json"], "stop")
     }
 
-    fn exec_output(&self, id: &str, argv: &[&str]) -> Result<Output> {
+    fn exec_output(&self, id: &str, argv: &[&str], timeout_seconds: &str) -> Result<Output> {
         self.check_holds(id)?;
-        let args = ["exec", id, "--timeout", "300", "--"];
+        let args = ["exec", id, "--timeout", timeout_seconds, "--"];
         let reply = self.output(args.into_iter().chain(argv.iter().copied()))?;
         ensure!(
             reply.status.success(),
@@ -289,12 +355,17 @@ impl Boat {
     }
 
     pub fn exec(&self, id: &str, argv: &[&str]) -> Result<()> {
-        self.exec_output(id, argv)?;
+        self.exec_output(id, argv, "300")?;
+        Ok(())
+    }
+
+    pub fn start_runtime(&self, id: &str, runtime: &str) -> Result<()> {
+        self.exec_output(id, &[runtime, "start"], "420")?;
         Ok(())
     }
 
     pub fn exec_text(&self, id: &str, argv: &[&str]) -> Result<String> {
-        let reply = self.exec_output(id, argv)?;
+        let reply = self.exec_output(id, argv, "300")?;
         ensure!(
             reply.stdout.len() <= 1024,
             "Boat command reply exceeded its receipt limit"
@@ -340,7 +411,7 @@ impl Boat {
     fn network(&self, id: &str) -> Result<(bool, Vec<String>)> {
         self.check_holds(id)?;
         let value = self.json(&["network", "get", id], "network read")?;
-        let policy = value.get("network").unwrap_or(&value);
+        let policy = &value["network"];
         ensure!(
             policy["mode"] == "open"
                 && policy["inbound"] == "boat-only"
@@ -407,7 +478,8 @@ impl Boat {
         Ok(())
     }
 
-    pub fn host(&self, id: &str, directory: &Path) -> Result<Hosting> {
+    pub fn host(&self, sandbox: &Sandbox, directory: &Path) -> Result<Hosting> {
+        let id = &sandbox.id;
         self.check_holds(id)?;
         let value = self.json(
             &["host", id, "8787", "--private", "--localhost"],
@@ -418,7 +490,7 @@ impl Boat {
                 && value["isProtected"] == true
                 && value["localhost"] == true
                 && value["port"] == 8787
-                && value["sandboxId"] == id,
+                && value["sandboxId"] == id.as_str(),
             "Boat did not confirm a private port"
         );
         let url = value["url"]
@@ -428,8 +500,7 @@ impl Boat {
         let origin = url.origin().ascii_serialization();
         https_origin(&origin)?;
         ensure!(
-            url.host_str()
-                .is_some_and(|host| host.ends_with("-8787.on.boat.dev"))
+            origin == format!("https://{}-8787.on.boat.dev", sandbox.subdomain)
                 && url.path() == "/"
                 && url.fragment().is_none()
                 && url.username().is_empty()
