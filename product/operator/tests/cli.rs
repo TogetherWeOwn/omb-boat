@@ -225,25 +225,17 @@ impl Lab {
         read_json(&path)
     }
 
-    fn owner_boat_command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(self.programs.join("boat"));
-        command
+    fn owner_boat(&self, args: &[&str]) -> Output {
+        Command::new(self.programs.join("boat"))
             .args(["--org", "personal", "--no-update"])
             .args(args)
-            .env("OMB_OPERATOR_FIXTURE", self.root.path());
-        command
-    }
-
-    fn owner_boat(&self, args: &[&str]) -> Output {
-        self.owner_boat_command(args).output().unwrap()
+            .env("OMB_OPERATOR_FIXTURE", self.root.path())
+            .output()
+            .unwrap()
     }
 
     fn owner_create_key(&self, request: &Value) -> Output {
-        self.owner_create_key_command(request).output().unwrap()
-    }
-
-    fn owner_create_key_command(&self, request: &Value) -> Command {
-        self.owner_boat_command(&[
+        self.owner_boat(&[
             "api-key",
             "create",
             request["name"].as_str().unwrap(),
@@ -550,28 +542,23 @@ fn renewal_requires_the_exact_personal_key_in_the_catalog_free_inventory() {
     unrelated["id"] = json!("00000000-0000-4000-8000-000000000099");
     unrelated["name"] = json!("unrelated");
     unrelated["scope"]["sandboxes"] = json!(["bx_other"]);
-    for (reply, error) in [
-        (json!({"apiKeys": [unrelated.clone()]}), visibility),
-        (
-            json!({"apiKeys": [], "catalog": {"scopeResources": {"sandboxes": [], "environments": []}}}),
-            visibility,
-        ),
-        (
-            json!({"apiKeys": [record.clone(), record.clone()]}),
-            "multiple keys match",
-        ),
-        (
-            json!({"apiKeys": [record.clone()], "teamId": "team_fixture"}),
-            "contradicts the personal owner context",
-        ),
-        (
-            json!({"apiKeys": [record.clone()], "pageInfo": {"hasMore": true}}),
-            "incomplete page",
-        ),
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": unrelated}]));
+    lab.fails(&prepare, visibility);
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}, {"metadata": record}]));
+    lab.fails(&prepare, "multiple keys match");
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}]));
+
+    for (scenario, error) in [
+        ("empty-with-catalog", visibility),
+        ("team", "contradicts the personal owner context"),
+        ("incomplete-page", "incomplete page"),
     ] {
-        lab.provider_change(|p| p["keyInventoryOverride"] = reply);
+        lab.provider_change(|p| p["keyInventoryScenario"] = json!(scenario));
         lab.fails(&prepare, error);
     }
+    lab.provider_change(|p| {
+        p.as_object_mut().unwrap().remove("keyInventoryScenario");
+    });
 
     for (field, invalid, error) in [
         ("id", unrelated["id"].clone(), "different Worker key ID"),
@@ -603,14 +590,14 @@ fn renewal_requires_the_exact_personal_key_in_the_catalog_free_inventory() {
     ] {
         let mut bad = record.clone();
         bad[field] = invalid;
-        lab.provider_change(|p| p["keyInventoryOverride"] = json!({"apiKeys": [bad]}));
+        lab.provider_change(|p| p["keys"][0]["metadata"] = bad);
         lab.fails(&prepare, error);
     }
 
     assert_eq!(lab.settings(), initial);
     assert!(!request.exists());
     assert_eq!(lab.count("key:revoke"), 0);
-    lab.provider_change(|p| p["keyInventoryOverride"] = json!({"apiKeys": [unrelated, record]}));
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}, {"metadata": unrelated}]));
     lab.prepare_renewal();
     assert!(request.exists());
 }
@@ -628,45 +615,20 @@ fn owner_key_inventory_fixture_emits_only_public_metadata() {
     let expected = json!({"apiKeys": [public]});
     let list = ["api-key", "list", "--json"];
 
-    lab.provider_change(|p| p["keys"][0]["metadata"] = extra.clone());
+    lab.provider_change(|p| p["keys"][0]["metadata"] = extra);
     let output = lab.owner_boat(&list);
     assert!(output.status.success());
     assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap() == expected);
 
-    lab.provider_change(|p| {
-        p["keyInventoryOverride"] = json!({"apiKeys": [extra], "secret": marker});
-    });
+    lab.provider_change(|p| p["keyInventoryScenario"] = json!({"apiKeys": [public]}));
     let output = lab.owner_boat(&list);
-    assert!(output.status.success());
-    assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap() == expected);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
 
     let id = public["id"].as_str().unwrap();
     let output = lab.owner_boat(&["api-key", "revoke", id, "--json"]);
     assert!(output.status.success());
     assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap() == json!({"ok": true}));
-}
-
-#[test]
-fn owner_key_creation_fixture_returns_its_receipt_over_the_capture_pipe() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let request = lab.prepare_renewal();
-    let redirected = lab.root.path().join("redirected-create.json");
-    let result = lab
-        .owner_create_key_command(&request)
-        .stdout(fs::File::create(&redirected).unwrap())
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert_eq!(fs::metadata(&redirected).unwrap().len(), 0);
-    assert_eq!(lab.provider()["keys"].as_array().unwrap().len(), 1);
-
-    let (path, receipt) = lab.issue_candidate(&request);
-    let provider = lab.provider();
-    assert_eq!(provider["keys"].as_array().unwrap().len(), 2);
-    assert_eq!(provider["keys"][1]["metadata"], receipt["apiKey"]);
-    assert!(provider["keys"][1].get("secret").is_none());
-    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
 }
 
 #[test]
@@ -691,14 +653,14 @@ fn staged_abort_requires_owner_visibility_and_rejection_of_the_candidate_secret(
     let abort = ["renew-key", "abort"];
     lab.provider_change(|p| {
         p["restrictedKeyInventory"] = json!(false);
-        p["keyInventoryOverride"] = json!({"apiKeys": [p["keys"][0]["metadata"]]});
+        p["keys"][1]["hiddenFromInventory"] = json!(true);
     });
     lab.fails(&abort, "did not reject authentication");
     assert_eq!(lab.count("key:revoke"), 0);
     assert_eq!(lab.settings()["machine"]["renewal"]["phase"], "aborting");
 
     lab.provider_change(|p| {
-        p.as_object_mut().unwrap().remove("keyInventoryOverride");
+        p["keys"][1]["hiddenFromInventory"] = json!(false);
         p["keys"][0]["revoked"] = json!(true);
         p["lostKeyRevokeReply"] = json!(true);
     });

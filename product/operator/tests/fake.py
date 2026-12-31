@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import sys
 import time
 from urllib.parse import urlparse
@@ -43,16 +42,6 @@ def fixture_bearer(serial):
     return f"boat_live_synthetic_key_{serial:04}"
 
 
-def write_fixture_key_creation(metadata, serial):
-    # The Rust harness captures the one-time create response on a subprocess
-    # pipe. Build it from public metadata and the deterministic test value only.
-    json.dump(
-        {"ok": True, "apiKey": public_key_metadata(metadata), "secret": fixture_bearer(serial)},
-        sys.stdout,
-    )
-    sys.stdout.write("\n")
-
-
 def public_key_metadata(record):
     public = {
         field: record[field]
@@ -74,20 +63,22 @@ def public_key_metadata(record):
 
 
 def key_inventory(state):
+    scenario = state.get("keyInventoryScenario", "personal")
+    if scenario not in ("personal", "empty-with-catalog", "team", "incomplete-page"):
+        die()
     if state.get("restrictedKeyInventory"):
         return {"apiKeys": []}
-    override = state.get("keyInventoryOverride")
-    if override is None:
-        return {"apiKeys": [
-            public_key_metadata(key["metadata"]) for key in state["keys"] if not key.get("revoked")
-        ]}
-    inventory = {"apiKeys": [public_key_metadata(record) for record in override["apiKeys"]]}
-    if "teamId" in override:
-        inventory["teamId"] = override["teamId"]
-    if "pageInfo" in override:
-        inventory["pageInfo"] = {"hasMore": override["pageInfo"]["hasMore"]}
-    if "catalog" in override:
-        inventory["catalog"] = {"scopeResources": {"sandboxes": [], "environments": []}}
+    if scenario == "empty-with-catalog":
+        return {"apiKeys": [], "catalog": {"scopeResources": {"sandboxes": [], "environments": []}}}
+    inventory = {"apiKeys": [
+        public_key_metadata(key["metadata"])
+        for key in state["keys"]
+        if not key.get("revoked") and not key.get("hiddenFromInventory")
+    ]}
+    if scenario == "team":
+        inventory["teamId"] = "team_fixture"
+    elif scenario == "incomplete-page":
+        inventory["pageInfo"] = {"hasMore": True}
     return inventory
 
 
@@ -359,7 +350,7 @@ def boat():
         if action == "list":
             reply(key_inventory(state))
         elif action == "create":
-            if state.get("denyKeyCreate") or not stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode):
+            if state.get("denyKeyCreate"):
                 die()
             name = args[2]
             machine = args[args.index("--sandbox") + 1]
@@ -382,7 +373,7 @@ def boat():
             save(state)
             if state.get("lostKeyCreateReply"):
                 die()
-            write_fixture_key_creation(metadata, serial)
+            reply({"ok": True, "apiKey": public_key_metadata(metadata), "secret": fixture_bearer(serial)})
         elif action == "revoke":
             if state.get("denyKeyRevoke"):
                 if state.get("hideInventoryAfterDeniedRevoke"):
