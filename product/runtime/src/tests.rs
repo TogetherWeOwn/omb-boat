@@ -744,3 +744,34 @@ async fn concurrent_start_waits_for_real_readiness() {
     assert_eq!(fixture.trace("docker-actions"), "start\n");
     first.abort();
 }
+
+#[tokio::test]
+async fn docker_deadline_releases_startup_without_announcing_ready() {
+    let fixture = Fixture::new().await;
+    let root = fixture.temp.path();
+    fs::write(root.join("block-list"), []).unwrap();
+    let config = Config::load(&root.join("runtime.json")).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(650);
+    let result = timeout(
+        Duration::from_secs(3),
+        crate::serve_until(
+            config,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            fixture.home,
+            &root.join("docker"),
+            deadline,
+            |_| panic!("runtime announced readiness while Docker was unavailable"),
+        ),
+    )
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert!(root.join("list-entered").exists());
+    assert!(error.to_string().contains("startup budget exhausted"));
+    assert!(!root.join("docker-actions").exists());
+
+    fs::remove_file(root.join("block-list")).unwrap();
+    let runtime = fixture.start().await;
+    assert_eq!(runtime.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+}

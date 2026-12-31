@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::time::{Instant, sleep_until};
 
 use crate::config::Settings;
 
@@ -20,6 +21,7 @@ const INSPECT: &str = concat!(
     r#""state":{{json .State}},"mounts":{{json .Mounts}},"ports":{{json .HostConfig.PortBindings}},"network":{{json .HostConfig.NetworkMode}},"env":{{json .Config.Env}}}"#
 );
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+const STARTUP_RETRY: Duration = Duration::from_secs(1);
 
 pub fn command(program: impl AsRef<Path>) -> Command {
     let mut command = Command::new(program.as_ref());
@@ -114,7 +116,12 @@ pub struct Container {
 }
 
 impl Container {
-    pub async fn start(settings: &Settings, docker: &Path, preserve_pause: bool) -> Result<Self> {
+    pub async fn start(
+        settings: &Settings,
+        docker: &Path,
+        preserve_pause: bool,
+        deadline: Instant,
+    ) -> Result<Self> {
         let docker_config = settings.state_dir.join("docker-cli");
         match private_dir(&docker_config) {
             Ok(()) => (),
@@ -127,71 +134,25 @@ impl Container {
             "Docker CLI directory must be empty"
         );
 
-        let listing = capture(
-            docker_command(docker, &docker_config).args([
-                "container",
-                "ls",
-                "--all",
-                "--no-trunc",
-                "--filter",
-                "name=^/omb-boat-runtime-home$",
-                "--format",
-                "{{.ID}}",
-            ]),
-            tokio::time::sleep(COMMAND_TIMEOUT),
-        )
-        .await
-        .context("could not list the managed Home container")?;
-        let listing = std::str::from_utf8(&listing)?.trim();
-        let id = if listing.is_empty() {
-            let mount = format!(
-                "type=bind,source={},target=/data",
-                settings
-                    .data_dir
-                    .to_str()
-                    .context("data directory must be UTF-8")?
-            );
-            ensure!(
-                !settings.data_dir.to_string_lossy().contains(','),
-                "data path contains comma"
-            );
-            let id = capture(
-                docker_command(docker, &docker_config)
-                    .args([
-                        "container",
-                        "create",
-                        "--name",
-                        NAME,
-                        "--label",
-                        LABEL,
-                        "--network",
-                        "bridge",
-                        "--publish",
-                        "127.0.0.1:8080:8080",
-                        "--mount",
-                        &mount,
-                        "--env-file",
-                    ])
-                    .arg(&settings.home_env_file)
-                    .args(["--restart", "unless-stopped", IMAGE]),
-                tokio::time::sleep(Duration::from_secs(300)),
-            )
-            .await
-            .context("could not create the pinned Home container")?;
-            std::str::from_utf8(&id)?.trim().to_owned()
-        } else {
-            listing.to_owned()
-        };
-        ensure!(
-            id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
-            "unexpected container identifier"
-        );
+        let id = retry_startup(deadline, || async {
+            if let Some(id) = find_managed(docker, &docker_config, deadline).await? {
+                return Ok(id);
+            }
+            ensure_image(docker, &docker_config, deadline).await?;
+            let created = create_managed(settings, docker, &docker_config, deadline).await;
+            if let Some(id) = find_managed(docker, &docker_config, deadline).await? {
+                return Ok(id);
+            }
+            created?;
+            bail!("managed Home container was not visible after creation");
+        })
+        .await?;
         let container = Self {
             docker: docker.to_owned(),
             docker_config,
             id,
         };
-        let observed = container.inspect().await?;
+        let observed = retry_startup(deadline, || container.inspect_until(deadline)).await?;
         ensure!(
             observed.id == container.id
                 && observed.image == IMAGE
@@ -225,25 +186,36 @@ impl Container {
                 .all(|setting| observed.env.iter().any(|value| value == setting)),
             "managed container does not match the stock Home bootstrap configuration"
         );
-        if preserve_pause {
-            return Ok(container);
+        if !preserve_pause && (!observed.state.running || observed.state.paused) {
+            retry_startup(deadline, || container.ensure_running(deadline)).await?;
         }
-        if observed.state.paused {
-            container.thaw().await?;
-        }
-        if !observed.state.running {
-            container.effect("start").await?;
-        }
-        let state = container.inspect().await?.state;
-        ensure!(
-            state.running && !state.paused,
-            "Home container did not start"
-        );
         Ok(container)
     }
 
+    async fn ensure_running(&self, deadline: Instant) -> Result<()> {
+        let state = self.inspect_until(deadline).await?.state;
+        let action = if state.paused {
+            "unpause"
+        } else if !state.running {
+            "start"
+        } else {
+            return Ok(());
+        };
+        let effect = self.effect_until(action, deadline).await;
+        let state = self.inspect_until(deadline).await?.state;
+        if state.running && !state.paused {
+            return Ok(());
+        }
+        effect?;
+        bail!("managed Home container is not running yet");
+    }
+
     async fn inspect(&self) -> Result<Inspect> {
-        let output = capture(
+        self.inspect_until(Instant::now() + COMMAND_TIMEOUT).await
+    }
+
+    async fn inspect_until(&self, deadline: Instant) -> Result<Inspect> {
+        let output = capture_until(
             docker_command(&self.docker, &self.docker_config).args([
                 "container",
                 "inspect",
@@ -251,7 +223,7 @@ impl Container {
                 INSPECT,
                 &self.id,
             ]),
-            tokio::time::sleep(COMMAND_TIMEOUT),
+            deadline.min(Instant::now() + COMMAND_TIMEOUT),
         )
         .await
         .context("could not inspect the managed Home container")?;
@@ -259,9 +231,14 @@ impl Container {
     }
 
     async fn effect(&self, action: &str) -> Result<()> {
-        capture(
+        self.effect_until(action, Instant::now() + COMMAND_TIMEOUT)
+            .await
+    }
+
+    async fn effect_until(&self, action: &str, deadline: Instant) -> Result<()> {
+        capture_until(
             docker_command(&self.docker, &self.docker_config).args(["container", action, &self.id]),
-            tokio::time::sleep(COMMAND_TIMEOUT),
+            deadline.min(Instant::now() + COMMAND_TIMEOUT),
         )
         .await
         .with_context(|| format!("could not {action} the managed Home container"))?;
@@ -307,6 +284,127 @@ impl Container {
         }
         Ok(())
     }
+}
+
+async fn retry_startup<T, F: Future<Output = Result<T>>>(
+    deadline: Instant,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T> {
+    let mut delay = STARTUP_RETRY;
+    loop {
+        let error = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let next = Instant::now() + delay;
+        if next >= deadline {
+            return Err(error).context("Docker startup budget exhausted");
+        }
+        if delay == STARTUP_RETRY {
+            eprintln!("Home startup pending: {error:#}; retrying");
+        }
+        sleep_until(next).await;
+        delay = (delay * 2).min(COMMAND_TIMEOUT);
+    }
+}
+
+async fn capture_until(command: &mut Command, deadline: Instant) -> Result<Vec<u8>> {
+    ensure!(Instant::now() < deadline, "command deadline elapsed");
+    capture(command, sleep_until(deadline)).await
+}
+
+async fn find_managed(docker: &Path, config: &Path, deadline: Instant) -> Result<Option<String>> {
+    let listing = capture_until(
+        docker_command(docker, config).args([
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            "name=^/omb-boat-runtime-home$",
+            "--format",
+            "{{.ID}}",
+        ]),
+        deadline.min(Instant::now() + COMMAND_TIMEOUT),
+    )
+    .await
+    .context("could not list the managed Home container on local Docker")?;
+    let id = std::str::from_utf8(&listing)?.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        "unexpected managed Home container identifier"
+    );
+    Ok(Some(id.to_owned()))
+}
+
+async fn ensure_image(docker: &Path, config: &Path, deadline: Instant) -> Result<()> {
+    let inspect = || async {
+        capture_until(
+            docker_command(docker, config).args(["image", "inspect", "--format", "{{.Id}}", IMAGE]),
+            deadline.min(Instant::now() + COMMAND_TIMEOUT),
+        )
+        .await
+    };
+    if inspect().await.is_ok() {
+        return Ok(());
+    }
+
+    eprintln!("Home startup: pulling the pinned stock image");
+    let pulled = capture_until(
+        docker_command(docker, config).args(["image", "pull", "--quiet", IMAGE]),
+        deadline,
+    )
+    .await;
+    let observed = inspect().await;
+    if observed.is_ok() {
+        return Ok(());
+    }
+    pulled.context("could not pull the pinned Home image")?;
+    observed.context("could not confirm the pinned Home image is available")?;
+    Ok(())
+}
+
+async fn create_managed(
+    settings: &Settings,
+    docker: &Path,
+    config: &Path,
+    deadline: Instant,
+) -> Result<()> {
+    let data = settings
+        .data_dir
+        .to_str()
+        .context("data directory must be UTF-8")?;
+    ensure!(!data.contains(','), "data path contains comma");
+    let mount = format!("type=bind,source={data},target=/data");
+    capture_until(
+        docker_command(docker, config)
+            .args([
+                "container",
+                "create",
+                "--pull",
+                "never",
+                "--name",
+                NAME,
+                "--label",
+                LABEL,
+                "--network",
+                "bridge",
+                "--publish",
+                "127.0.0.1:8080:8080",
+                "--mount",
+                &mount,
+                "--env-file",
+            ])
+            .arg(&settings.home_env_file)
+            .args(["--restart", "unless-stopped", IMAGE]),
+        deadline.min(Instant::now() + COMMAND_TIMEOUT),
+    )
+    .await
+    .context("could not create the pinned Home container")?;
+    Ok(())
 }
 
 fn docker_command(docker: &Path, config: &Path) -> Command {

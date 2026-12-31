@@ -4,15 +4,19 @@ mod maintenance;
 mod proxy;
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::time::{Instant, sleep_until, timeout};
 
 use config::Config;
 use container::Container;
@@ -21,6 +25,7 @@ use proxy::Proxy;
 
 const LISTEN: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 const HOME: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 const READY: &[u8] = b"runtime ready\n";
 const USAGE: &str = "Usage: omb-runtime [--config FILE] start|serve";
 
@@ -42,7 +47,10 @@ fn run() -> Result<()> {
     ensure!(args.next().is_none(), USAGE);
     match action.as_deref().and_then(|action| action.to_str()) {
         Some("--help" | "-h") => println!("{USAGE}"),
-        Some("start") => start(&config)?,
+        Some("start") => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(start(&config))?,
         Some("serve") => {
             let config = Config::load(&config)?;
             tokio::runtime::Builder::new_multi_thread()
@@ -57,7 +65,7 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn start(path: &Path) -> Result<()> {
+async fn start(path: &Path) -> Result<()> {
     let config = Config::load(path)?;
     let log = private_open(&config.paths.state_dir.join("runtime.log"), true)?;
     let mut child = Command::new("setsid")
@@ -73,13 +81,18 @@ fn start(path: &Path) -> Result<()> {
         .spawn()
         .context("could not launch detached supervisor")?;
     let mut ready = String::new();
-    BufReader::new(child.stdout.take().context("missing startup pipe")?)
-        .read_line(&mut ready)
-        .context("could not read runtime startup receipt")?;
-    if ready.as_bytes() != READY {
-        let _ = child.wait();
-        bail!("supervisor startup failed; check the protected runtime.log");
-    }
+    let mut receipt = BufReader::new(child.stdout.take().context("missing startup pipe")?);
+    timeout(
+        STARTUP_TIMEOUT + Duration::from_secs(5),
+        receipt.read_line(&mut ready),
+    )
+    .await
+    .context("Home startup receipt timed out; check the protected runtime.log")?
+    .context("could not read runtime startup receipt")?;
+    ensure!(
+        ready.as_bytes() == READY,
+        "Home startup did not complete; check the protected runtime.log"
+    );
     announce_ready(io::stdout())
 }
 
@@ -97,6 +110,39 @@ async fn serve(
     docker: &Path,
     ready: impl FnOnce(SocketAddr) -> Result<()>,
 ) -> Result<()> {
+    serve_until(
+        config,
+        listen,
+        home,
+        docker,
+        Instant::now() + STARTUP_TIMEOUT,
+        ready,
+    )
+    .await
+}
+
+async fn serve_until(
+    config: Config,
+    listen: SocketAddr,
+    home: SocketAddr,
+    docker: &Path,
+    deadline: Instant,
+    ready: impl FnOnce(SocketAddr) -> Result<()>,
+) -> Result<()> {
+    let startup = private_open(&config.paths.state_dir.join("startup.lock"), false)?;
+    loop {
+        match startup.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "another Home startup is still pending"
+                );
+                sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))).await;
+            }
+            Err(error) => return Err(error).context("could not take startup lock"),
+        }
+    }
     let lock = private_open(&config.paths.state_dir.join("runtime.lock"), false)?;
     match lock.try_lock() {
         Ok(()) => (),
@@ -107,10 +153,11 @@ async fn serve(
         .await
         .context("could not bind private runtime port")?;
     let recovery = Journal::load(&config.paths.state_dir)?;
-    let container = Container::start(&config.paths, docker, recovery.is_some()).await?;
+    let container = Container::start(&config.paths, docker, recovery.is_some(), deadline).await?;
     let config = Arc::new(config);
     let maintenance = Arc::new(Maintenance::new(config.clone(), container, recovery)?);
     ready(listener.local_addr()?)?;
+    drop(startup);
     let proxy = Arc::new(Proxy::new(config, maintenance.clone(), home));
     tokio::select! {
         result = proxy.serve(listener) => result.context("runtime listener failed"),
