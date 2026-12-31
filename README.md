@@ -2,7 +2,7 @@
 
 This personal experiment asks whether one bookmark can wake an unmodified OpenMausBot home on Boat. A scheduled routine should run even if nobody opens the page.
 
-This repository contains the experiment plan. It has no running service. Use disposable data only.
+**[Start here for the T3 Code handoff and release plan](docs/t3-handoff.md).** The main branch contains three Rust experiments. The independent controller has yet to ship. Use a fresh, networked Home with disposable data. Never connect to an existing installation.
 
 ## Language
 
@@ -10,7 +10,7 @@ Use Rust for the controller, Boat client, wake scheduling, backup and restore to
 
 Each experiment owns a separate Cargo crate under `probes/`. Run its tests with `cargo test --workspace --locked --manifest-path probes/<name>/Cargo.toml`.
 
-## First experiment
+## Compatibility
 
 Can a stock Cloud Home boot, pair, and report its power state to an independent controller? Start with the [upstream boot contract](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#boot-contract) and the [native power report](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L17-L29). Record any required hosted service or license before attempting integration. Leave upstream code and access controls intact.
 
@@ -35,6 +35,6 @@ Keep this repo limited to controller code, synthetic examples, and reproducible 
 
 ## Run the checks
 
-From the repository root, run `scripts/test-check-probes` to exercise the CI script with two disposable offline Rust crates. This check also runs before the first experiment lands.
+From the repository root, run `scripts/test-check-probes` to exercise the CI script with two disposable offline Rust crates.
 
 Run `scripts/check-probes` to test the experiments. Each entry under `probes/` must be a separate crate directory with its own committed `Cargo.toml` and `Cargo.lock`. Each probe must be a package at its own workspace root. The checker uses jq to inspect Cargo metadata and tests every workspace member, including the root package regardless of workspace defaults. CI lists the directories it tests and fails if any test fails.

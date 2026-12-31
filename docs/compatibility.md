@@ -144,8 +144,10 @@ a stopped machine.
 
 In a separately authorized isolated lab, use one stock image, a fresh
 disposable volume and two private test HTTPS names for Home and a stub Admin.
-Deny all external egress. Use synthetic identity and ephemeral local keys.
-Does Home become ready with clock peers and the broker unreachable?
+Keep networking enabled and use synthetic identity and ephemeral local keys.
+Verify clock sync and document the services Home actually needs.
+Use a fresh Home independent of any existing installation.
+The [pilot record](t3-handoff.md) covers boot and restart health only.
 Check one ordinary pairing and redemption, then a signed power read.
 Request sleep during the wake guard and expect 409. After idle, check for
 200 and record the returned deadline. Restart on that same volume and see
