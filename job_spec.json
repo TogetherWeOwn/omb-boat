@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-dec30-omb-boat-product-wake--a1-a0f4415db884",
+  "mode": "patch",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "medium",
+  "ref_tag": "eng-queue-job-dec30-omb-boat-product-wake-4702cdb8-r1",
+  "repo": "TogetherWeOwn/omb-boat",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "4702cdb824db7e9b63c397c58d5b7f6db84eedf9",
+  "setup": "full",
+  "start_by": 1798686946,
+  "task": "job-dec30-omb-boat-product-wake-4702cdb8-r1",
+  "timeout_seconds": 3600
+}
