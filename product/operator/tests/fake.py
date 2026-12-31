@@ -304,11 +304,13 @@ def boat():
         action = args[1]
         log("key:" + action)
         if action == "list":
-            if state.get("restrictedKeyInventory"):
-                reply({"ok": True, "apiKeys": [], "catalog": {}})
-            else:
-                reply({"ok": True, "apiKeys": [k["apiKey"] for k in state["keys"] if not k.get("revoked")],
-                       "catalog": {"scopeResources": {"sandboxes": [], "environments": []}}})
+            if "keyInventoryOverride" in state:
+                reply(state["keyInventoryOverride"])
+                return
+            keys = [] if state.get("restrictedKeyInventory") else [
+                k["apiKey"] for k in state["keys"] if not k.get("revoked")
+            ]
+            reply({"apiKeys": keys})
         elif action == "create":
             if state.get("denyKeyCreate"):
                 die()
@@ -325,6 +327,7 @@ def boat():
                 "keyLastFour": f"{serial:04}", "expired": False,
                 "createdAt": created.isoformat(), "expiresAt": expires,
                 "credentialLane": "scoped-v1", "teamId": None, "sandboxId": None,
+                "resources": {"total": 0, "sandboxes": 0, "agents": 0},
                 "scope": {"sandboxes": [machine], "restriction": "limited", "environments": [],
                           "actions": actions, "expiresAt": expires},
             }, "secret": f"boat_live_synthetic_key_{serial:04}"}
@@ -335,12 +338,16 @@ def boat():
             reply({"ok": True, **key})
         elif action == "revoke":
             if state.get("denyKeyRevoke"):
+                if state.get("hideInventoryAfterDeniedRevoke"):
+                    state["restrictedKeyInventory"] = True
+                    save(state)
                 die()
             key = next(k for k in state["keys"] if args[2] == k["apiKey"]["id"])
             key["revoked"] = True
             save(state)
             if state.get("lostKeyRevokeReply"):
                 die()
+            reply({"apiKeys": [k["apiKey"] for k in state["keys"] if not k.get("revoked")]})
         else:
             die()
     elif kind == "exec":

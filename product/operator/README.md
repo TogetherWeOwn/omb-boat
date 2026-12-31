@@ -136,7 +136,11 @@ asleep. Keep the same Worker, durable namespace, hostname, sandbox, and Home
 configuration. Use one operator and finish each owner CLI command and deployment
 before starting another renewal or invoking fencing.
 Use the official CLI's personal owner login for renewal and subsequent fencing.
-Its JSON key inventory must include Boat's session-only scope resources.
+The operator confirms inventory visibility by matching the journaled Worker's
+exact key ID, name and scope on this sandbox. An expired current key can still
+appear in that inventory. If the current key is missing, a validated live
+candidate for the same sandbox can establish visibility. Boat CLI JSON can
+contain just `apiKeys`. A restricted key can receive an empty inventory.
 
 1. Run `op renew-key prepare`. Read the owner-only `renewal-request.json`.
    It contains a unique key name, the current sandbox ID, the existing set of
@@ -144,9 +148,10 @@ Its JSON key inventory must include Boat's session-only scope resources.
    `prepare` returns the same request while it is pending.
 2. With the official Boat CLI signed in as the personal owner, clear any
    `BOAT_API_KEY`, `BOAT_API_URL`, and `BOAT_ORG` overrides. Check the exact
-   requested name with `boat --org personal api-key list`. Issue the key once
-   using the protected create command above, with the renewal request's name,
-   sandbox ID, actions, and a fresh `issued_key_file`. If creation's outcome is
+   requested name with `boat --org personal --no-update api-key list --json`.
+   Check that the list also contains the known key for this sandbox. Issue the
+   key once using the protected create command above, with the renewal request's
+   name, sandbox ID, actions, and a fresh `issued_key_file`. If creation's outcome is
    ambiguous, settle it with Boat before continuing. When a key exists but its
    one-time secret was lost, run `op renew-key abort` to retire the exact
    undeployed candidate, then prepare a fresh request.
@@ -172,8 +177,8 @@ Its JSON key inventory must include Boat's session-only scope resources.
    the recorded key after checking live key access and the Worker's sandbox.
    If the owner needs to revoke separately, use the exact ID in
    `key-retirement.json` with the personal Boat owner CLI, then rerun the
-   commit. The operator verifies the
-   old key is absent and Boat rejects its secret. After success, use the new
+   commit. The operator checks the old key against the inventory and verifies
+   Boat rejects its secret. After success, use the new
    bindings file for later deployments.
 
 Before confirming a deployment, you can abort. If the candidate might be
@@ -221,10 +226,15 @@ generation.
    and keep other control clients idle.
 4. If the owner session must perform key revocation, read
    `key-retirement.json`. Revoke the exact key shown there with
-   `boat api-key revoke ID` in the personal owner session or use the Boat
-   API Keys page. Repeat `fence`. The operator reads back the result and
-   requires Boat to reject each retired secret it recorded. Repeat for a second
-   key if a renewal was in progress.
+   `boat --org personal --no-update api-key revoke ID` in the personal owner
+   session. Repeat `fence`. Keep other owner key commands idle during fencing.
+   The operator checks the key inventory before revoking the last known key
+   and requires Boat to reject each retired secret it recorded. When the last
+   key disappears after an interrupted revoke, the operator requires an
+   authentication rejection. An empty inventory or an expiry response alone
+   leaves retirement unresolved. A candidate whose secret was lost requires
+   inventory readback that still shows a verified key for this sandbox.
+   [Boat key revocation](https://docs.boat.dev/api-keys/store-rotate-revoke#revoke-a-key)
 5. If Boat confirms permanent writer loss, place its evidence reference in
    an owner-only JSON file with `machineId`, `providerReference`, and
    `writerPermanentlyUnavailable: true`. Pass `--loss-proof FILE` to

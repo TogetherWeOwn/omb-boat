@@ -427,9 +427,13 @@ Home settings. Home may be running or asleep. Finish any paused
 maintenance first, including receipt reconciliation if you canceled
 a recorded pause. Use one operator and the official CLI's personal
 owner sign-in, with `BOAT_API_KEY`, `BOAT_API_URL` and `BOAT_ORG`
-overrides cleared for manual owner commands. The key inventory must
-show the CLI login's scope resources. Finish each create or deploy
-operation before starting another renewal or invoking fencing.
+overrides cleared for manual owner commands. The operator confirms
+inventory visibility by matching the exact ID, name and scope of the
+journaled key for the sandbox. A validated live candidate on that sandbox
+can establish visibility if the current key is missing. Boat CLI JSON can
+contain just `apiKeys`, and restricted credentials can receive an empty
+list. Finish each create or deploy operation before starting another
+renewal or invoking fencing.
 
 1. Run `op renew-key prepare`. Read the owner-only
    `renewal-request.json` for the unique key name, exact sandbox,
@@ -437,6 +441,7 @@ operation before starting another renewal or invoking fencing.
    pending returns the same request.
 2. Check the exact requested name with
    `boat --org personal --no-update api-key list --json`.
+   Check that the inventory also shows the known key for the same sandbox.
    Use the protected key-create command above with the requested
    values and a fresh `issued_key_file`. Create once. If the result is
    ambiguous, settle it with Boat first. If Boat confirms the

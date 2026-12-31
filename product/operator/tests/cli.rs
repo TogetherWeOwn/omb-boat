@@ -521,6 +521,129 @@ fn renewal_rejects_mismatched_scope_and_expiry_and_retries_abort() {
 }
 
 #[test]
+fn renewal_requires_the_exact_personal_key_in_the_catalog_free_inventory() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let initial = lab.settings();
+    let record = lab.provider()["keys"][0]["apiKey"].clone();
+    let prepare = ["renew-key", "prepare"];
+    let request = lab.operator.join("renewal-request.json");
+    let visibility = "personal owner key visibility";
+
+    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
+    lab.fails(&prepare, visibility);
+    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(false));
+
+    let mut unrelated = record.clone();
+    unrelated["id"] = json!("00000000-0000-4000-8000-000000000099");
+    unrelated["name"] = json!("unrelated");
+    unrelated["scope"]["sandboxes"] = json!(["bx_other"]);
+    for (reply, error) in [
+        (json!({"apiKeys": [unrelated.clone()]}), visibility),
+        (
+            json!({"apiKeys": [], "catalog": {"scopeResources": {"sandboxes": [], "environments": []}}}),
+            visibility,
+        ),
+        (
+            json!({"apiKeys": [record.clone(), record.clone()]}),
+            "multiple keys match",
+        ),
+        (
+            json!({"apiKeys": [record.clone()], "teamId": "team_fixture"}),
+            "contradicts the personal owner context",
+        ),
+        (
+            json!({"apiKeys": [record.clone()], "pageInfo": {"hasMore": true}}),
+            "incomplete page",
+        ),
+    ] {
+        lab.provider_change(|p| p["keyInventoryOverride"] = reply);
+        lab.fails(&prepare, error);
+    }
+
+    for (field, invalid, error) in [
+        ("id", unrelated["id"].clone(), "different Worker key ID"),
+        (
+            "name",
+            unrelated["name"].clone(),
+            "requested single-machine scope",
+        ),
+        (
+            "scope",
+            unrelated["scope"].clone(),
+            "requested single-machine scope",
+        ),
+        (
+            "sandboxId",
+            json!("bx_other"),
+            "requested single-machine scope",
+        ),
+        (
+            "teamId",
+            json!("team_fixture"),
+            "contradicts the personal owner context",
+        ),
+        (
+            "keyLastFour",
+            json!("aabb"),
+            "does not match the live Boat key record",
+        ),
+    ] {
+        let mut bad = record.clone();
+        bad[field] = invalid;
+        lab.provider_change(|p| p["keyInventoryOverride"] = json!({"apiKeys": [bad]}));
+        lab.fails(&prepare, error);
+    }
+
+    assert_eq!(lab.settings(), initial);
+    assert!(!request.exists());
+    assert_eq!(lab.count("key:revoke"), 0);
+    lab.provider_change(|p| p["keyInventoryOverride"] = json!({"apiKeys": [unrelated, record]}));
+    lab.prepare_renewal();
+    assert!(request.exists());
+}
+
+#[test]
+fn staged_abort_requires_owner_visibility_and_rejection_of_the_candidate_secret() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let request = lab.prepare_renewal();
+    let (path, key) = lab.issue_candidate(&request);
+    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
+
+    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
+    lab.fails(
+        &["renew-key", "abort", "--current-deployment-confirmed"],
+        "personal owner key visibility",
+    );
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(
+        lab.settings()["machine"]["renewal"]["key"]["id"],
+        key["apiKey"]["id"]
+    );
+
+    let abort = ["renew-key", "abort"];
+    lab.provider_change(|p| {
+        p["restrictedKeyInventory"] = json!(false);
+        p["keyInventoryOverride"] = json!({"apiKeys": [p["keys"][0]["apiKey"]]});
+    });
+    lab.fails(&abort, "did not reject authentication");
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(lab.settings()["machine"]["renewal"]["phase"], "aborting");
+
+    lab.provider_change(|p| {
+        p.as_object_mut().unwrap().remove("keyInventoryOverride");
+        p["keys"][0]["revoked"] = json!(true);
+        p["lostKeyRevokeReply"] = json!(true);
+    });
+    lab.ok(&abort);
+    lab.ok(&abort);
+    assert_eq!(lab.count("key:revoke"), 1);
+    assert_eq!(lab.provider()["keys"][1]["revoked"], true);
+    assert!(lab.settings()["machine"]["renewal"].is_null());
+}
+
+#[test]
 fn fencing_reconciles_an_unimported_candidate_after_the_owner_loses_the_create_reply() {
     let lab = Lab::new();
     lab.start_fixture();
@@ -543,7 +666,7 @@ fn fencing_reconciles_an_unimported_candidate_after_the_owner_loses_the_create_r
     lab.ok(&["export", "--vault", lab.vault()]);
     let fence = ["fence", "--vault", lab.vault()];
     lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
-    lab.fails(&fence, "personal CLI login session");
+    lab.fails(&fence, "personal owner key visibility");
     assert_eq!(lab.count("key:revoke"), 0);
     lab.provider_change(|p| {
         p["restrictedKeyInventory"] = json!(false);
@@ -555,7 +678,17 @@ fn fencing_reconciles_an_unimported_candidate_after_the_owner_loses_the_create_r
         request["name"]
     );
     assert_eq!(lab.count("boat:stop"), 0);
-    lab.provider_change(|p| p["denyKeyRevoke"] = json!(false));
+    let candidate = lab.provider()["keys"][1]["apiKey"].clone();
+    lab.provider_change(|p| {
+        p["keys"][1]["apiKey"]["id"] = json!("00000000-0000-4000-8000-000000000099");
+        p["denyKeyRevoke"] = json!(false);
+    });
+    lab.fails(&fence, "different Worker key ID");
+    assert_eq!(lab.count("key:revoke"), 1);
+    lab.provider_change(|p| {
+        p["keys"][1]["apiKey"] = candidate;
+        p["lostKeyRevokeReply"] = json!(true);
+    });
     lab.ok(&fence);
     assert_eq!(lab.provider()["keys"][0]["revoked"], true);
     assert_eq!(lab.provider()["keys"][1]["revoked"], true);
@@ -563,6 +696,47 @@ fn fencing_reconciles_an_unimported_candidate_after_the_owner_loses_the_create_r
     lab.fails(&lab.install_args("recover"), "old Worker key reappeared");
     lab.provider_change(|p| p["keys"][1]["revoked"] = json!(true));
     lab.ok(&lab.install_args("recover"));
+}
+
+#[test]
+fn fencing_with_an_empty_readback_requires_independent_retirement_evidence() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "before-fence");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    let fence = ["fence", "--vault", lab.vault()];
+    lab.provider_change(|p| {
+        p["keys"][0]["apiKey"]["expired"] = json!(true);
+        p["denyKeyRevoke"] = json!(true);
+        p["hideInventoryAfterDeniedRevoke"] = json!(true);
+    });
+    lab.fails(&fence, "did not reject authentication");
+    lab.fails(&fence, "did not reject authentication");
+    assert_eq!(lab.count("key:revoke"), 1);
+    assert_eq!(lab.count("boat:stop"), 0);
+    assert_eq!(lab.settings()["machine"]["phase"], "fencing");
+
+    lab.provider_change(|p| {
+        p["keys"][0]["apiKey"]["expired"] = json!(false);
+        p["restrictedKeyInventory"] = json!(false);
+        p["denyKeyRevoke"] = json!(false);
+        p["lostKeyRevokeReply"] = json!(true);
+        p["pendingStop"] = json!(true);
+    });
+    lab.fails(&fence, "stop or completed Boat snapshot is unconfirmed");
+    assert_eq!(lab.count("key:revoke"), 2);
+    assert_eq!(lab.count("boat:stop"), 1);
+    lab.provider_change(|p| {
+        mark_stopped(&mut p["machines"][0]);
+        p["restrictedKeyInventory"] = json!(true);
+        p["keys"][0]["revoked"] = json!(false);
+    });
+    lab.fails(&fence, "did not reject authentication");
+    lab.provider_change(|p| p["keys"][0]["revoked"] = json!(true));
+    lab.ok(&fence);
+    lab.ok(&fence);
+    assert_eq!(lab.count("key:revoke"), 2);
+    assert_eq!(lab.count("boat:stop"), 1);
 }
 
 #[test]
