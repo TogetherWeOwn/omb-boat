@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use backup::{Edge, Pin, Vault, binary};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use boat::{ACTIONS, Boat, Hosting, Key, Sandbox};
+use boat::{ACTIONS, Boat, Hosting, Key, Sandbox, StartReply};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -219,6 +219,15 @@ struct TreeIdentity {
     inode: u64,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Activation {
+    #[default]
+    Unrequested,
+    Pending,
+    Confirmed,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Machine {
     incarnation: String,
@@ -228,7 +237,10 @@ struct Machine {
     host: Option<Hosting>,
     binaries: Option<Binaries>,
     restore: Option<Pin>,
+    restore_parent: Option<TreeIdentity>,
     restored_tree: Option<TreeIdentity>,
+    #[serde(default)]
+    activation: Activation,
     resume_pending: bool,
     transfer: Option<Ipv4Addr>,
     worker_key: WorkerKey,
@@ -244,7 +256,9 @@ impl Machine {
             host: None,
             binaries: None,
             restore,
+            restore_parent: None,
             restored_tree: None,
+            activation: Activation::Unrequested,
             resume_pending: false,
             transfer: None,
             worker_key: WorkerKey::Unissued,
@@ -322,7 +336,8 @@ impl Operator {
         let sandbox = self.lookup(&retired.incarnation, Some(&retired.id))?;
         let offline = match sandbox {
             Some(sandbox) => {
-                sandbox.stopped() || (retired.loss_reference.is_some() && sandbox.state == "error")
+                sandbox.stopped()
+                    || (retired.loss_reference.is_some() && sandbox.permits_loss_attestation())
             }
             None => retired.loss_reference.is_some(),
         };
@@ -358,7 +373,18 @@ impl Operator {
                     return Err(error);
                 }
             };
-            let _ = self.boat.create(TASK_LABEL, &incarnation, quote);
+            let reply = self.boat.create(TASK_LABEL, &incarnation, quote);
+            if matches!(reply, Ok(StartReply::NoReadyMachine)) {
+                ensure!(
+                    self.lookup(&incarnation, None)?.is_none(),
+                    "Boat's fail-fast refusal contradicts the labeled sandbox; reconcile before retrying"
+                );
+                self.state.machine.phase = Phase::Planned;
+                self.save()?;
+                return Err(anyhow!(
+                    "Boat refused this start because no machine was ready; retry explicitly"
+                ));
+            }
         }
 
         if self.machine().phase == Phase::Creating {
@@ -397,8 +423,15 @@ impl Operator {
                     return Err(error);
                 }
             };
-            let _ = self.boat.resume(&sandbox.id, quote);
+            let reply = self.boat.resume(&sandbox.id, quote);
             sandbox = self.observed()?;
+            if matches!(reply, Ok(StartReply::NoReadyMachine)) && sandbox.stopped() {
+                self.state.machine.resume_pending = false;
+                self.save()?;
+                return Err(anyhow!(
+                    "Boat refused this resume because no machine was ready; retry explicitly"
+                ));
+            }
         }
         ensure!(
             sandbox.running(),
@@ -604,57 +637,122 @@ impl Operator {
         })
     }
 
+    fn require_absent(&self, id: &str, path: &str) -> Result<()> {
+        self.boat
+            .exec(id, &["sudo", "-n", "test", "!", "-e", path])?;
+        self.boat.exec(id, &["sudo", "-n", "test", "!", "-L", path])
+    }
+
+    fn staged_tree(&self, id: &str) -> Result<Option<TreeIdentity>> {
+        match self.tree_identity(id, RESTORE_DATA) {
+            Ok(tree) => {
+                self.boat
+                    .exec(id, &["sudo", "-n", "test", "-d", RESTORE_DATA])?;
+                self.boat
+                    .exec(id, &["sudo", "-n", "test", "!", "-L", RESTORE_DATA])?;
+                Ok(Some(tree))
+            }
+            Err(_) => {
+                self.require_absent(id, RESTORE_DATA)
+                    .context("could not reconcile the root-owned restore staging path")?;
+                Ok(None)
+            }
+        }
+    }
+
     fn restore(&mut self, id: &str, pin: &Pin) -> Result<()> {
         if self.machine().restored_tree.is_none() {
-            self.boat.exec(
-                id,
-                &[
-                    "sudo",
-                    "-n",
-                    "install",
-                    "-d",
-                    "-m",
-                    "700",
-                    "-o",
-                    "0",
-                    "-g",
-                    "0",
-                    RESTORE_ROOT,
-                    RESTORE_CHAIN,
-                ],
-            )?;
-            self.boat
-                .exec(id, &["sudo", "-n", "test", "!", "-e", DATA])?;
-            self.boat
-                .exec(id, &["sudo", "-n", "test", "!", "-L", DATA])?;
-            self.copy_restore_input(id, VAULT, RESTORE_VAULT, "700")?;
-            let observed = self
-                .boat
-                .exec_text(id, &["sudo", "-n", "sha256sum", "--", RESTORE_VAULT])?;
-            let binaries = self
-                .machine()
-                .binaries
-                .as_ref()
-                .context("missing Vault binary receipt")?;
-            ensure!(
-                observed.trim() == format!("{}  {RESTORE_VAULT}", binaries.vault_sha256),
-                "root-owned Vault executable does not match the trusted build"
-            );
-            self.copy_restore_input(id, VAULT_KEY, RESTORE_KEY, "600")?;
-            for generation in 1..=pin.generation {
-                self.copy_restore_input(
+            if self.machine().restore_parent.is_none() {
+                self.boat.exec(
                     id,
-                    &format!("{CHAIN}/{generation}.ombv"),
-                    &format!("{RESTORE_CHAIN}/{generation}.ombv"),
-                    "600",
+                    &[
+                        "sudo",
+                        "-n",
+                        "install",
+                        "-d",
+                        "-m",
+                        "700",
+                        "-o",
+                        "0",
+                        "-g",
+                        "0",
+                        RESTORE_ROOT,
+                        RESTORE_CHAIN,
+                    ],
                 )?;
+                self.require_absent(id, DATA)?;
+                self.require_absent(id, RESTORE_DATA).context(
+                    "restore staging was populated before this operator recorded its intent",
+                )?;
+                self.copy_restore_input(id, VAULT, RESTORE_VAULT, "700")?;
+                let observed = self
+                    .boat
+                    .exec_text(id, &["sudo", "-n", "sha256sum", "--", RESTORE_VAULT])?;
+                let binaries = self
+                    .machine()
+                    .binaries
+                    .as_ref()
+                    .context("missing Vault binary receipt")?;
+                ensure!(
+                    observed.trim() == format!("{}  {RESTORE_VAULT}", binaries.vault_sha256),
+                    "root-owned Vault executable does not match the trusted build"
+                );
+                self.copy_restore_input(id, VAULT_KEY, RESTORE_KEY, "600")?;
+                for generation in 1..=pin.generation {
+                    self.copy_restore_input(
+                        id,
+                        &format!("{CHAIN}/{generation}.ombv"),
+                        &format!("{RESTORE_CHAIN}/{generation}.ombv"),
+                        "600",
+                    )?;
+                }
+                self.state.machine.restore_parent = Some(self.tree_identity(id, RESTORE_ROOT)?);
+                self.save()?;
             }
-            self.boat.exec(id, &[
-                "sudo", "-n", RESTORE_VAULT, "restore", "--vault", RESTORE_CHAIN,
-                "--key", RESTORE_KEY, "--generation", &pin.generation.to_string(),
-                "--sha256", &pin.sha256, "--destination", RESTORE_DATA,
-            ]).context("restore must acknowledge a clean root-owned staging destination before startup")?;
-            self.state.machine.restored_tree = Some(self.tree_identity(id, RESTORE_DATA)?);
+            self.require_absent(id, DATA)?;
+            self.boat
+                .exec(id, &["sudo", "-n", "test", "!", "-L", RESTORE_ROOT])?;
+            ensure!(
+                Some(self.tree_identity(id, RESTORE_ROOT)?) == self.machine().restore_parent,
+                "root-owned restore staging directory changed since the pinned restore intent"
+            );
+
+            let tree = match self.staged_tree(id)? {
+                Some(tree) => tree,
+                None => {
+                    let result = self.boat.exec(
+                        id,
+                        &[
+                            "sudo",
+                            "-n",
+                            RESTORE_VAULT,
+                            "restore",
+                            "--vault",
+                            RESTORE_CHAIN,
+                            "--key",
+                            RESTORE_KEY,
+                            "--generation",
+                            &pin.generation.to_string(),
+                            "--sha256",
+                            &pin.sha256,
+                            "--destination",
+                            RESTORE_DATA,
+                        ],
+                    );
+                    match self.staged_tree(id)? {
+                        Some(tree) => tree,
+                        None => {
+                            result.context("restore did not publish its verified staging tree")?;
+                            return Err(anyhow!(
+                                "restore returned without its verified staging tree"
+                            ));
+                        }
+                    }
+                }
+            };
+            self.boat
+                .exec(id, &["sudo", "-n", "sync", "-f", "--", RESTORE_ROOT])?;
+            self.state.machine.restored_tree = Some(tree);
             self.save()?;
         }
 
@@ -880,7 +978,7 @@ impl Operator {
                     && !proof.provider_reference.trim().is_empty()
                     && observed
                         .as_ref()
-                        .is_none_or(|s| s.stopped() || s.state == "error"),
+                        .is_none_or(Sandbox::permits_loss_attestation),
                 "provider loss evidence does not establish an offline old writer"
             );
             Some(proof.provider_reference)
@@ -923,7 +1021,7 @@ impl Operator {
             loss_reference,
         };
         self.retired_is_fenced(&retired).context(
-            "old writer is still running, stopping or unresolved; reconcile before recovery",
+            "old writer stop or completed Boat snapshot is unconfirmed; reconcile before recovery",
         )?;
         self.state.fenced.push(retired);
         self.state.machine.phase = Phase::Fenced;
@@ -954,43 +1052,55 @@ impl Operator {
         self.install(runtime, vault, source)
     }
 
-    fn activate(&self, vault: &Path) -> Result<()> {
+    fn activate(&mut self, vault: &Path) -> Result<()> {
         let pin = self
             .machine()
             .restore
-            .as_ref()
+            .clone()
             .context("activation requires a restored replacement")?;
         ensure!(
             self.machine().phase == Phase::Ready,
             "replacement has not passed readiness"
         );
         self.check_fences()?;
-        let WorkerKey::Issued { key } = &self.machine().worker_key else {
-            return Err(anyhow!(
-                "export and deploy the replacement's private bindings first"
-            ));
-        };
-        let id = self.machine().id()?;
-        ensure!(
-            self.boat
-                .key_id(id, &key_name(&self.machine().incarnation))?
-                .as_ref()
-                == Some(&key.id),
-            "replacement Worker key is unavailable"
-        );
-        let observed = self.observed()?;
-        ensure!(observed.running(), "replacement Boat machine is not ready");
-        self.boat.require_network(id)?;
-        self.health(20)?;
-        let local = self.vault(vault);
-        ensure!(
-            local.pin()?.as_ref() == Some(pin),
-            "local pin no longer matches the replacement"
-        );
-        local.verify(pin)?;
+        let id = self.machine().id()?.to_owned();
+        if self.machine().activation == Activation::Confirmed {
+            return Ok(());
+        }
+        if self.machine().activation == Activation::Unrequested {
+            let WorkerKey::Issued { key } = &self.machine().worker_key else {
+                return Err(anyhow!(
+                    "export and deploy the replacement's private bindings first"
+                ));
+            };
+            ensure!(
+                self.boat
+                    .key_id(&id, &key_name(&self.machine().incarnation))?
+                    .as_ref()
+                    == Some(&key.id),
+                "replacement Worker key is unavailable"
+            );
+            ensure!(
+                self.observed()?.running(),
+                "replacement Boat machine is not ready"
+            );
+            self.boat.require_network(&id)?;
+            self.health(20)?;
+            let local = self.vault(vault);
+            ensure!(
+                local.pin()?.as_ref() == Some(&pin),
+                "local pin no longer matches the replacement"
+            );
+            local.verify(&pin)?;
+            self.state.machine.activation = Activation::Pending;
+            self.save()?;
+        }
+
         let body = json!({"generation": pin.generation, "sha256": pin.sha256, "boatMachineId": id})
             .to_string();
-        self.edge().control("/_omb/activate", &body, Some(id))
+        self.edge().control("/_omb/activate", &body, Some(&id))?;
+        self.state.machine.activation = Activation::Confirmed;
+        self.save()
     }
 }
 

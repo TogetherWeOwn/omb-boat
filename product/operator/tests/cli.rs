@@ -24,6 +24,14 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+fn mark_stopped(machine: &mut Value) {
+    machine["state"] = json!("stopped");
+    machine["stop"] = json!({"status": "completed", "forced": false});
+    machine["snapshotAvailable"] = json!(true);
+    machine["stoppedAt"] = json!("2026-03-01T04:30:00Z");
+    machine["archiveAfter"] = Value::Null;
+}
+
 impl Lab {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -298,6 +306,61 @@ fn refused_limits_and_ambiguous_lookup_never_issue_create() {
 }
 
 #[test]
+fn authoritative_fail_fast_refusals_permit_only_an_explicit_fresh_retry() {
+    let lab = Lab::new();
+    let install = lab.install_args("install");
+    lab.provider_change(|p| {
+        p["noCreate"] = json!(true);
+        p["createError"] = json!({
+            "event": "error", "error": "No machine is ready", "code": "no_ready_machine", "status": 503
+        });
+    });
+    lab.fails(
+        &install,
+        "Boat refused this start because no machine was ready",
+    );
+    assert_eq!(lab.count("boat:new"), 1);
+    lab.provider_change(|p| p["noCreate"] = json!(false));
+    lab.ok(&install);
+    assert_eq!(lab.count("boat:new"), 2);
+
+    lab.provider_change(|p| {
+        mark_stopped(&mut p["machines"][0]);
+        p["resumeRefused"] = json!(true);
+    });
+    lab.fails(
+        &["start"],
+        "Boat refused this resume because no machine was ready",
+    );
+    assert_eq!(lab.count("boat:resume"), 1);
+    lab.provider_change(|p| p["resumeRefused"] = json!(false));
+    lab.ok(&["start"]);
+    assert_eq!(lab.count("boat:resume"), 2);
+}
+
+#[test]
+fn malformed_or_conflicting_refusals_do_not_clear_create_intent() {
+    for reply in [
+        json!({"ok":false,"error":"no_ready_machine","status":500}),
+        json!({"event":"error","code":"no_ready_machine"}),
+        json!({"event":"error","ok":true,"code":"no_ready_machine","status":503}),
+        json!({"ok":false,"error":"no_ready_machine","event":"ready","sandboxId":"bx_sample1"}),
+        json!({"ok":false,"error":"network happened after no_ready_machine text"}),
+    ] {
+        let lab = Lab::new();
+        let install = lab.install_args("install");
+        lab.provider_change(|p| {
+            p["noCreate"] = json!(true);
+            p["createError"] = reply;
+        });
+        lab.fails(&install, "outcome is unresolved");
+        lab.provider_change(|p| p["noCreate"] = json!(false));
+        lab.fails(&install, "no second create was issued");
+        assert_eq!(lab.count("boat:new"), 1);
+    }
+}
+
+#[test]
 fn lost_create_receipt_reuses_only_exact_labels_and_respects_holds() {
     let lab = Lab::new();
     lab.provider_change(|p| {
@@ -321,7 +384,7 @@ fn lost_create_receipt_reuses_only_exact_labels_and_respects_holds() {
 
     fs::write(keep.join("keep"), "").unwrap();
     lab.provider_change(|p| {
-        p["machines"][0]["state"] = json!("stopped");
+        mark_stopped(&mut p["machines"][0]);
         p["resumeUnresolved"] = json!(true);
     });
     lab.provider_change(|p| p["limits"]["nextStartDollars"] = json!(0.03));
@@ -422,8 +485,8 @@ fn scoped_key_import_requires_owner_readback_and_live_single_machine_access() {
 
     let mut scoped = json!({
         "apiKey": {
-            "name": request["name"], "id": "sak_fixture1", "keyPrefix": "boat_live",
-            "keyLastFour": "0001", "scope": {
+            "name": request["name"], "id": "12345678-9abc-4def-8123-456789abcdef", "keyPrefix": "boat_live",
+            "keyLastFour": "0001", "credentialLane": "scoped-v1", "teamId": null, "sandboxId": null, "scope": {
                 "restriction": "limited", "sandboxes": [request["sandboxId"]],
                 "environments": [],
                 "actions": request["actions"].as_str().unwrap().split(',').collect::<Vec<_>>(),
@@ -441,6 +504,10 @@ fn scoped_key_import_requires_owner_readback_and_live_single_machine_access() {
     ];
     lab.fails(&args, "did not list");
     lab.provider_change(|p| p["keys"] = json!([scoped.clone()]));
+    scoped["apiKey"]["id"] = json!("12345678-9ABC-4DEF-8123-456789ABCDEF");
+    private_json(&file, &scoped);
+    lab.fails(&args, "single-machine scope");
+    scoped["apiKey"]["id"] = lab.provider()["keys"][0]["apiKey"]["id"].clone();
     scoped["apiKey"]["scope"]["environments"] = json!(["unrelated"]);
     private_json(&file, &scoped);
     lab.fails(&args, "single-machine scope");
@@ -477,6 +544,7 @@ fn export_checks_ciphertext_and_never_replaces_a_newer_pin() {
 #[test]
 fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     let lab = Lab::new();
+    lab.provider_change(|p| p["legacyKeyIds"] = json!(true));
     lab.start_fixture();
     let first_bindings = lab.bindings();
     let first_pin = lab.snapshot(1, None, "captured-one");
@@ -504,7 +572,7 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     assert_eq!(lab.count("boat:stop"), 1);
 
     lab.provider_change(|p| p["failRestore"] = json!(true));
-    lab.fails(&recover, "restore must acknowledge");
+    lab.fails(&recover, "restore did not publish");
     lab.fails(&["start"], "incomplete");
     lab.provider_change(|p| {
         p["failRestore"] = json!(false);
@@ -567,6 +635,105 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     lab.provider_change(|p| p["workerMachine"] = second_bindings["BOAT_MACHINE_ID"].clone());
     lab.ok(&activate);
     assert_eq!(lab.provider()["paused"], false);
+}
+
+#[test]
+fn pending_conflicting_and_snapshotless_stops_never_authorize_replacement() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    let fence = ["fence", "--vault", lab.vault()];
+    lab.provider_change(|p| p["pendingStop"] = json!(true));
+    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+
+    for (field, bad) in [
+        ("snapshotAvailable", json!(false)),
+        ("stop", json!({"status":"pending"})),
+        ("stop", json!({"status":"failing"})),
+        ("stop", json!({"status":"unknown"})),
+        ("stop", json!({"status":"completed","forced":true})),
+        ("stop", Value::Null),
+        ("stoppedAt", Value::Null),
+        ("archiveAfter", json!("2026-03-01T04:40:00Z")),
+        ("dataExpiredAt", json!("2026-03-01T04:40:00Z")),
+    ] {
+        lab.provider_change(|p| {
+            let machine = &mut p["machines"][0];
+            mark_stopped(machine);
+            machine["dataExpiredAt"] = Value::Null;
+            machine[field] = bad;
+        });
+        lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+        lab.fails(&lab.install_args("recover"), "fence the old writer");
+        assert_eq!(lab.count("boat:new"), 1);
+    }
+
+    lab.provider_change(|p| {
+        let machine = &mut p["machines"][0];
+        mark_stopped(machine);
+        machine["dataExpiredAt"] = Value::Null;
+    });
+    lab.ok(&fence);
+    lab.ok(&lab.install_args("recover"));
+    assert_eq!(lab.count("boat:new"), 2);
+    assert_eq!(lab.count("boat:stop"), 1);
+}
+
+#[test]
+fn lost_restore_reply_reconciles_the_verified_stage_before_publication() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    let recover = lab.install_args("recover");
+    lab.provider_change(|p| p["lostRestoreReply"] = json!(true));
+    lab.fails(
+        &recover,
+        "could not reconcile the root-owned restore staging path",
+    );
+    let runtime = lab.root.path().join("bx_sample2/omb");
+    assert!(!runtime.join("data").exists());
+    lab.fails(&["start"], "incomplete");
+    lab.provider_change(|p| {
+        p["lostRestoreReply"] = json!(false);
+        p["hideRestoredTree"] = json!(false);
+    });
+    lab.ok(&recover);
+    assert_eq!(lab.count("vault:restore:bx_sample2"), 1);
+    assert_eq!(lab.count("vault:publish:bx_sample2"), 1);
+    assert_eq!(
+        fs::read_to_string(runtime.join("data/marker")).unwrap(),
+        "synthetic-write"
+    );
+}
+
+#[test]
+fn lost_activation_reply_replays_the_same_intent_after_worker_progress() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let first = lab.snapshot(1, None, "synthetic-write");
+    let export = ["export", "--vault", lab.vault()];
+    lab.ok(&export);
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    lab.ok(&lab.install_args("recover"));
+    lab.ok(&["start"]);
+    lab.issue();
+
+    let activate = ["activate", "--vault", lab.vault()];
+    lab.provider_change(|p| p["lostActivationReply"] = json!(true));
+    lab.fails(&activate, "private HTTPS request failed");
+    lab.provider_change(|p| {
+        p["lostActivationReply"] = json!(false);
+        mark_stopped(&mut p["machines"][1]);
+    });
+    lab.snapshot(2, Some(&first), "worker-advanced");
+    lab.ok(&export);
+    lab.ok(&activate);
+    lab.ok(&activate);
+    assert_eq!(lab.count("https:/_omb/activate"), 2);
+    assert_eq!(lab.count("worker:activated"), 1);
 }
 
 #[test]

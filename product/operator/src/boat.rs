@@ -39,6 +39,19 @@ impl StartQuote {
     }
 }
 
+pub enum StartReply {
+    Reconcile,
+    NoReadyMachine,
+}
+
+#[derive(Deserialize)]
+struct Stop {
+    status: String,
+    #[serde(default)]
+    forced: bool,
+    error: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct Sandbox {
     pub id: String,
@@ -48,6 +61,15 @@ pub struct Sandbox {
     #[serde(rename = "type")]
     class: String,
     snapshots: bool,
+    #[serde(rename = "snapshotAvailable")]
+    snapshot_available: Option<bool>,
+    #[serde(rename = "stoppedAt")]
+    stopped_at: Option<String>,
+    #[serde(rename = "archiveAfter")]
+    archive_after: Option<String>,
+    #[serde(rename = "dataExpiredAt")]
+    data_expired_at: Option<String>,
+    stop: Option<Stop>,
     #[serde(rename = "billingMultiplier")]
     billing_multiplier: f64,
     labels: BTreeMap<String, String>,
@@ -56,10 +78,34 @@ pub struct Sandbox {
 impl Sandbox {
     pub fn running(&self) -> bool {
         matches!(self.state.as_str(), "ready" | "running" | "idle")
+            && self.stop.as_ref().is_none_or(|stop| {
+                matches!(stop.status.as_str(), "completed" | "failed" | "superseded")
+            })
     }
 
     pub fn stopped(&self) -> bool {
-        matches!(self.state.as_str(), "stopped" | "archived")
+        let completed = self
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.status == "completed" && !stop.forced && stop.error.is_none());
+        (completed && matches!(self.state.as_str(), "stopped" | "archived")
+            || self.state == "archived" && self.stop.is_none())
+            && self.snapshot_available == Some(true)
+            && self
+                .stopped_at
+                .as_deref()
+                .is_some_and(|at| OffsetDateTime::parse(at, &Rfc3339).is_ok())
+            && self.archive_after.is_none()
+            && self.data_expired_at.is_none()
+    }
+
+    pub fn permits_loss_attestation(&self) -> bool {
+        self.stopped()
+            || (self.state == "error"
+                && self.archive_after.is_none()
+                && self.stop.as_ref().is_none_or(|stop| {
+                    matches!(stop.status.as_str(), "completed" | "failed" | "superseded")
+                }))
     }
 }
 
@@ -73,6 +119,51 @@ pub struct Hosting {
 pub struct Key {
     pub id: String,
     pub secret: String,
+}
+
+fn start_reply(output: &Output) -> StartReply {
+    if output.status.success() {
+        return StartReply::Reconcile;
+    }
+    let stream = match (output.stdout.is_empty(), output.stderr.is_empty()) {
+        (false, true) => &output.stdout,
+        (true, false) => &output.stderr,
+        _ => return StartReply::Reconcile,
+    };
+    let Ok(reply) = serde_json::from_slice::<Value>(stream) else {
+        return StartReply::Reconcile;
+    };
+    let expected_error = |code: &Value| code == "no_ready_machine";
+    let reported_code = reply.get("code");
+    let error = reply.get("error");
+    let nested_code = error.and_then(|error| error.get("code"));
+    let direct_error = error.filter(|value| value.is_string());
+    let codes = [reported_code, nested_code, direct_error];
+    let documented_cli_refusal = reply["event"] == "error"
+        && reported_code.is_some_and(expected_error)
+        && reply["status"].as_u64() == Some(503);
+    if (reply["ok"] == false || documented_cli_refusal)
+        && reply.get("ok").is_none_or(|ok| ok == false)
+        && reply
+            .get("status")
+            .is_none_or(|status| status.as_u64() == Some(503))
+        && error
+            .and_then(|error| error.get("status"))
+            .is_none_or(|status| status.as_u64() == Some(503))
+        && reply.get("event").is_none_or(|event| event == "error")
+        && ["id", "sandboxId", "sandbox", "sandboxes"]
+            .iter()
+            .all(|field| reply[*field].is_null())
+        && codes.into_iter().flatten().any(expected_error)
+        && [reported_code, nested_code]
+            .into_iter()
+            .flatten()
+            .all(expected_error)
+    {
+        StartReply::NoReadyMachine
+    } else {
+        StartReply::Reconcile
+    }
 }
 
 fn included_window(window: &Value) -> bool {
@@ -289,52 +380,48 @@ impl Boat {
         Ok(Some(sandbox))
     }
 
-    pub fn create(&self, task: &str, incarnation: &str, quote: StartQuote) -> Result<()> {
+    pub fn create(&self, task: &str, incarnation: &str, quote: StartQuote) -> Result<StartReply> {
         self.check_holds("")?;
         quote.require_fresh()?;
-        self.run(
-            &[
-                "new",
-                "--personal",
-                "--name",
-                "Independent Home",
-                "--type",
-                "default",
-                "--ttl",
-                &TTL_SECONDS.to_string(),
-                "--fail-fast",
-                "--no-env",
-                "--network",
-                "open",
-                "--inbound",
-                "boat-only",
-                "--label",
-                "project=omb-boat",
-                "--label",
-                &format!("task={task}"),
-                "--label",
-                &format!("omb-incarnation={incarnation}"),
-                "--json",
-            ],
-            "create",
-        )
+        let output = self.output([
+            "new",
+            "--personal",
+            "--name",
+            "Independent Home",
+            "--type",
+            "default",
+            "--ttl",
+            &TTL_SECONDS.to_string(),
+            "--fail-fast",
+            "--no-env",
+            "--network",
+            "open",
+            "--inbound",
+            "boat-only",
+            "--label",
+            "project=omb-boat",
+            "--label",
+            &format!("task={task}"),
+            "--label",
+            &format!("omb-incarnation={incarnation}"),
+            "--json",
+        ])?;
+        Ok(start_reply(&output))
     }
 
-    pub fn resume(&self, id: &str, quote: StartQuote) -> Result<()> {
+    pub fn resume(&self, id: &str, quote: StartQuote) -> Result<StartReply> {
         self.check_holds(id)?;
         quote.require_fresh()?;
-        self.run(
-            &[
-                "resume",
-                id,
-                "--no-env",
-                "--ttl",
-                &TTL_SECONDS.to_string(),
-                "--fail-fast",
-                "--json",
-            ],
+        let output = self.output([
             "resume",
-        )
+            id,
+            "--no-env",
+            "--ttl",
+            &TTL_SECONDS.to_string(),
+            "--fail-fast",
+            "--json",
+        ])?;
+        Ok(start_reply(&output))
     }
 
     pub fn stop(&self, id: &str) -> Result<()> {
@@ -681,6 +768,17 @@ fn array<'a>(value: &'a Value, field: &str) -> Result<&'a Vec<Value>> {
         .context("Boat reply is missing its list")
 }
 
+fn scoped_key_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')
+            }
+        })
+}
+
 fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {
     let key_id = key["id"].as_str().context("Boat key is missing its ID")?;
     let actions = key["scope"]["actions"]
@@ -692,8 +790,11 @@ fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {
     observed.sort_unstable();
     ensure!(
         key["name"] == name
-            && key_id.starts_with("sak_")
-            && credential(key_id)
+            && key["teamId"].is_null()
+            && ((key_id.starts_with("sak_") && credential(key_id))
+                || (scoped_key_id(key_id)
+                    && key["credentialLane"] == "scoped-v1"
+                    && key["sandboxId"].is_null()))
             && key["scope"]["sandboxes"] == serde_json::json!([id])
             && key["scope"]["restriction"] == "limited"
             && key["scope"]["environments"]

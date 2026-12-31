@@ -62,17 +62,21 @@ def sudo_exec(machine, params, state):
             shutil.copyfile(remote(source), remote(target))
             remote(target).chmod(int(args[1], 8))
     elif command == "test":
-        assert args[:2] in [["!", "-e"], ["!", "-L"]]
-        path = remote(args[2])
-        if (path.exists() if args[1] == "-e" else path.is_symlink()):
-            die()
+        if args[0] == "-d":
+            if not remote(args[1]).is_dir():
+                die()
+        else:
+            assert args[:2] in [["!", "-e"], ["!", "-L"]]
+            path = remote(args[2])
+            if (path.exists() if args[1] == "-e" else path.is_symlink()):
+                die()
     elif command == "sha256sum":
         assert args[0] == "--"
         print(hashlib.sha256(remote(args[1]).read_bytes()).hexdigest() + "  " + args[1])
     elif command == "stat":
         assert args[:2] == ["--format=%d:%i", "--"]
         path = remote(args[2])
-        if not path.exists():
+        if not path.exists() or (state.get("hideRestoredTree") and path.parent.name == "restore-stage" and path.name == "data"):
             die()
         stat = path.stat()
         print(f"{stat.st_dev}:{stat.st_ino}")
@@ -87,7 +91,8 @@ def sudo_exec(machine, params, state):
         if state.get("lostPublishReply"):
             die()
     elif command == "sync":
-        assert args == ["-f", "--", "/home/user/omb"]
+        assert args[:2] == ["-f", "--"]
+        assert args[2] in {"/home/user/omb", "/home/user/omb/restore-stage"}
     elif command == "/home/user/omb/restore-stage/omb-vault":
         assert args[0] == "restore"
         assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
@@ -99,6 +104,10 @@ def sudo_exec(machine, params, state):
         if state.get("failRestore"):
             die()
         vault_command([remote(p) if p.startswith("/home/user/") else p for p in args])
+        if state.get("lostRestoreReply"):
+            state["hideRestoredTree"] = True
+            save(state)
+            die()
     else:
         die()
 
@@ -143,6 +152,8 @@ def boat():
         assert args[args.index("--inbound") + 1] == "boat-only"
         assert args[args.index("--ttl") + 1] == "1800"
         if state.get("noCreate"):
+            if state.get("createError"):
+                reply(state["createError"])
             die()
         labels = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--label")
         machine = f"bx_sample{len(state['machines']) + 1}"
@@ -162,10 +173,18 @@ def boat():
             assert "--no-env" in args and "--fail-fast" in args
             if state.get("resumeUnresolved"):
                 die()
+            if state.get("resumeRefused"):
+                print(json.dumps({"ok": False, "error": "no_ready_machine"}), file=sys.stderr)
+                die()
             machine["state"] = "ready"
+            machine["stoppedAt"] = None
         else:
             assert "--force" not in args
             machine["state"] = "stopped"
+            machine["stop"] = {"status": "pending" if state.get("pendingStop") else "completed"}
+            machine["snapshotAvailable"] = not state.get("pendingStop")
+            machine["stoppedAt"] = "2026-03-01T04:30:00Z"
+            machine["archiveAfter"] = None
         save(state)
     elif kind == "network":
         machine = next(m for m in state["machines"] if m["id"] == args[2])
@@ -221,9 +240,11 @@ def boat():
             machine = args[args.index("--sandbox") + 1]
             actions = args[args.index("--actions") + 1].split(",")
             serial = len(state["keys"]) + 1
+            key_id = f"sak_fixture{serial}" if state.get("legacyKeyIds") else f"00000000-0000-4000-8000-{serial:012x}"
             key = {"apiKey": {
-                "id": f"sak_fixture{serial}", "name": name, "keyPrefix": "boat_live",
+                "id": key_id, "name": name, "keyPrefix": "boat_live",
                 "keyLastFour": f"{serial:04}", "expired": False,
+                "credentialLane": "scoped-v1", "teamId": None, "sandboxId": None,
                 "scope": {"sandboxes": [machine], "restriction": "limited", "environments": [],
                           "actions": actions},
             }, "secret": f"boat_live_synthetic_key_{serial:04}"}
@@ -333,15 +354,25 @@ def curl():
                 reply({"paused": True})
         elif url.path == "/_omb/activate":
             body = json.loads(json.loads(dict(config)["data-binary"]))
-            if body["boatMachineId"] != state["workerMachine"]:
+            target = body["boatMachineId"]
+            if target != state["workerMachine"]:
                 status = 409
                 reply({"paused": True})
+            elif not state["paused"] and body == state.get("acceptedActivation"):
+                reply({"paused": False, "boatMachineId": target})
+            elif (not state["paused"] or
+                  any(body[k] != state["head"][k] for k in ("generation", "sha256"))):
+                status = 409
+                reply({"paused": state["paused"]})
             else:
-                assert state["paused"]
-                assert all(m["state"] != "ready" for m in state["machines"] if m["id"] != body["boatMachineId"])
+                assert all(m["state"] != "ready" for m in state["machines"] if m["id"] != target)
                 state["paused"] = False
+                state["acceptedActivation"] = body
                 save(state)
-                reply({"paused": False, "boatMachineId": body["boatMachineId"]})
+                log("worker:activated")
+                if state.get("lostActivationReply"):
+                    die()
+                reply({"paused": False, "boatMachineId": target})
         elif url.path == "/_omb/export/head":
             reply(state["head"])
         elif url.path.startswith("/_omb/export/"):

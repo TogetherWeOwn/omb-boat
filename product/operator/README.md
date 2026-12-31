@@ -118,8 +118,10 @@ key name with the owner. Revoke a confirmed orphan before issuing another key
 with that name. Import the new protected response. An account without permission
 to create the key can use the import procedure once the owner issues it.
 
-Import compares the key ID, metadata, scope and actions with Boat's live key
-list. It then uses the supplied secret to read the assigned machine and
+Keep the owner-created response protected until import and the live readback
+are complete. Import compares the key ID, metadata, scope and actions with
+Boat's live key list. It accepts both the scoped key UUID and legacy key ID
+format. It then uses the supplied secret to read the assigned machine and
 confirms the key cannot list account credentials. The
 binding file `bindings-<incarnation>.json` has mode 0600. Supply it only to
 the approved private Worker deployment. Keep the owner session and any
@@ -152,7 +154,9 @@ generation.
 3. Run `op fence --vault "$vault_bin"`. The operator confirms pause,
    verifies the final pin, retires the exact old scoped key, and requests a
    normal Boat stop when the machine is still running. Re-run after Boat
-   confirms the stop. Honor holds and keep other control clients idle.
+   reports a terminal stop and an available snapshot. A pending, failed, or
+   forced stop does not confirm the fence. Honor holds and keep other control
+   clients idle.
 4. If the owner session must perform key revocation, read
    `key-retirement.json`. Revoke that exact old key with
    `boat api-key revoke ID` in the personal owner session or use the Boat
@@ -195,16 +199,24 @@ Run `op status` for the local phase. Create and resume can succeed before a
 reply arrives. Re-run the same command after Boat reports the actual outcome.
 The operator reconciles exact labels and owner identity. It blocks a second
 request when the first outcome remains unresolved or the labels match multiple
-machines. Preserve the journal and use Boat's provider records for resolution.
+machines. When Boat returns a definite fail-fast `no_ready_machine` refusal
+and the sandbox lookup agrees, a later explicit invocation can try again with
+a fresh capacity quote. Preserve the journal and use Boat's provider records
+for unresolved outcomes. [Boat fail-fast results](https://docs.boat.dev/machines/fail-fast)
 
 A failed backup transfer leaves the prior pin in place. Retry the export with
-the same operator directory. If restore completed with a lost reply and no
-local staging receipt exists, keep the replacement offline. Vault refuses a
-second restore at that staging path. Verify the staging result against the
-private records before proceeding. A lost publication reply after a recorded
-restore can be reconciled by matching the final directory's device and inode.
-Keep every accepted archive and pin. The operator never deletes sandboxes or
-user data. Root-only staging retains its encrypted inputs and protected key.
+the same operator directory. The operator records the protected staging
+directory identity before dispatching restore. If Vault commits the verified
+tree and its reply is lost, the operator can reconcile that tree in the same
+staging directory. Startup stays blocked while the staging readback is
+unresolved. A lost publication reply can be reconciled by matching the final
+directory's device and inode. Keep every accepted archive and pin. Root-only
+staging retains its encrypted inputs and protected key.
+
+If the activation reply is lost, rerun `op activate` with the same operator
+directory. The Worker must support replay of the exact activation request.
+The operator journals that request before dispatch. Retry uses the same Boat
+ID and restored pin even after Worker wake, sleep, or backup progress.
 
 ## Run the synthetic checks
 
