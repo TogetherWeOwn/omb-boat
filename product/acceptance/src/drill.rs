@@ -1,7 +1,7 @@
 use crate::{
     Result,
-    app::{Bookmark, Http, Pin, Reply, Routine, Session, Web, text},
-    boat::{Boat, Machine, Period},
+    app::{Bookmark, Http, Pin, Reply, Routine, Session, Status, Web, text},
+    boat::{Boat, Machine, Period, StopObservation, StopReceipt},
     local::{Config, State, marker},
 };
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ pub trait Environment: Web {
     fn guard(&self) -> Result<()>;
     fn budget(&self, seconds: u32) -> Result<()>;
     fn machine(&self) -> Result<Machine>;
+    fn stop_receipt(&self, id: &str) -> Result<StopReceipt>;
     fn periods(&self, since: u64, through: u64) -> Result<Vec<Period>>;
     fn now(&self) -> Result<u64>;
     fn elapsed(&self) -> u64;
@@ -69,6 +70,9 @@ impl Environment for Live<'_> {
     }
     fn machine(&self) -> Result<Machine> {
         self.boat().machine()
+    }
+    fn stop_receipt(&self, id: &str) -> Result<StopReceipt> {
+        self.boat().stop_receipt(id)
     }
     fn periods(&self, since: u64, through: u64) -> Result<Vec<Period>> {
         self.boat().periods(since, through)
@@ -178,6 +182,53 @@ fn login<E: Environment>(app: &Bookmark<'_, E>, cookie: &str) -> Result<Session>
     )
 }
 
+struct Shutdown {
+    previous_stop_requests: u64,
+    write_acknowledged: u64,
+    dispatch_floor: u64,
+}
+
+impl Shutdown {
+    fn new(previous_stop_requests: u64, write_acknowledged: u64) -> Self {
+        Self {
+            previous_stop_requests,
+            write_acknowledged,
+            dispatch_floor: write_acknowledged,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        app: &Bookmark<'_, impl Environment>,
+    ) -> Result<Option<(Status, StopObservation)>> {
+        let machine = app.web.machine()?;
+        let observed_at = app.web.now()?;
+        let status = app.status()?;
+        let dispatched = status
+            .stop_requests
+            .checked_sub(self.previous_stop_requests);
+        match (machine, dispatched) {
+            (Machine::Off(stopped), Some(1)) => {
+                let receipt = app.web.stop_receipt(&stopped.id)?;
+                let proof = StopObservation::capture(
+                    stopped,
+                    receipt,
+                    self.write_acknowledged,
+                    self.dispatch_floor,
+                    observed_at,
+                )?;
+                Ok(Some((status, proof)))
+            }
+            (Machine::Ready | Machine::Transition, Some(0)) => {
+                self.dispatch_floor = self.dispatch_floor.max(observed_at);
+                Ok(None)
+            }
+            (Machine::Ready | Machine::Transition, Some(1)) => Ok(None),
+            _ => Err("Boat shutdown state and edge stop dispatch count disagree"),
+        }
+    }
+}
+
 fn unique_routine<'a>(spec: &Routine, routines: &'a [Value]) -> Result<&'a Value> {
     spec.find(routines)?
         .ok_or("the exact synthetic routine was not present")
@@ -193,7 +244,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
     io.guard()?;
     io.budget(3600)?;
     let initial = app.status()?;
-    if initial.wake_at.is_some() || io.machine()? != Machine::Off {
+    if initial.wake_at.is_some() || !matches!(io.machine()?, Machine::Off(_)) {
         return Err("cold exercise requires a stopped synthetic target with no pending alarm");
     }
     let baseline_at = io.now()?;
@@ -205,7 +256,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
 
     app.verify_anonymous()?;
     app.status()?.verify_resumes(initial, 0)?;
-    if io.machine()? != Machine::Off {
+    if !matches!(io.machine()?, Machine::Off(_)) {
         return Err("the anonymous visit did not leave the target off");
     }
 
@@ -249,32 +300,29 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
     }
     let acknowledged_at = io.now()?;
 
-    let (slept, alarm) = wait(
+    let mut shutdown = Shutdown::new(initial.stop_requests, acknowledged_at);
+    let (slept, alarm, cold_stop) = wait(
         io,
         IDLE_WAIT,
         5_000,
         "Home did not sleep with the accepted routine alarm",
         || {
-            if io.machine()? != Machine::Off {
+            let Some((status, proof)) = shutdown.observe(&app)? else {
                 return Ok(None);
-            }
-            let status = app.status()?;
+            };
             status.verify_resumes(initial, 1)?;
-            let off_at = io.now()?;
+            let now = io.now()?;
             let alarm = status
                 .wake_at
-                .filter(|at| *at > off_at && *at == routine.due - ALARM_LEAD)
+                .filter(|at| *at > now && *at == routine.due - ALARM_LEAD)
                 .ok_or("Home slept without the expected deadline-based routine alarm")?;
-            if status.stop_requests.checked_sub(initial.stop_requests) != Some(1)
-                || status.generation <= initial.generation
-            {
-                return Err(
-                    "edge did not record a committed backup and stop before scheduled wake",
-                );
+            if status.generation <= initial.generation {
+                return Err("edge did not record a committed backup before scheduled wake");
             }
-            Ok(Some((status, alarm)))
+            Ok(Some((status, alarm, proof)))
         },
     )?;
+    state.record("exercise.cold-stop", &cold_stop)?;
 
     wait(
         io,
@@ -303,6 +351,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         acknowledged_at,
         alarm,
         ready_at,
+        &cold_stop,
         None,
     )?;
 
@@ -325,30 +374,28 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
     }
     let read_completed = io.now()?;
 
-    let pin = wait(
+    let mut shutdown = Shutdown::new(slept.stop_requests, read_completed);
+    let (pin, scheduled_stop) = wait(
         io,
         IDLE_WAIT,
         5_000,
         "Home did not sleep with the routine receipt backed up",
         || {
-            if io.machine()? != Machine::Off {
+            let Some((status, proof)) = shutdown.observe(&app)? else {
                 return Ok(None);
-            }
-            let status = app.status()?;
+            };
             status.verify_resumes(initial, 2)?;
-            if status.stop_requests.checked_sub(slept.stop_requests) != Some(1)
-                || status.generation <= slept.generation
-                || status.wake_at.is_some()
-            {
+            if status.generation <= slept.generation || status.wake_at.is_some() {
                 return Err("edge did not commit a new backup before the final stop");
             }
             let pin = app.pin()?;
             if pin.generation != status.generation {
                 return Err("edge status and archive head generations differ");
             }
-            Ok(Some(pin))
+            Ok(Some((pin, proof)))
         },
     )?;
+    state.record("exercise.scheduled-stop", &scheduled_stop)?;
     let finished = io.now()?;
     verify_periods(
         &io.periods(baseline_at, finished)?,
@@ -356,7 +403,8 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         acknowledged_at,
         alarm,
         ready_at,
-        Some(read_completed),
+        &cold_stop,
+        Some((read_completed, &scheduled_stop)),
     )?;
     state.record(
         "exercise.completed",
@@ -379,23 +427,25 @@ fn verify_periods(
     acknowledged_at: u64,
     alarm: u64,
     ready_at: u64,
-    final_read_at: Option<u64>,
+    cold_stop: &StopObservation,
+    final_stop: Option<(u64, &StopObservation)>,
 ) -> Result<()> {
     let [cold, scheduled] = periods else {
         return Err("Boat did not record exactly two wakes over the full exercise");
     };
-    let valid_end = match final_read_at {
-        Some(read_at) => {
+    cold_stop.verify_period(cold)?;
+    let valid_end = match final_stop {
+        Some((read_at, stop)) => {
+            stop.verify_period(scheduled)?;
             scheduled.end.is_some_and(|end| end >= read_at)
-                && scheduled.stop_id.is_some()
-                && scheduled.stop_id != cold.stop_id
+                && stop.receipt.id != cold_stop.receipt.id
         }
-        None => scheduled.end.is_none(),
+        None => scheduled.end.is_none() && scheduled.stop.is_none(),
     };
     if cold.first
         || scheduled.first
         || cold.start != cold_start
-        || cold.stop_id.is_none()
+        || cold_stop.off_observed_at >= alarm
         || !cold
             .end
             .is_some_and(|end| end >= acknowledged_at && end < alarm)

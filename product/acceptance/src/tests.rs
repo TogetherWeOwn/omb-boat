@@ -1,7 +1,7 @@
 use crate::{
     Result,
     app::{Reply, Web},
-    boat::{Machine, Period},
+    boat::{Machine, Period, PeriodStop, StopReceipt, Stopped},
     drill::{Environment, exercise, recovery},
     local::{Config, State},
 };
@@ -22,6 +22,8 @@ const BOOKMARK: &str = "https://home.example.test";
 const OWNER: &str = "owner@example.test";
 const PRIMARY_INCARNATION: &str = "11111111-1111-4111-8111-111111111111";
 const REPLACEMENT_INCARNATION: &str = "22222222-2222-4222-8222-222222222222";
+const COLD_STOP: &str = "stop_0123456789abcdef";
+const SCHEDULED_STOP: &str = "stop_fedcba9876543210";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -41,6 +43,12 @@ enum Fault {
     WrongAlarmLead,
     SlowColdStart,
     MissingStop,
+    OmittedLedgerStop,
+    StaleStop,
+    WrongLedgerStop,
+    ExcessiveMeterLead,
+    ReusedStopId,
+    StopEndsAfterOff,
     EarlyWake,
     LateEffect,
     WrongEffect,
@@ -97,17 +105,73 @@ impl Fixtures {
             return if home.cold_start.is_some() {
                 Machine::Ready
             } else {
-                Machine::Off
+                Machine::Off(Stopped {
+                    id: COLD_STOP.into(),
+                    at: EPOCH,
+                })
             };
         };
-        if home.final_read.is_some_and(|read| now >= read + 6 * MINUTE)
-            || (stop..wake).contains(&now)
+        let stops = if let Some(read) = home.final_read.filter(|read| now >= read + 6 * MINUTE) {
+            Some((read + 6 * MINUTE, self.scheduled_stop_id()))
+        } else if (stop..wake).contains(&now)
             || (self.fault == Fault::NoScheduledWake && now >= stop)
         {
-            Machine::Off
+            Some((stop, COLD_STOP))
         } else {
-            Machine::Ready
+            None
+        };
+        match stops {
+            Some((off, id)) => Machine::Off(Stopped {
+                id: id.into(),
+                at: if self.fault == Fault::StaleStop {
+                    EPOCH
+                } else {
+                    off - 1
+                },
+            }),
+            None => Machine::Ready,
         }
+    }
+
+    fn scheduled_stop_id(&self) -> &'static str {
+        if self.fault == Fault::ReusedStopId {
+            COLD_STOP
+        } else {
+            SCHEDULED_STOP
+        }
+    }
+
+    fn meter_end(off: u64) -> u64 {
+        off - 9_000
+    }
+
+    fn stop_requested(&self, off: u64, scheduled: bool) -> u64 {
+        Self::meter_end(off)
+            + if self.fault == Fault::ExcessiveMeterLead {
+                251
+            } else if scheduled {
+                35
+            } else {
+                121
+            }
+    }
+
+    fn period_stop(&self, off: u64, scheduled: bool) -> Option<PeriodStop> {
+        if matches!(
+            self.fault,
+            Fault::OmittedLedgerStop | Fault::ExcessiveMeterLead
+        ) {
+            return None;
+        }
+        let id = if scheduled || self.fault == Fault::WrongLedgerStop {
+            self.scheduled_stop_id()
+        } else {
+            COLD_STOP
+        };
+        Some(PeriodStop {
+            id: id.into(),
+            requested_at: self.stop_requested(off, scheduled),
+        })
     }
 
     fn status(&self, home: &Home, now: u64) -> Value {
@@ -118,7 +182,7 @@ impl Fixtures {
         let mut stop = 0;
         let mut alarm = None;
         if let Some((_, first_stop, wake)) = self.times(home) {
-            if now >= first_stop {
+            if now >= Self::meter_end(first_stop) {
                 stop = 1;
                 if self.fault != Fault::StopWithoutAlarm && now < wake {
                     alarm = Some(if self.fault == Fault::WrongAlarmLead {
@@ -135,7 +199,10 @@ impl Fixtures {
         if self.fault == Fault::DuplicateEdgeResume && resume > 0 {
             resume += 1;
         }
-        if home.final_read.is_some_and(|read| now >= read + 6 * MINUTE) {
+        if home
+            .final_read
+            .is_some_and(|read| now >= Self::meter_end(read + 6 * MINUTE))
+        {
             stop = 2;
         }
         json!({"resumeRequests":resume,"resumeAccepted":resume,"stopRequests":stop,
@@ -363,6 +430,43 @@ impl Environment for Fixtures {
     fn machine(&self) -> Result<Machine> {
         Ok(self.current_machine(&self.inner.lock().unwrap()))
     }
+    fn stop_receipt(&self, id: &str) -> Result<StopReceipt> {
+        if self.fault == Fault::MissingStop {
+            return Err("independent Boat stop receipt unavailable");
+        }
+        let home = self.inner.lock().unwrap();
+        let now = self.now.load(SeqCst);
+        let scheduled_off = home
+            .final_read
+            .map(|at| at + 6 * MINUTE)
+            .filter(|off| now >= *off);
+        let scheduled = scheduled_off.is_some();
+        let off = scheduled_off
+            .or_else(|| self.times(&home).map(|(_, off, _)| off))
+            .ok_or("no drill stop was observed")?;
+        assert!(now >= off, "receipt was read before Boat was off");
+        let expected = if scheduled {
+            self.scheduled_stop_id()
+        } else {
+            COLD_STOP
+        };
+        assert_eq!(id, expected);
+        let requested_at = if self.fault == Fault::StaleStop {
+            EPOCH
+        } else {
+            self.stop_requested(off, scheduled)
+        };
+        let ended_at = if self.fault == Fault::StopEndsAfterOff {
+            now + 1
+        } else {
+            off - 1
+        };
+        Ok(StopReceipt {
+            id: id.into(),
+            requested_at,
+            ended_at,
+        })
+    }
     fn periods(&self, _: u64, _: u64) -> Result<Vec<Period>> {
         let home = self.inner.lock().unwrap();
         if self.fault == Fault::MissingProviderResume {
@@ -378,18 +482,16 @@ impl Environment for Fixtures {
             .map(|(_, stop, _)| stop);
         let mut periods = vec![Period {
             start,
-            end: stop,
+            end: stop.map(Self::meter_end),
             first: false,
-            stop_id: stop
-                .filter(|_| self.fault != Fault::MissingStop)
-                .map(|_| "stop-cold".into()),
+            stop: stop.and_then(|off| self.period_stop(off, false)),
         }];
         if self.fault == Fault::DuplicateProviderResume {
             periods.push(Period {
                 start,
                 end: None,
                 first: false,
-                stop_id: None,
+                stop: None,
             });
         }
         if let Some((_, _, wake)) = self.times(&home)
@@ -405,9 +507,9 @@ impl Environment for Fixtures {
                 } else {
                     wake
                 },
-                end,
+                end: end.map(Self::meter_end),
                 first: false,
-                stop_id: end.map(|_| "stop-scheduled".into()),
+                stop: end.and_then(|off| self.period_stop(off, true)),
             });
         }
         Ok(periods)
@@ -505,6 +607,28 @@ fn joins_a_slow_cold_start_and_follows_the_local_pairing_redirect() {
 }
 
 #[test]
+fn exercises_with_unlinked_meter_periods_and_retains_both_stop_observations() {
+    let dir = Temp::new();
+    let state = State::open(&dir.0).unwrap();
+    let primary = dir.config("bx_23456789");
+    let io = Fixtures::new(Fault::OmittedLedgerStop);
+    assert_eq!(exercise(&io, &primary, &state), Ok(()));
+    for (name, id, lead) in [
+        ("exercise.cold-stop", COLD_STOP, 121),
+        ("exercise.scheduled-stop", SCHEDULED_STOP, 35),
+    ] {
+        let saved: Value = state.read(name).unwrap().unwrap();
+        let ended = saved["receipt"]["ended_at"].as_u64().unwrap();
+        assert_eq!(saved["receipt"]["id"], id);
+        assert!(ended <= saved["off_observed_at"].as_u64().unwrap());
+        assert_eq!(
+            saved["receipt"]["requested_at"].as_u64(),
+            Some(ended + 1 - 9_000 + lead)
+        );
+    }
+}
+
+#[test]
 fn rejects_impossible_successes_and_records_no_recovery_checkpoint() {
     for (fault, error) in [
         (
@@ -557,7 +681,27 @@ fn rejects_impossible_successes_and_records_no_recovery_checkpoint() {
         ),
         (
             Fault::MissingStop,
+            "independent Boat stop receipt unavailable",
+        ),
+        (
+            Fault::StaleStop,
+            "Boat stop receipt was stale or outside the observed shutdown window",
+        ),
+        (
+            Fault::WrongLedgerStop,
+            "Boat wake period and independently confirmed stop disagree",
+        ),
+        (
+            Fault::ExcessiveMeterLead,
+            "Boat wake period and independently confirmed stop disagree",
+        ),
+        (
+            Fault::ReusedStopId,
             "Boat wake and stop periods contradict the cold or unattended evidence",
+        ),
+        (
+            Fault::StopEndsAfterOff,
+            "Boat stop receipt was stale or outside the observed shutdown window",
         ),
         (
             Fault::EarlyWake,
@@ -707,6 +851,18 @@ esac
     let info_path = dir.0.join("boat.info");
     fs::write(&info_path, json!({"ok":true,"sandbox":sandbox}).to_string()).unwrap();
     assert_eq!(boat.machine(), Ok(Machine::Ready));
+
+    let mut stopped = sandbox.clone();
+    stopped["state"] = json!("stopped");
+    stopped["snapshotAvailable"] = json!(true);
+    stopped["stoppedAt"] = json!("2027-01-15T08:13:46.081Z");
+    stopped["archiveAfter"] = Value::Null;
+    stopped["stop"] = json!({"id": COLD_STOP, "status": "completed", "forced": false});
+    fs::write(&info_path, stopped.to_string()).unwrap();
+    let Machine::Off(observed) = boat.machine().unwrap() else {
+        panic!("official CLI fixture should be fully stopped");
+    };
+    assert_eq!(observed.id, COLD_STOP);
 
     for list in [json!({"ok":true,"sandboxes":[sandbox]}), json!([sandbox])] {
         fs::write(&list_path, list.to_string()).unwrap();

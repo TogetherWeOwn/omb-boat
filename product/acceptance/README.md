@@ -68,7 +68,21 @@ the app after the due time and after Boat reports the sandbox ready. The
 routine's persisted run timestamp must fall before that first app read. The
 routine must record one quiet execution and disable itself. The drill waits
 for the next stop and saves the committed backup pin. Each wake must appear once in the Boat ledger and the edge counters.
-For each stop, the ledger must identify the completed normal provider stop.
+
+For each shutdown the drill reads the exact stop ID from Boat CLI info while
+the sandbox is off. It independently reads the stop receipt for that machine
+and saves both observations in the private drill state. A completed, unforced
+receipt must start after the write acknowledgement and the last pre-dispatch
+sample, and finish before the off observation. A ledger period may omit its
+stop ID. In that case the drill still requires the separate stop receipt and
+the matching edge counter. If the period includes a stop ID or request time,
+it must agree with the receipt. Stop IDs must differ between the two shutdowns.
+
+Official Boat samples closed the billed period 35 and 121 milliseconds before
+the corresponding stop request. The drill allows a period to close up to 250
+milliseconds before the request. The closed period must still precede stop
+completion. That tolerance does not apply to the write acknowledgement or
+off observation.
 
 On success the output begins `PASS exercise`. The private checkpoint contains
 the accepted pin and exact routine receipt. `INCOMPLETE` identifies where the

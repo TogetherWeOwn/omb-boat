@@ -1,6 +1,6 @@
 use crate::{Result, app::Http, local::Config};
 use rustix::fs::OFlags;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::OpenOptions,
@@ -15,12 +15,19 @@ const MAX_JSON: usize = 512 * 1024;
 const MIN_INCLUDED_SECONDS: u32 = 35 * 60;
 const MIN_INCLUDED_STARTS: u64 = 3;
 const MAX_QUOTE_AGE: Duration = Duration::from_secs(10);
+const MAX_METER_LEAD_MS: u64 = 250;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum Machine {
-    Off,
+    Off(Stopped),
     Ready,
     Transition,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Stopped {
+    pub id: String,
+    pub at: u64,
 }
 
 pub struct Boat<'a> {
@@ -165,20 +172,21 @@ impl Boat<'_> {
         );
         let reply = self.provider_get(&path)?;
         let ledger: Ledger = reply.json(200, "independent Boat wake ledger unavailable")?;
-        let periods = ledger.observed(&self.config.boat_machine_id, since, through)?;
-        for period in &periods {
-            if let Some(id) = &period.stop_id {
-                let path = format!(
-                    "/api/v1/sandboxes/{}/stops/{id}",
-                    self.config.boat_machine_id
-                );
-                let reply = self.provider_get(&path)?;
-                let stop: StopReply =
-                    reply.json(200, "independent Boat stop receipt unavailable")?;
-                stop.verify(&self.config.boat_machine_id, id)?;
-            }
+        ledger.observed(&self.config.boat_machine_id, since, through)
+    }
+
+    pub fn stop_receipt(&self, id: &str) -> Result<StopReceipt> {
+        self.check_hold()?;
+        if !valid_stop_id(id) {
+            return Err("invalid Boat stop identity");
         }
-        Ok(periods)
+        let path = format!(
+            "/api/v1/sandboxes/{}/stops/{id}",
+            self.config.boat_machine_id
+        );
+        let reply = self.provider_get(&path)?;
+        let stop: StopReply = reply.json(200, "independent Boat stop receipt unavailable")?;
+        stop.verify(&self.config.boat_machine_id, id)
     }
 
     fn provider_get(&self, path: &str) -> Result<crate::app::Reply> {
@@ -280,20 +288,19 @@ fn classify_machine(info: &serde_json::Value) -> Result<Machine> {
     let stop = &info["stop"];
     match info["state"].as_str() {
         Some("stopped" | "archived") => {
-            if info["snapshotAvailable"] != true
-                || info.get("archiveAfter") != Some(&serde_json::Value::Null)
-                || !info["stoppedAt"]
-                    .as_str()
-                    .is_some_and(|at| timestamp(at).is_ok())
-                || stop["status"] != "completed"
-                || (!stop["forced"].is_null() && stop["forced"] != false)
+            let at = info["stoppedAt"].as_str().and_then(|at| timestamp(at).ok());
+            let id = stop["id"].as_str().filter(|id| valid_stop_id(id));
+            if info["snapshotAvailable"] == true
+                && info.get("archiveAfter") == Some(&Value::Null)
+                && stop["status"] == "completed"
+                && (stop["forced"].is_null() || stop["forced"] == false)
+                && let (Some(at), Some(id)) = (at, id)
             {
-                return Err(
-                    "Boat stopped state did not confirm a completed normal stop with a snapshot",
-                );
+                return Ok(Machine::Off(Stopped { id: id.into(), at }));
             }
-            Ok(Machine::Off)
+            Err("Boat stopped state did not confirm a completed normal stop with a snapshot")
         }
+
         Some("ready" | "running" | "idle") => {
             if !info["stoppedAt"].is_null()
                 || !info["error"].is_null()
@@ -354,15 +361,24 @@ struct StopReply {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StopStatus {
     id: String,
     status: String,
-    #[serde(default)]
     forced: bool,
+    requested_at: String,
+    ended_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StopReceipt {
+    pub id: String,
+    pub requested_at: u64,
+    pub ended_at: u64,
 }
 
 impl StopReply {
-    fn verify(&self, machine: &str, stop: &str) -> Result<()> {
+    fn verify(self, machine: &str, stop: &str) -> Result<StopReceipt> {
         if !self.ok
             || self.kind != "stop.status"
             || self.id != machine
@@ -372,8 +388,73 @@ impl StopReply {
         {
             return Err("Boat did not confirm a completed normal stop of the exact machine");
         }
+        let requested_at = timestamp(&self.stop.requested_at)?;
+        let ended_at = timestamp(&self.stop.ended_at)?;
+        if ended_at < requested_at {
+            return Err("Boat stop receipt ended before its request");
+        }
+        Ok(StopReceipt {
+            id: self.stop.id,
+            requested_at,
+            ended_at,
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct StopObservation {
+    pub receipt: StopReceipt,
+    stopped_at: u64,
+    pub off_observed_at: u64,
+}
+
+impl StopObservation {
+    pub fn capture(
+        stopped: Stopped,
+        receipt: StopReceipt,
+        write_acknowledged: u64,
+        dispatch_floor: u64,
+        off_observed_at: u64,
+    ) -> Result<Self> {
+        if stopped.id != receipt.id
+            || receipt.requested_at <= write_acknowledged
+            || receipt.requested_at < dispatch_floor
+            || receipt.ended_at < receipt.requested_at
+            || receipt.ended_at > off_observed_at
+            || stopped.at <= write_acknowledged
+            || stopped.at > off_observed_at
+        {
+            return Err("Boat stop receipt was stale or outside the observed shutdown window");
+        }
+        Ok(Self {
+            receipt,
+            stopped_at: stopped.at,
+            off_observed_at,
+        })
+    }
+
+    pub fn verify_period(&self, period: &Period) -> Result<()> {
+        let end = period
+            .end
+            .ok_or("Boat did not record the closed wake period")?;
+        if self.receipt.requested_at < period.start
+            || self.receipt.requested_at.saturating_sub(end) > MAX_METER_LEAD_MS
+            || end > self.receipt.ended_at
+            || end > self.stopped_at
+            || period.stop.as_ref().is_some_and(|stop| {
+                stop.id != self.receipt.id || stop.requested_at != self.receipt.requested_at
+            })
+        {
+            return Err("Boat wake period and independently confirmed stop disagree");
+        }
         Ok(())
     }
+}
+
+#[derive(Debug)]
+pub struct PeriodStop {
+    pub id: String,
+    pub requested_at: u64,
 }
 
 #[derive(Debug)]
@@ -381,7 +462,16 @@ pub struct Period {
     pub start: u64,
     pub end: Option<u64>,
     pub first: bool,
-    pub stop_id: Option<String>,
+    pub stop: Option<PeriodStop>,
+}
+
+fn valid_stop_id(value: &str) -> bool {
+    value.strip_prefix("stop_").is_some_and(|id| {
+        matches!(id.len(), 16 | 32)
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn timestamp(value: &str) -> Result<u64> {
@@ -414,19 +504,18 @@ impl Ledger {
             if start < since {
                 continue;
             }
-            let stop_id = if let Some(stop) = wake.stop {
-                let at = timestamp(&stop.requested_at)?;
-                if !stop.id.strip_prefix("stop_").is_some_and(|id| {
-                    matches!(id.len(), 16 | 32)
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                }) || at < start
-                    || !end.is_some_and(|end| at <= end)
+            let stop = if let Some(stop) = wake.stop {
+                let requested_at = timestamp(&stop.requested_at)?;
+                if !valid_stop_id(&stop.id)
+                    || requested_at < start
+                    || !end.is_some_and(|end| requested_at.saturating_sub(end) <= MAX_METER_LEAD_MS)
                 {
                     return Err("inconsistent Boat stop record");
                 }
-                Some(stop.id)
+                Some(PeriodStop {
+                    id: stop.id,
+                    requested_at,
+                })
             } else {
                 None
             };
@@ -434,7 +523,7 @@ impl Ledger {
                 start,
                 end,
                 first: wake.first,
-                stop_id,
+                stop,
             });
         }
         periods.sort_unstable_by_key(|period| period.start);
@@ -482,7 +571,7 @@ mod tests {
     fn completed_stop() -> serde_json::Value {
         json!({
             "state": "stopped",
-            "stop": {"status": "completed"},
+            "stop": {"id": SHORT_STOP, "status": "completed"},
             "snapshotAvailable": true,
             "stoppedAt": "2026-01-01T00:00:20Z",
             "team": null,
@@ -532,7 +621,13 @@ mod tests {
         let mut info = completed_stop();
         for state in ["stopped", "archived"] {
             info["state"] = json!(state);
-            assert_eq!(classify_machine(&info), Ok(Machine::Off));
+            assert_eq!(
+                classify_machine(&info),
+                Ok(Machine::Off(Stopped {
+                    id: SHORT_STOP.into(),
+                    at: START + 20_000
+                })),
+            );
         }
     }
 
@@ -542,6 +637,8 @@ mod tests {
             ("/snapshotAvailable", json!(false)),
             ("/stoppedAt", json!(null)),
             ("/stoppedAt", json!("not a timestamp")),
+            ("/stop/id", json!(null)),
+            ("/stop/id", json!("stop_invalid")),
             ("/stop/status", json!("pending")),
             ("/stop/status", json!("failing")),
             ("/stop/status", json!("failed")),
@@ -617,8 +714,8 @@ mod tests {
         assert_eq!(periods[0].start, START);
         assert_eq!(periods[0].end, Some(START + 20_000));
         assert_eq!(periods[1].start, START + 60_000);
-        assert!(periods[0].stop_id.is_some());
-        assert!(periods[1].stop_id.is_none());
+        assert!(periods[0].stop.is_some());
+        assert!(periods[1].stop.is_none());
     }
 
     #[test]
@@ -627,7 +724,10 @@ mod tests {
             let mut raw = start();
             raw["periods"][1]["stop"]["id"] = json!(id);
             let periods = observed(raw).unwrap_or_else(|error| panic!("{id}: {error}"));
-            assert_eq!(periods[0].stop_id.as_deref(), Some(id));
+            assert_eq!(
+                periods[0].stop.as_ref().map(|stop| stop.id.as_str()),
+                Some(id)
+            );
         }
     }
 
@@ -671,24 +771,103 @@ mod tests {
         for (id, other) in [(SHORT_STOP, LONG_STOP), (LONG_STOP, SHORT_STOP)] {
             let receipt = json!({
                 "ok":true,"type":"stop.status","id":MACHINE,
-                "stop":{"id":id,"status":"completed","forced":false}
+                "stop":{"id":id,"status":"completed","forced":false,
+                        "requestedAt":"2026-01-01T00:00:20.121Z",
+                        "endedAt":"2026-01-01T00:00:29Z"}
             });
             let verify = |value| {
                 serde_json::from_value::<StopReply>(value)
-                    .unwrap()
+                    .map_err(|_| "invalid Boat stop receipt")?
                     .verify(MACHINE, id)
             };
-            assert_eq!(verify(receipt.clone()), Ok(()));
+            let proof = verify(receipt.clone()).unwrap();
+            assert_eq!(proof.id, id);
+            assert_eq!(proof.requested_at, START + 20_121);
+            assert_eq!(proof.ended_at, START + 29_000);
             for (path, value) in [
                 ("/id", json!("bx_abcdefgh")),
                 ("/stop/id", json!(other)),
                 ("/stop/status", json!("superseded")),
                 ("/stop/forced", json!(true)),
+                ("/stop/forced", Value::Null),
+                ("/stop/requestedAt", Value::Null),
+                ("/stop/endedAt", json!("2026-01-01T00:00:20Z")),
             ] {
                 let mut rejected = receipt.clone();
                 *rejected.pointer_mut(path).unwrap() = value;
                 assert!(verify(rejected).is_err(), "{id} {path}");
             }
+        }
+    }
+    #[test]
+    fn joins_stop_receipts_when_the_meter_closed_just_before_the_request() {
+        for lead in [35, 121, MAX_METER_LEAD_MS] {
+            let end = START + 20_000;
+            let receipt = StopReceipt {
+                id: SHORT_STOP.into(),
+                requested_at: end + lead,
+                ended_at: end + 9_000,
+            };
+            let proof = StopObservation::capture(
+                Stopped {
+                    id: SHORT_STOP.into(),
+                    at: end + 9_000,
+                },
+                receipt,
+                START + 1_000,
+                end,
+                end + 10_000,
+            )
+            .unwrap();
+
+            let mut raw = start();
+            raw["periods"][1]["stop"] = Value::Null;
+            let periods = observed(raw).unwrap();
+            assert_eq!(proof.verify_period(&periods[0]), Ok(()));
+
+            let hint = PeriodStop {
+                id: SHORT_STOP.into(),
+                requested_at: end + lead,
+            };
+            let mut period = Period {
+                start: START,
+                end: Some(end),
+                first: false,
+                stop: Some(hint),
+            };
+            assert_eq!(proof.verify_period(&period), Ok(()));
+
+            period.stop.as_mut().unwrap().requested_at += 1;
+            assert!(proof.verify_period(&period).is_err());
+            period.stop = None;
+            period.end = Some(end - (MAX_METER_LEAD_MS + 1 - lead));
+            assert!(proof.verify_period(&period).is_err());
+            period.end = Some(end + 9_001);
+            assert!(proof.verify_period(&period).is_err());
+        }
+    }
+
+    #[test]
+    fn stop_request_must_follow_the_ack_and_the_last_pre_dispatch_sample() {
+        for (request, ack, floor) in [(1_000, 1_000, 900), (1_000, 900, 1_001)] {
+            let receipt = StopReceipt {
+                id: SHORT_STOP.into(),
+                requested_at: START + request,
+                ended_at: START + 2_000,
+            };
+            assert!(
+                StopObservation::capture(
+                    Stopped {
+                        id: SHORT_STOP.into(),
+                        at: START + 2_000
+                    },
+                    receipt,
+                    START + ack,
+                    START + floor,
+                    START + 3_000,
+                )
+                .is_err()
+            );
         }
     }
 }
