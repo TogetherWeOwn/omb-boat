@@ -6,7 +6,8 @@ import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 
 const pilotBytes=13_408_459
-const maxBytes=32*1024*1024
+const previousMaxBytes=32*1024*1024
+const maxBytes=128*1024*1024
 const origin = "https://fixture.example.workers.dev"
 const bookmark = "https://bookmark.example.com"
 const boat = "https://fixture-8787.on.boat.dev"
@@ -906,12 +907,12 @@ async function exported(lab,generation,expected) {
   assert.equal(hash.digest("hex"),createHash("sha256").update(expected).digest("hex"))
 }
 
-for(const bytes of [pilotBytes-1,pilotBytes,pilotBytes+1,maxBytes-1,maxBytes]) {
+for(const bytes of [pilotBytes-1,pilotBytes,pilotBytes+1,previousMaxBytes,previousMaxBytes+1,maxBytes-1,maxBytes]) {
   test("pilot and cap round-trip "+bytes+" encrypted bytes after restart",async t=>{
     const lab=await fixture(t,{metrics:true})
     lab.data=Buffer.alloc(bytes,23)
     lab.data[bytes-1]=79
-    if(bytes===pilotBytes)lab.stream=()=>fragmented(lab.data)
+    if(bytes===pilotBytes || bytes>previousMaxBytes)lab.stream=()=>fragmented(lab.data)
     await lab.idle()
     assert.notEqual(lab.power.nextDueAt,lab.due)
     const start=lab.calls.length
@@ -933,10 +934,45 @@ for(const bytes of [pilotBytes-1,pilotBytes,pilotBytes+1,maxBytes-1,maxBytes]) {
   })
 }
 
+test("an interrupted large incremental backup preserves the old pin and retries after a restart",async t=>{
+  const lab=await fixture(t,{metrics:true})
+  await lab.idle()
+  lab.badAlarm=true
+  await lab.restart()
+  const previous=lab.data
+  await lab.tick()
+  const pin=await (await lab.admin("export/head")).json()
+  assert.equal(pin.generation,1)
+  lab.data=Buffer.alloc(100*1024*1024,61)
+  lab.stream=()=>fragmented(lab.data.subarray(0,previousMaxBytes+17))
+  const before=lab.calls.length
+  await lab.tick()
+  assert.equal(lab.calls.slice(before).filter(c=>c.method==="GET"&&c.path==="/_omb/archive").length,1)
+  assert.equal(lab.lease,null)
+  assert.deepEqual(await (await lab.admin("export/head")).json(),pin)
+  const interrupted=await lab.status()
+  assert.equal(interrupted.stopRequests,0)
+  assert.equal(Number(interrupted.committed),3)
+  assert.equal(JSON.parse(interrupted.budget)[1],3+1600)
+  lab.badAlarm=false
+  lab.stream=()=>fragmented(lab.data)
+  await lab.restart()
+  await lab.tick()
+  const retried=await lab.status()
+  assert.equal(retried.generation,2)
+  assert.equal(retried.stopRequests,1)
+  assert.equal(Number(retried.committed),3+1600)
+  assert.equal(JSON.parse(retried.budget)[1],3+3200)
+  assert.equal(lab.parent,pin.sha256)
+  await lab.restart()
+  await exported(lab,1,previous)
+  await exported(lab,2,lab.data)
+})
+
 test("refuse before download on empty or excessive receipt, insufficient storage or exhausted daily writes",async t=>{
   const lab=await fixture(t)
   await lab.idle()
-  lab.data=Buffer.alloc(maxBytes+1,19)
+  // Only metadata is needed. A rejected transfer must never fetch its body.
   for(const [bytes,usedBytes,exhausted] of [[maxBytes+1,0,false],[0,0,false],[maxBytes,790_000_000,false],[pilotBytes,800_000_000,false],[pilotBytes,0,true]]) {
     Object.assign(lab,{receipt:{bytes},usedBytes,exhausted})
     await lab.restart()

@@ -256,9 +256,9 @@ can lose all changes since the last accepted snapshot.
 
 ## Backup limits
 
-The cap is 32 MiB per encrypted generation, or 512 SQLite values. This
-covers more than twice the initial stock archive size. Hashing and
-storage run inside the [Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/).
+The cap is 128 MiB per encrypted generation, or 2,048 SQLite values
+of 64 KiB each. Transfer, hashing and readback run one chunk at a time
+inside the [Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/).
 The [outer Worker](https://developers.cloudflare.com/workers/platform/limits/)
 passes the export response through. The object checks the digest before
 sending headers and reads the immutable chunks again as the client
@@ -268,14 +268,18 @@ Before transfer the object reserves space under 800 million bytes of
 SQLite storage, allowing 4 KiB per chunk for overhead plus 64 KiB for
 metadata. It checks actual usage during transfer. It reserves up to
 16,384 chunk writes per UTC day across all attempts, including failures.
-That covers 32 full-sized transfers and leaves room for alarms and
-other writes within the [account's free allowance](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+That write budget allows eight full-sized attempts, subject to remaining
+storage and the freeze deadline. These are local safety limits. Check
+[account usage and pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+separately.
 These local checks cannot reserve account capacity against other users.
 Allow for prior generations and SQLite overhead when planning retention.
 No committed generations are deleted. Insufficient capacity prevents
 further protected stops. Keep an independent verified export of the
-whole chain before changing storage or reverting to an older Worker
-that cannot read streamed generations.
+whole chain before changing storage. Once a generation exceeds 32 MiB,
+retain the larger reader limit in any rollback build. A previous Worker
+can report the head yet fail to export that generation. Revert unrelated
+changes on a compatible build and verify the full export after rollback.
 
 ## Maintenance and recovery
 
