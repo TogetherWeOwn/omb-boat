@@ -65,7 +65,7 @@ manifest first >"$crate/Cargo.toml"
 
 mkdir -p "$crate/helper/src"
 manifest helper >"$crate/helper/Cargo.toml"
-touch "$crate/helper/src/lib.rs"
+printf 'pub fn works() {}\n' >"$crate/helper/src/lib.rs"
 cat >>"$crate/Cargo.toml" <<'TOML'
 [workspace]
 members = ["helper"]
