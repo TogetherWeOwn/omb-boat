@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Boat, HTTPS and Vault subprocess fixtures for the native operator tests."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -61,6 +63,9 @@ def sudo_exec(machine, params, state):
             assert target.startswith("/home/user/omb/restore-stage/")
             shutil.copyfile(remote(source), remote(target))
             remote(target).chmod(int(args[1], 8))
+            if target.endswith("/omb-vault") and state.get("corruptStagedVault"):
+                with remote(target).open("ab") as vault:
+                    vault.write(b"changed after copying")
     elif command == "test":
         if args[0] == "-d":
             if not remote(args[1]).is_dir():
@@ -110,6 +115,73 @@ def sudo_exec(machine, params, state):
             die()
     else:
         die()
+
+
+def run_exec(machine, timeout, command, params, state):
+    def remote(path):
+        return sandbox_path(machine, path)
+
+    if command == "mkdir":
+        assert params[:3] == ["-p", "-m", "700"]
+        for path in params[3:]:
+            remote(path).mkdir(mode=0o700, exist_ok=True)
+    elif command == "chmod":
+        mode, *paths = params
+        for path in paths:
+            remote(path).chmod(int(mode, 8))
+    elif command == "sha256sum":
+        for check in remote(params[-1]).read_text().splitlines():
+            sha, path = check.split("  ")
+            assert hashlib.sha256(remote(path).read_bytes()).hexdigest() == sha
+            print(f"{path}: OK")
+    elif command == "sudo":
+        sudo_exec(machine, params, state)
+    elif command.endswith("/omb-runtime"):
+        assert timeout == "420"
+        assert params == ["start"]
+        assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
+        assert remote("/home/user/omb/data").is_dir()
+        assert remote("/home/user/omb/home.env").stat().st_mode & 0o777 == 0o600
+        log("runtime:start:" + machine)
+        (ROOT / machine / "healthy").touch()
+        print("runtime ready")
+        print("fixture runtime startup diagnostic", file=sys.stderr)
+    else:
+        die()
+
+
+def boat_exec(args, state):
+    machine = args[1]
+    assert args[2] == "--timeout" and args[4:6] == ["--json", "--"]
+    command, *params = args[6:]
+    started = datetime.now(timezone.utc)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    exit_code = 0
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            run_exec(machine, args[3], command, params, state)
+        except SystemExit as error:
+            exit_code = error.code
+    finished = datetime.now(timezone.utc)
+    receipt = {
+        "commandId": "fixture-command", "cwd": "/home/user", "exitCode": exit_code,
+        "finishedAt": finished.isoformat(), "launcherFailed": False,
+        "noticedMs": int(finished.timestamp() * 1000), "oomKilled": False,
+        "signal": None, "startMs": int(started.timestamp() * 1000),
+        "startedAt": started.isoformat(), "stderr": stderr.getvalue(),
+        "stderrTruncated": False, "stdout": stdout.getvalue(), "stdoutTruncated": False,
+        "success": exit_code == 0, "timedOut": False,
+    }
+    key = f"sudo {params[1]}" if command == "sudo" else Path(command).name
+    override = state.get("execReceipts", {}).get(key, {})
+    receipt.update(override.get("fields", {}))
+    for field in override.get("omit", []):
+        del receipt[field]
+    if "raw" in override:
+        print(override["raw"])
+    else:
+        reply(receipt)
+    sys.exit(override.get("status", exit_code))
 
 
 def boat():
@@ -272,33 +344,7 @@ def boat():
         else:
             die()
     elif kind == "exec":
-        machine = args[1]
-        command, *params = args[args.index("--") + 1:]
-        remote = lambda path: sandbox_path(machine, path)
-        if command == "mkdir":
-            assert params[:3] == ["-p", "-m", "700"]
-            for path in params[3:]:
-                remote(path).mkdir(mode=0o700, exist_ok=True)
-        elif command == "chmod":
-            mode, *paths = params
-            for path in paths:
-                remote(path).chmod(int(mode, 8))
-        elif command == "sha256sum":
-            for check in remote(params[-1]).read_text().splitlines():
-                sha, path = check.split("  ")
-                assert hashlib.sha256(remote(path).read_bytes()).hexdigest() == sha
-        elif command == "sudo":
-            sudo_exec(machine, params, state)
-        elif command.endswith("/omb-runtime"):
-            assert args[2:4] == ["--timeout", "420"]
-            assert params == ["start"]
-            assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
-            assert remote("/home/user/omb/data").is_dir()
-            assert remote("/home/user/omb/home.env").stat().st_mode & 0o777 == 0o600
-            log("runtime:start:" + machine)
-            (ROOT / machine / "healthy").touch()
-        else:
-            die()
+        boat_exec(args, state)
     else:
         die()
 
