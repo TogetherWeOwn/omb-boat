@@ -65,6 +65,8 @@ On an approved metered plan, check Worker requests and CPU time, Durable
 Object requests and duration, SQLite rows read and written, and stored
 bytes. Check usage during both idle and active periods. Cron, alarms and
 retained archives can consume resources even without bookmark visits.
+Same-machine key renewal preserves the namespace, alarms and stored
+generations. It does not reset usage or create a separate allowance.
 The pilot's calendar-window analytics showed low usage. Those windows
 are operational measurements. Reconcile them against billing for the
 actual subscription period and the posted invoice. No bill ceiling was
@@ -279,10 +281,12 @@ operator journal for recovery.
 The reviewed edge caps each encrypted generation at 32 MiB. It reserves
 under 800 million bytes of SQLite storage and up to 16,384 archive chunk
 writes per UTC day, including attempted transfers. It keeps committed
-generations. Watch both account quotas and local storage. A failed export
-leaves the previous local pin in place. The independent backup covers the
-supported contents of the stock data volume. External mounts and services,
-ACLs and extended attributes are outside the format.
+generations. These controls remain in effect after a key change.
+Allow enough independent storage for the existing verified chain and
+the next export. The operator limits each export download to 1 GiB.
+A failed export leaves the previous local pin in place. The independent
+backup covers the supported contents of the stock data volume. External
+mounts and services, ACLs and extended attributes are outside the format.
 [Vault format and verification](../product/vault/README.md)
 
 ## Restore service after machine loss or a planned replacement
@@ -345,6 +349,11 @@ in place while resolving the gap.
    `--loss-proof FILE` with mode-0600 JSON containing `machineId`,
    `providerReference` and `writerPermanentlyUnavailable: true`. A timeout
    or missing list entry alone gives no such proof.
+   With the PR #24 candidate, use the personal owner CLI session for
+   fencing after renewal. The operator retires any outstanding renewal
+   candidate as well as the current Worker key. If the owner must revoke
+   separately, follow the current `key-retirement.json` for each exact key
+   and retry fencing until the operator verifies retirement.
 4. Run `op recover --runtime "$runtime_bin" --vault "$vault_bin"`. It
    verifies the independent pin, records the identity of root-only staging
    before restore, and publishes the verified data tree with the original
@@ -397,24 +406,97 @@ Rotating `OWNER_KEY` invalidates the edge login cookie. A changed
 `EXPORT_KEY` must match operator maintenance and export access. Treat the
 runtime token and Boat port credential as paired with their live origin.
 Preserve the stock bootstrap identity across a restore and retain the Vault
-key for old generations. The operator on main issues 30-day Boat control
-keys and has no same-machine renewal command. `bindings` refuses a second
-key import for that incarnation. Record the expiration and schedule the
-approved change while the current key can still control the Home.
-A controlled replacement issues a fresh key and preserves owner and
-export access. It is also the supported path for upgrading runtime or
-Vault binaries after checking archive compatibility. `install` refuses
+key for old generations. Main issues 30-day Boat control keys. On main,
+`bindings` refuses a second key import for the existing incarnation
+and controlled replacement is the supported path to a fresh key.
+It preserves owner and export access and also supports runtime or Vault
+upgrades after checking archive compatibility. `install` refuses
 changed binary hashes for an existing incarnation.
 
-If aborting before old-key revocation, with the original writer verified,
-retain its bindings. Use `POST /_omb/pause` through the authenticated
-maintenance client and keep the latest successful reply's `pauseId`.
-Send it with the original `boatMachineId` and exact final `generation`
-and `sha256` to `POST /_omb/activate`. Keep the bearer credential and
-request file private. Use the export credential with no `Origin` header for
-`/_omb/status`, exports and maintenance. After fencing, the old machine
-stays offline. If the replacement has served writes, pause it and repeat
-export, fencing and restore on a clean machine using its latest pin.
+### Same-machine key renewal proposed in PR #24
+
+Use this procedure only on an approved build of the exact PR #24
+candidate recorded below. Main does not yet include it. Schedule
+renewal before the old key expires so rollback remains possible.
+The candidate allows renewal after old-key expiry, but that key can no
+longer control the Home. The new key must be active with a finite
+lifetime of at most 30 days from issuance.
+
+Keep the original sandbox, Worker, bookmark, durable namespace and
+Home settings. Home may be running or asleep. Finish any paused
+maintenance first, including receipt reconciliation if you canceled
+a recorded pause. Use one operator and the official CLI's personal
+owner sign-in, with `BOAT_API_KEY`, `BOAT_API_URL` and `BOAT_ORG`
+overrides cleared for manual owner commands. The key inventory must
+show the CLI login's scope resources. Finish each create or deploy
+operation before starting another renewal or invoking fencing.
+
+1. Run `op renew-key prepare`. Read the owner-only
+   `renewal-request.json` for the unique key name, exact sandbox,
+   actions, `30d` TTL and `bindingsFile`. A repeated prepare while
+   pending returns the same request.
+2. Check the exact requested name with
+   `boat --org personal --no-update api-key list --json`.
+   Use the protected key-create command above with the requested
+   values and a fresh `issued_key_file`. Create once. If the result is
+   ambiguous, settle it with Boat first. If Boat confirms the
+   undeployed key exists and its one-time secret was lost, run
+   `op renew-key abort` to retire it, then prepare a fresh request.
+3. Run `op renew-key stage --key-file "$issued_key_file"`. The operator
+   validates the live key record, expiry, sandbox and exact scope. It
+   writes separate candidate bindings. Keep the old bindings and the
+   protected creation response. If staging is interrupted, repeat
+   with the same response.
+4. Deploy the candidate file through the approved private flow to
+   the same Worker and namespace. Verify in Cloudflare that the exact
+   revision populated from the candidate file serves all bookmark
+   traffic and handles alarms and cron. Test the private bookmark and
+   Home readiness. Authenticated Worker status confirms the sandbox.
+   Use deployment evidence to confirm the installed key. If the deploy
+   reply is delayed or lost, resolve the active revision before committing.
+5. Set `candidate_key_id` from `apiKey.id` in the protected creation
+   response. Run `op renew-key commit --deployed-key-id "$candidate_key_id"`.
+   The operator checks the bindings file, live key and active sandbox,
+   then journals confirmation before retiring the previous key. Retry
+   the same commit if interrupted. After it records confirmation, it
+   can regenerate a missing candidate file from the saved key after
+   verifying live access. If the owner must revoke separately, use
+   the exact ID in `key-retirement.json` and retry the commit. Once
+   retirement is verified, use the new bindings for later deployments.
+
+Before commit, abort a staged candidate with
+`op renew-key abort --current-deployment-confirmed` only after verifying
+it never served or restoring the still-valid previous bindings and
+verifying that active revision and bookmark. For an unstaged candidate,
+reconcile any outstanding create and use `op renew-key abort`. If the
+old key has expired and the candidate is serving, finish the renewal.
+After confirmation is journaled, retry retirement or use normal fencing.
+Keep the upgraded operator once the journal has begun renewal. For
+Worker code rollback after a completed renewal, keep the current key
+and namespace.
+
+### Cancel a planned pause or roll back code
+
+Cancel a planned pause only before starting `op fence`. Keep the
+original writer and bindings. Use the pause ID acknowledged and saved
+by `op pause`. Another pause request would replace that ID.
+Send the recorded `pauseId`, original `boatMachineId` and verified final
+`generation` and `sha256` to `POST /_omb/activate`. Keep the bearer
+credential and request file private. Use the export credential with no
+`Origin` header for `/_omb/status`, exports and maintenance. If the
+activation reply is lost, check authenticated `lastActivation` for the
+exact request and confirm the original binding is active. The current
+generation may have advanced since the activation.
+
+With the PR #24 candidate, finish the cancellation with
+`op pause --reconcile` using the same journal. This reads the active
+receipt for the same sandbox and exact acknowledged pause ID and records
+the cancellation locally. It does not submit a new pause or activate
+the Worker. Repeat reconciliation if interrupted and keep using the
+upgraded operator once it records the result. `op pause --refresh`
+starts new maintenance. Keep the old writer offline after fencing.
+If the replacement has served writes, pause it and repeat export,
+fencing and restore on a clean machine using its latest pin.
 
 For Worker rollback, confirm pause and reconcile the VM, freeze and alarm.
 Control public access and cron during the rollback. Turning off HTTP leaves
@@ -546,20 +628,30 @@ evidence before marking replacement verification complete.
 
 ### Interpret wake evidence
 
-Read authenticated `GET /_omb/status` before and
-after cutover. Check the exact `boatMachineId` and the saved activation
-receipt. For wakes, the Worker records dispatch separately from acceptance.
-It records `lastResumeHttpStatus` when headers arrive and increments
-`resumeAccepted` only for HTTP 202 on current main. That response
-acknowledges a resume request. Confirm the exact sandbox enters a new Boat
-period and reaches authenticated Home readiness. If Boat returns HTTP 200
-for a quick resume, separately confirm the exact sandbox is `ready`,
-`running` or `idle` with an active TTL and no pending stop. Corroborate
-that with a new Boat period. The current Worker does not
-count HTTP 200 as an acceptance, so a ready sandbox and period can still
-leave the current acceptance drill incomplete. A null status means no
-HTTP status was recorded for the last dispatch or no dispatch was made.
-Reconcile with Boat before retrying and keep both sources of evidence.
+Read authenticated `GET /_omb/status` before and after cutover. Check the
+exact `boatMachineId` and saved activation receipt. For wakes, the Worker
+records dispatch separately from acceptance. It records
+`lastResumeHttpStatus` when headers arrive. HTTP 202 acknowledges the
+request and increments `resumeAccepted` immediately. On main, the
+counter only recognizes HTTP 202. A successful quick resume with HTTP
+200 can therefore leave the acceptance drill incomplete.
+
+The PR #23 candidate recorded below counts HTTP 200 only after a separate
+Boat read confirms that the same sandbox is `ready`, `running` or
+`idle`, with a future expiry and no pending stop. A delayed confirmation
+can be picked up on a later check while that dispatch is still being
+reconciled. The candidate stores the confirmed dispatch marker and the
+updated acceptance count in one transaction so a retry or controller
+restart cannot count that quick resume twice. This is proposed behavior.
+
+For either response, confirm one new Boat period and authenticated Home
+readiness. Header status alone cannot prove application readiness. A
+null status means no HTTP status was recorded for the last dispatch or
+no dispatch was made. With an ambiguous edge resume and the same
+stopped snapshot, the controller waits at least 90 seconds and then
+needs two matching stopped-state observations at least five seconds
+apart before redispatch. Reconcile Boat state and the period before any
+operator retry. Keep both sources of evidence.
 [Boat resume reference](https://docs.boat.dev/snapshots/resume-and-fork)
 
 **Observed scope.** The operator installed a separate disposable Home and
@@ -592,4 +684,6 @@ unattended routine and replacement restore. [Redacted pilot record](https://gith
 | `origin/main` | `5d360e2a` | Integrated Worker with owner-form fix, Home adapter, runtime, Vault, operator and acceptance CLI |
 | PR #16 merged head | `7171d1fa` | `product/acceptance` |
 | PR #22 merged on main | `18f6788` | `product/edge/worker.mjs` |
+| PR #23 proposed | `5ea80d554e6c09c62a97de43b7acbc1d5a23a394` | Quick-resume counting in `product/edge` |
+| PR #24 proposed | `3cb054647d2aa211153c1ec36c10530a2f0c2aa7` | Key renewal and pause reconciliation in `product/operator` |
 | `origin/docs/operational-evidence` | `3f242e0` | Redacted `docs/boat-pilot.md` |
