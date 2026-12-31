@@ -96,17 +96,63 @@ verified encrypted files, independent pin and key outside that filesystem.
 This check establishes file recovery. A replacement must still open Home
 and serve the restored state.
 
-An otherwise empty stock Home can supply a future wake deadline. Account
-for it when planning the drill. The test routine must still produce its
-own exact alarm and a single unattended provider wake.
+## Cold return and the stock starter
+
+The [next controller](https://github.com/TogetherWeOwn/omb-boat/commit/03bf88f0d085d79d8dd6c5869b7bf1a60928238c)
+retained the same generation and alarm. An independent upgrade test had
+found that a legacy activation without a pause ID could make status
+unavailable. The reader now handles that earlier format. New activation
+requests still require an exact current pause ID.
+
+| Time | Observation |
+| --- | --- |
+| 05:18:58 | After more than ten minutes off, the acceptance runner verified the stopped snapshot, anonymous admission and a fresh included-capacity quote. |
+| 05:19:01.980 | Boat recorded a single new period for two concurrent clients. The Worker recorded one additional request, HTTP 202 and one additional acceptance. Both clients reached the stock Home with distinct current owner sessions. |
+| 05:20 | The runner rejected the baseline before submitting its routine. It had expected an empty routine list. |
+| 05:20–05:21 | A separate read found a single unmodified starter routine on the default bot. Its creation and update timestamps matched. Its interval did not predict the signed power deadline. |
+| 05:28:07 | A read-only check with the [updated acceptance code](https://github.com/TogetherWeOwn/omb-boat/commit/7171d1fac82c0b19e8a13ba436097d8abaa789c8) matched exactly that starter and no other routines. |
+
+Preserve the starter, the failed run and its original files. The explicit
+baseline rejection occurred before the only routine write. A timeout or
+an unknown write outcome does not establish that fact. A new cold exercise
+must still demonstrate an exact alarm for its test routine and an unattended
+execution before the first application read.
+
+## Real browser login
+
+The operator used the same separate, private Boat machine with sandboxed
+Chrome 151 for both attempts. The first client saw the login page at 05:25:35.
+Submitting the form returned 403. The original form document sent a
+`no-referrer` policy. A browser can send an opaque Origin in that case.
+The HTTP client had explicitly supplied the expected Origin.
+
+The [form correction](https://github.com/TogetherWeOwn/omb-boat/commit/d3dda0ab8b4e8ccfc4d21efdc6167cd9fe0cd340)
+sets `same-origin` on that page. Requests with missing, null or other
+origins still fail. All 47 workerd tests passed. Cloudflare accepted the
+test build at 05:27:37 without changing the saved controller state.
+
+At 05:27:47 the browser repeated the test. The owner form returned 303.
+The first tab and a fresh tab each loaded the app script, read the session
+and bots, and received a WebSocket frame after a 101 upgrade. Both secure
+cookies and the same stock session survived the second navigation. The
+test took 13.14 seconds. It used a warm Home and restricted browser
+requests. It did not exercise external integrations or a paid model.
+
+## Metering evidence
+
+From 04:54:00 through 05:16:01 UTC, Cloudflare analytics attributed 59
+Worker requests and 147 CPU-ms to the pilot. Its Durable Object reported
+29 requests, 798 CPU-ms, 0.731 GB-s, 720 SQLite rows read and 243 rows
+written. Neither reported invocation errors. The query did not isolate
+stored bytes. The sample predates the browser test. Analytics can lag,
+and this interval establishes neither a charge nor a spending limit.
 
 ## Checks for the next run
 
-1. Repeat the cold start through the permanent bookmark. Measure time from
-   the first visit through Docker readiness to an authenticated Home.
-2. Verify that two visits share one resume. Compare independent Boat wake
-   periods with controller receipts. Keep a browser closed through another
-   wake and prove a scheduled effect existed before the first application read.
+1. Repeat the cold start and shared wake with the final release candidate.
+2. Compare independent Boat wake periods with controller receipts. Keep the
+   browser closed through the next scheduled wake. Prove a scheduled effect
+   existed before the first application read.
 3. Use the deadline in the final signed consent. A changed deadline is normal.
    Never dispatch a stop without a verified external generation and alarm.
    The initial 8 MiB archive limit rejected the first real generation.
