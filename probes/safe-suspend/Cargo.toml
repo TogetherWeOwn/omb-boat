@@ -1,0 +1,31 @@
+[package]
+name = "safe-suspend"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "safe-suspend"
+
+[workspace]
+
+[dependencies]
+recovery = { path = "../recovery" }
+sleep = { path = "../sleep" }
+
+[dev-dependencies]
+sqlite = { path = "../recovery/vendor/sqlite-0.37.4" }
+
+[[bin]]
+name = "sleep-recovery"
+path = "../sleep-recovery/src/main.rs"
+
+[[bin]]
+name = "deadline"
+path = "../deadline/src/main.rs"
+
+[[bin]]
+name = "keepalive"
+path = "../keepalive/src/main.rs"
+
+[[bin]]
+name = "sleep-safety"
+path = "../sleep-safety/src/main.rs"

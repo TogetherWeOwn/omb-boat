@@ -1,0 +1,14 @@
+[package]
+name = "replacement"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "../recovery/build.rs"
+default-run = "replacement"
+
+[workspace]
+
+[dependencies]
+recovery = { path = "../recovery" }
+sqlite = { path = "../recovery/vendor/sqlite-0.37.4" }
+disk-replay = { path = "../disk-replay" }

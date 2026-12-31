@@ -1,0 +1,16 @@
+[package]
+name = "sleep-safety"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "sleep-safety"
+
+[workspace]
+
+[[bin]]
+name = "deadline"
+path = "../deadline/src/main.rs"
+
+[[bin]]
+name = "keepalive"
+path = "../keepalive/src/main.rs"

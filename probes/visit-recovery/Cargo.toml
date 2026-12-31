@@ -1,0 +1,25 @@
+[package]
+name = "visit-recovery"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "../recovery/build.rs"
+
+[workspace]
+
+[dependencies]
+recovery = { path = "../recovery" }
+sqlite = { path = "../recovery/vendor/sqlite-0.37.4" }
+disk-replay = { path = "../disk-replay" }
+
+[[bin]]
+name = "visit-stop"
+path = "../visit-stop/src/main.rs"
+
+[[bin]]
+name = "replacement"
+path = "../replacement/src/main.rs"
+
+[[bin]]
+name = "fake-machine"
+path = "../replacement/src/bin/fake-machine.rs"

@@ -1,0 +1,47 @@
+[package]
+name = "wake-recovery"
+default-run = "wake-recovery"
+rust-version = "1.89"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "../recovery/build.rs"
+
+[workspace]
+
+[dependencies]
+recovery = { path = "../recovery" }
+sqlite = { path = "../recovery/vendor/sqlite-0.37.4" }
+disk-replay = { path = "../disk-replay" }
+
+[[bin]]
+name = "visit-stop"
+path = "../visit-stop/src/main.rs"
+
+[[bin]]
+name = "replacement"
+path = "../replacement/src/main.rs"
+
+[[bin]]
+name = "fake-machine"
+path = "../replacement/src/bin/fake-machine.rs"
+
+[[bin]]
+name = "visit-recovery"
+path = "../visit-recovery/src/main.rs"
+
+[[bin]]
+name = "alarm"
+path = "../alarm/src/main.rs"
+
+[[bin]]
+name = "timer"
+path = "../timer/src/main.rs"
+
+[[bin]]
+name = "receiver"
+path = "../receiver/src/main.rs"
+
+[[bin]]
+name = "drain"
+path = "../drain/src/main.rs"
