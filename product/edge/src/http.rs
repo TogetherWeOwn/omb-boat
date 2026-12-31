@@ -13,6 +13,8 @@ pub enum Route {
     PairPage,
     DesktopPair,
     Desktop,
+    DesktopBackground,
+    DesktopStatus,
     Identity,
     Discovery,
     Pair,
@@ -116,6 +118,11 @@ struct Request {
     content_type: String,
     cookies: String,
     authorization: String,
+    canonical: bool,
+    fetch_site: Option<String>,
+    background: Option<String>,
+    computer_secret: Option<String>,
+    content_encoding: bool,
 }
 
 impl Request {
@@ -254,6 +261,55 @@ impl Request {
         {
             // Only a candidate. The object checks the exact stock session
             // before a wake. This never grants signed owner bootstrap.
+            // Electron's saved-place inbox badge sends no Origin. It only
+            // needs the count, never the personal lending session view.
+            if self.canonical
+                && !self.upgrade
+                && self.method == "GET"
+                && self.path == "/api/inbox/count"
+                && self.origin.is_none()
+                && matches!(self.fetch_site.as_deref(), None | Some("none"))
+                && self.background.as_deref() == Some("1")
+                && self.computer_secret.is_none()
+            {
+                return Route::DesktopStatus;
+            }
+            if self.canonical
+                && !self.upgrade
+                && self.origin.as_ref() == Some(&self.site)
+                && matches!(
+                    self.fetch_site.as_deref(),
+                    None | Some("none" | "same-origin")
+                )
+            {
+                if self.method == "GET" && self.computer_secret.is_none() {
+                    match (self.path.as_str(), self.background.as_deref()) {
+                        (crate::lending::SESSION | crate::lending::DISCOVERY, Some("1")) => {
+                            return Route::DesktopBackground;
+                        }
+                        (crate::lending::SESSION | crate::lending::DISCOVERY, None) => {
+                            return Route::DesktopStatus;
+                        }
+                        _ => (),
+                    }
+                }
+                if self.method == "POST"
+                    && self.background.as_deref() == Some("1")
+                    && crate::lending::computer_path(&self.path)
+                {
+                    return if self.content_type == "application/json"
+                        && !self.content_encoding
+                        && self
+                            .computer_secret
+                            .as_deref()
+                            .is_some_and(crate::lending::computer_secret)
+                    {
+                        Route::DesktopBackground
+                    } else {
+                        Route::Deny
+                    };
+                }
+            }
             Route::Desktop
         } else if path == "/" && !self.query && !self.upgrade && self.method == "GET" {
             Route::Prompt

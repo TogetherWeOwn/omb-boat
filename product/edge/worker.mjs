@@ -1,6 +1,6 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
-  phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery } from "./pkg/omb_edge.js"
+  phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -18,6 +18,9 @@ const denied = () => page(403, "Access denied.")
 // A no-referrer document sends Origin: null on a form POST.
 const prompt = () => page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>', {"referrer-policy":"same-origin"})
 const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
+const powerUnavailable = (state="asleep") => Response.json({error:state},{status:503,headers:{
+  "cache-control":"no-store", "x-omb-cloud-power":state,
+}})
 const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
   ? page(503, 'Home is starting. This page will refresh in three seconds. <a href="/">Try now</a>.', {refresh:"3", "retry-after":"3"})
   : unavailable()
@@ -43,12 +46,15 @@ const settings = env => ({ setting:name=>env[name] ?? "", now:()=>Date.now() })
 const home = env => env.HOME.getByName("home")
 function classify(req,env,url) {
   const h=req.headers
+  const path=decodeURIComponent(url.pathname)
   return ingress(settings(env),JSON.stringify({
-    site:url.origin, path:decodeURIComponent(url.pathname), query:!!url.search,
+    site:url.origin, path, query:!!url.search, canonical:req.url===url.origin+path,
     token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
     cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
     content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
     authorization:h.get("authorization") || "",
+    fetch_site:h.get("sec-fetch-site"), background:h.get("x-omb-background"),
+    computer_secret:h.get("x-omb-computer-secret"), content_encoding:h.has("content-encoding"),
   }))
 }
 export default {
@@ -108,7 +114,7 @@ async function android(req,env,site) {
   }})
 }
 
-async function proxy(req, env, native = false, signal) {
+async function proxy(req, env, native = false, signal, computerSecret) {
   const url = new URL(req.url)
   const headers = new Headers(req.headers)
   for (const key of [...headers.keys()]) {
@@ -117,6 +123,11 @@ async function proxy(req, env, native = false, signal) {
   const cookies = (headers.get("cookie") || "").split(";").filter(v => !private_cookie(v))
   headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
   headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
+  // Only the admitted desktop protocol can add these after stripping.
+  if (computerSecret !== undefined) {
+    headers.set("x-omb-background","1")
+    if (computerSecret) headers.set("x-omb-computer-secret",computerSecret)
+  }
   if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
   // Home's own validators describe the original HTML, before the Devices
   // adapter. A 304 would leave a previously cached browser without it.
@@ -152,6 +163,72 @@ async function proxy(req, env, native = false, signal) {
 const invalidPair = () => Response.json({code:"pairing_code_wrong",error:"Open a fresh invitation in Home settings."},
   {status:401,headers:{"cache-control":"no-store"}})
 const utf8 = body => new TextDecoder("utf-8",{fatal:true}).decode(body)
+const gzip = bytes => bytes[0]===0x1f && bytes[1]===0x8b
+
+async function jsonBytes(response, limit) {
+  const bytes=await bounded(response.body,limit)
+  return response.headers.has("content-encoding") && gzip(bytes)
+    ? bounded(new Response(bytes).body.pipeThrough(new DecompressionStream("gzip")),limit)
+    : bytes
+}
+
+const sessionPath="/api/auth/session"
+const discoveryPath="/.well-known/openmausbot/environment"
+
+async function desktopBackground(io,req,route) {
+  const cookie=desktop_session(io,req.headers.get("cookie"),false)
+  if (!cookie) return denied()
+  const {origin,pathname}=new URL(req.url)
+  const ready=await io.controller.begin_background(io,pathname).catch(()=>null)
+  if (!ready) return powerUnavailable(ready===null ? "unconfirmed" : "asleep")
+  try {
+    const live=()=>desktop_session(io,cookie,false)
+    const post=req.method==="POST"
+    const readSignal=AbortSignal.any([req.signal,AbortSignal.timeout(6000)])
+    const call=async(path,method,signal,limit)=>{
+      if (!live()) return {response:denied()}
+      if (!io.controller.background_available(io)) return {response:powerUnavailable()}
+      const sending=method==="POST"
+      const request=new Request(origin+path,{
+        method, body:sending ? req.body : undefined, headers:{
+          ...(req.headers.has("origin") ? {origin} : {}),cookie,"accept-encoding":"gzip",...(sending ? {"content-type":"application/json"} : {}),
+        },
+      })
+      const response=await proxy(request,io.env,false,signal,sending ? req.headers.get("x-omb-computer-secret") : "")
+      const encoded=response.headers.has("content-encoding")
+      const bytes=await jsonBytes(response,limit)
+      const headers=new Headers(response.headers)
+      if (encoded) {
+        for (const key of ["content-encoding","content-length","etag","last-modified"]) headers.delete(key)
+      }
+      return {response:new Response(response.body ? bytes : null,{status:response.status,headers}),bytes}
+    }
+
+    // Relay saved-server checks and the inbox badge without changing the
+    // stock reply or letting these background reads wake Home.
+    const plain=pathname===discoveryPath || route===Route.DesktopStatus
+    const descriptor=plain ? null : await call(discoveryPath,"GET",readSignal,16384)
+    const answer=await call(plain ? pathname : sessionPath,"GET",readSignal,65536)
+    if (!live()) return denied()
+    if ((post || pathname===sessionPath) && answer.response.status===401) desktop_session(io,cookie,true)
+    if (plain || !answer.response.ok) return answer.response
+
+    if (descriptor.response.headers.get("x-omb-cloud-power")==="asleep") return descriptor.response
+    const view=descriptor.response.ok
+      && answer.response.headers.get("content-type")?.split(";")[0]==="application/json"
+      && descriptor.response.headers.get("content-type")?.split(";")[0]==="application/json"
+      && desktop_lending_view(io,cookie,utf8(answer.bytes),utf8(descriptor.bytes))
+    if (!post) return view ? new Response(view,{headers:{
+      "content-type":"application/json", "cache-control":"private, no-store, no-transform",
+    }}) : answer.response
+    if (!view) return denied()
+
+    const result=await call(pathname,"POST",AbortSignal.any([req.signal,AbortSignal.timeout(25_000)]),4_000_000)
+    if (!live()) return denied()
+    if (result.response.status===401) desktop_session(io,cookie,true)
+    return result.response
+  } finally { io.controller.end_background() }
+}
 
 async function devicesShell(response) {
   const headers=new Headers(response.headers)
@@ -160,7 +237,7 @@ async function devicesShell(response) {
     // Stock Home may gzip its proxied index. Fetch can also expose decoded
     // bytes with the original header. Never decompress plain HTML twice.
     const bytes=await bounded(body,1024*1024)
-    body=bytes[0]===0x1f && bytes[1]===0x8b
+    body=gzip(bytes)
       ? new Response(bytes).body.pipeThrough(new DecompressionStream("gzip"))
       : bytes
   }
@@ -176,6 +253,7 @@ async function visit(io, req) {
   const url = new URL(req.url)
   const path = url.pathname
   const route = classify(req,io.env,url)
+  if (route===Route.DesktopBackground || route===Route.DesktopStatus) return desktopBackground(io,req,route)
   const redeem = route === Route.DesktopPair
   const desktop = route === Route.Desktop
   const pairing = route === Route.Pair || redeem
@@ -242,7 +320,7 @@ async function visit(io, req) {
     try {
       const request=new Request(url.origin+"/.well-known/openmausbot/environment")
       const info=await proxy(request,io.env,true,AbortSignal.timeout(3000))
-      if (info.ok) descriptor=utf8(await bounded(info.body,16384))
+      if (info.ok) descriptor=utf8(await jsonBytes(info,16384))
     } catch { /* Older Homes can pair without discovery. */ }
     phone_offer(io,reply,descriptor)
     const geometry=phone_geometry(url.origin,reply)

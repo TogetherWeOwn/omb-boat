@@ -2,8 +2,9 @@ import { createHash, createHmac } from "node:crypto"
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { Miniflare, convertV4MiniflareOptions, Response, WebSocketPair } from "miniflare"
-import { mkdtemp } from "node:fs/promises"
+import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
+import { gzipSync, gunzipSync } from "node:zlib"
 
 const pilotBytes=13_408_459
 const previousMaxBytes=32*1024*1024
@@ -217,6 +218,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
           if(lab.refuse)return Response.json({ok:false,busy:["work"]},{status:409})
           return Response.json({ok:true,nextDueAt:lab.due??null})
         }
+        await lab.onPower?.()
         const now=Date.now()+offset
         return Response.json({v:1,at:now,bootedAt:now-600000,wokeAt:now-600000,idle:false,busy:["work"],
           lastActivityAt:null,lastWorkAt:null,nextDueAt:null,sleeping:false,wokeBy:null,...lab.power})
@@ -256,7 +258,10 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
     },
   }))
   let mf = launch()
-  t.after(()=>mf.dispose())
+  t.after(async()=>{
+    await mf.dispose()
+    await rm(persist,{recursive:true,force:true})
+  })
   lab.restart = async(offset=0)=>{await mf.dispose(); mf=launch(offset)}
   lab.send = (path="/",opts={},site=origin)=>mf.dispatchFetch(site+path,opts)
   lab.tick=async()=>await (await mf.getWorker()).scheduled({cron:"*/5 * * * *"})
@@ -284,6 +289,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
     const visit=(path="/",opts={},target=site)=>lab.send(path,{...opts,headers:{
       cookie:cookie.split(";")[0]+"; app=active; _port_auth=untrusted",accept:"text/html",...opts.headers,
     }},target)
+    visit.cookie=cookie.split(";")[0]
     if (site===origin) lab.visit=visit
     return visit
   }
@@ -1519,7 +1525,9 @@ test("an alarm failure or a head changed during arming leaves maintenance closed
 // Native requests use the stock server's JSON contracts, never an owner cookie.
 const invitation={id:"test-offer",code:"7KQ2-M9XD-H4TP",credential:"omb_pair_"+Buffer.alloc(32,5).toString("base64url")}
 const phoneToken="omb_sess_"+Buffer.alloc(32,6).toString("base64url")
-const desktopCookie="omb_session_8799_test=omb_sess_"+Buffer.alloc(32,8).toString("base64url")
+const desktopId="4dd66937-baa6-4d4a-9b06-e32760b88c9d"
+const environmentId="1584068f-46a9-4bf8-827a-f8ede7136980"
+const desktopCookie="omb_session_8799_1584068f46a9=omb_sess_"+Buffer.alloc(32,8).toString("base64url")
 const desktopSet=desktopCookie+"; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600; Secure"
 const windows={code:invitation.code,label:"OpenMausBot desktop",cookie:true,attemptId:"desktop-retry"}
 const desktopPost=payload=>jsonPost(payload,{origin:bookmark,"sec-fetch-site":"same-origin"})
@@ -1543,9 +1551,9 @@ async function phoneFixture(t) {
   }
   lab.mobile=(path,opts={})=>lab.send(path,opts,bookmark)
   lab.phone=async(req,path,body)=>{
-    if(path===discovery && !req.headers.has("authorization")){
+    if(path===discovery && req.headers.get("cookie")==="_port_auth=synthetic-port" && !req.headers.has("authorization")){
       assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
-      return Response.json({environmentId:"fixture",label:"private",platform:"linux",version:"1.2.3",
+      return Response.json(lab.descriptor ?? {environmentId:"fixture",label:"private",platform:"linux",version:"1.2.3",
         capabilities:{remoteSessions:true,jobs:true,cloudHome:true,selfUpdate:"operator",ignored:"private"}})
     }
     if (path==="/api/auth/pairing" && req.method==="POST") {
@@ -1565,7 +1573,7 @@ async function phoneFixture(t) {
       if (lab.pairStatus)return Response.json({code:"pairing_code_wrong"},{status:lab.pairStatus})
       if (lab.expectedPair?.cookie) {
         assert.equal(req.headers.get("origin"),boat)
-        const session={id:"computer",expiresAt:Date.now()+3600000}
+        const session=lab.desktopIdentity ?? {id:"computer",expiresAt:Date.now()+3600000}
         return Response.json({session},{headers:{"set-cookie":lab.desktopCookie ?? desktopSet}})
       }
       const details=path==="/api/pair"? {device:{id:"phone"},serverName:"Fixture"}:
@@ -1574,6 +1582,8 @@ async function phoneFixture(t) {
     }
     if (req.headers.get("cookie").includes(desktopCookie)) {
       assert.equal(req.headers.get("cookie"),desktopCookie+"; _port_auth=synthetic-port")
+      const reply=await lab.desktopReply?.(req,path,body)
+      if (reply) return reply
       if (path==="/api/auth/session") return Response.json({kind:"session",id:"computer"},{status:lab.expired?401:200})
       if (path==="/api/auth/logout") return Response.json({ok:true})
       if (path==="/") return new Response("<!doctype html><html><head><title>Home</title></head><body>Home</body></html>",{headers:{"content-type":"text/html; charset=utf-8"}})
@@ -1647,7 +1657,7 @@ test("desktop uses only Home's scoped cookie, survives reload and revokes before
   for(const path of ["/_omb/status","/_omb/android","/api/cloud/pairing","/api/pair","/api/auth/pair"]) {
     assert.equal((await lab.mobile(path,desktopRead)).status,403)
   }
-  for (const headers of [{cookie:desktopCookie+"; "+desktopCookie},{cookie:desktopCookie.replace("test","alt")},
+  for (const headers of [{cookie:desktopCookie+"; "+desktopCookie},{cookie:desktopCookie.replace("1584068f46a9","a584068f46a9")},
       {cookie:desktopCookie,authorization:"Bearer bogus"},{cookie:desktopCookie,origin:"https://other.example.com"},
       {authorization:"Bearer "+desktopCookie.split("=")[1]}]) {
     assert.equal((await lab.mobile("/api/bots",{headers})).status,403)
@@ -1702,6 +1712,313 @@ test("desktop session can wake once and logout or expiry prevents future wakes",
   await connect()
   await lab.restart(3601000)
   assert.equal((await read()).status,403)
+})
+
+const sharing="/api/shared-computers"
+const computerId="83ca7476-861f-41ad-96d2-8a8dc4f2dc67"
+const computerSecret="a".repeat(64)
+const background={cookie:desktopCookie,origin:bookmark,"x-omb-background":"1"}
+const desktopBackground={headers:background}
+const desktopStatus={headers:{cookie:desktopCookie,origin:bookmark}}
+const inboxPath="/api/inbox/count"
+const inboxCheck={headers:{cookie:desktopCookie,"x-omb-background":"1","sec-fetch-site":"none","sec-fetch-dest":"empty"}}
+const desktopSharing=(body={},headers={})=>({
+  method:"POST",body:JSON.stringify(body),
+  headers:{"content-type":"application/json","x-omb-computer-secret":computerSecret,...background,...headers},
+})
+const sessionPath="/api/auth/session"
+const pollPath=sharing+"/"+computerId+"/poll"
+
+async function lendingFixture(t) {
+  const lab=await phoneFixture(t)
+  lab.descriptor={environmentId,version:"0.1.227",label:"Home",platform:"linux",capabilities:{
+    remoteSessions:true,jobs:true,cloudHome:true,botMove:1,selfUpdate:"operator",
+    sharedComputers:true,lendingDetails:true,deviceLink:true,myChromeLink:true,
+  }}
+  lab.desktopIdentity={kind:"session",via:"cookie",id:desktopId,environmentId,label:"OpenMausBot desktop",
+    scopes:["admin","client"],expiresAt:Date.now()+3600000,cloudHome:true,speechApproval:"mac"}
+  lab.desktopReply=async(req,path,body)=>{
+    const stock=async(value)=>{
+      if (!lab.encoding) return Response.json(value)
+      const json=JSON.stringify(value)
+      return new Response(lab.encoding==="gzip" ? gzipSync(json) : json,{headers:{
+        "content-type":"application/json","content-encoding":"gzip","etag":'"stock-json"',
+      }})
+    }
+    if (path===sessionPath) {
+      await lab.onSession?.()
+      return stock({...lab.desktopIdentity,...lab.sessionOverride})
+    }
+    if (path===discovery) return stock(lab.liveDescriptor ?? lab.descriptor)
+    if (path===inboxPath) return stock({count:2})
+    if (path.startsWith(sharing+"/")) {
+      await lab.onSharing?.(path)
+      return Response.json({
+        path,body:JSON.parse(body),secret:req.headers.get("x-omb-computer-secret"),
+        background:req.headers.get("x-omb-background"),forged:req.headers.get("x-omb-lease"),
+      })
+    }
+  }
+  await lab.open()
+  lab.expectedPair=windows
+  assert.equal((await lab.mobile("/api/auth/pair",desktopPost(windows))).status,200)
+  return lab
+}
+
+test("native desktop lending view proves the owner and preserves stock Cloud identity elsewhere",async t=>{
+  const lab=await lendingFixture(t)
+  for (const encoding of [undefined,"gzip","decoded"]) {
+    lab.encoding=encoding
+    const [session,descriptor]=await Promise.all([
+      lab.mobile(sessionPath,desktopBackground),lab.mobile(discovery,desktopBackground),
+    ])
+    assert.equal(session.status,200)
+    assert.equal(session.headers.get("content-encoding"),null)
+    assert.equal(session.headers.get("etag"),null)
+    const {cloudHome,...unchanged}=lab.desktopIdentity
+    assert.deepEqual(await session.json(),{...unchanged,own:true})
+    assert.equal(descriptor.status,200)
+    const data=Buffer.from(await descriptor.arrayBuffer())
+    assert.deepEqual(JSON.parse(data[0]===0x1f ? gunzipSync(data) : data),lab.descriptor)
+  }
+  lab.encoding=undefined
+  assert.deepEqual(await (await lab.mobile(discovery,desktopStatus)).json(),lab.descriptor)
+  for (const [path,headers] of [
+    [sessionPath,{cookie:desktopCookie}],
+    [sessionPath,desktopStatus.headers],
+    [sessionPath,{...background,origin:undefined}],
+    [sessionPath,{...background,"sec-fetch-site":"same-site"}],
+    [sessionPath,{...background,"x-omb-background":"1, 1"}],
+    [sessionPath+"?extra=1",background],
+    [sessionPath+"?",background],
+    ["/api/auth/%73ession",background],
+  ]) {
+    const r=await lab.mobile(path,{headers:Object.fromEntries(Object.entries(headers).filter(([,v])=>v!==undefined))})
+    if (path.includes("%")) {
+      assert.equal(r.headers.get("x-omb-background"),null)
+      assert.doesNotMatch(await r.text(),/"own"/)
+    } else assert.deepEqual(await r.json(),lab.desktopIdentity)
+  }
+  assert.equal((await lab.mobile(sessionPath,{headers:{...background,"sec-fetch-site":"cross-site"}})).status,403)
+  assert.equal((await lab.mobile(sessionPath,{headers:{...background,cookie:""}})).status,403)
+  assert.equal((await lab.send(sessionPath,desktopBackground)).status,403)
+  await lab.open()
+  lab.expectedPair=byQr
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  const phone=await lab.mobile(sessionPath,{headers:{...phoneHeaders,"x-omb-background":"1"}})
+  assert.deepEqual(await phone.json(),{path:sessionPath,body:""})
+  for (const [site,visit] of [[bookmark,lab.owner],[origin,await lab.login()]]) {
+    const r=await visit(sessionPath,{headers:{
+      cookie:visit.cookie+"; "+lab.session,origin:site,"x-omb-background":"1",
+    }})
+    assert.equal(r.status,200)
+    assert.equal((await r.json()).cloudHome,true)
+    assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),null)
+  }
+  assert.equal(lab.calls.filter(c=>c.headers.get("x-omb-background")==="1").every(c=>
+    [sessionPath,discovery].includes(c.path) && c.headers.get("cookie").includes(desktopCookie)),true)
+})
+
+test("native desktop lending refuses mismatched, expired, shared, hosted or team identity",async t=>{
+  const lab=await lendingFixture(t)
+  for (const change of [
+    {kind:"loopback"},{via:"bearer"},{id:computerId},{environmentId:computerId},{scopes:["client"]},
+    {expiresAt:Date.now()-1},{cloudGuest:true},{hosted:true},{team:{name:"Team"}},
+    {teamSignIn:"https://team.example.com"},{speaker:"someone"},{reactor:"someone"},{owner:"owner@example.invalid"},
+  ]) {
+    lab.sessionOverride=change
+    assert.deepEqual(await (await lab.mobile(sessionPath,desktopBackground)).json(),
+      {...lab.desktopIdentity,...change})
+    assert.equal((await lab.mobile(pollPath,desktopSharing())).status,403)
+  }
+  lab.sessionOverride=undefined
+  for (const descriptor of [
+    {...lab.descriptor,environmentId:computerId},{...lab.descriptor,version:"0.1.228"},
+    ...[{cloudTeam:true},{cloudHome:false},{botMove:undefined},{sharedComputers:false},{selfUpdate:"desktop-managed"}]
+      .map(change=>({...lab.descriptor,capabilities:{...lab.descriptor.capabilities,...change}})),
+  ]) {
+    lab.liveDescriptor=descriptor
+    assert.deepEqual(await (await lab.mobile(sessionPath,desktopBackground)).json(),lab.desktopIdentity)
+    assert.equal((await lab.mobile(pollPath,desktopSharing())).status,403)
+  }
+  assert.equal(lab.calls.some(c=>c.path===pollPath),false)
+})
+
+test("native desktop lending forwards only the stock POST protocol and rechecks revocation",async t=>{
+  const lab=await lendingFixture(t)
+  for (const path of [sharing+"/connect",pollPath,...["lease","result","disconnect"].map(a=>sharing+"/"+computerId+"/"+a)]) {
+    const body={id:computerId,environmentId}
+    const r=await lab.mobile(path,desktopSharing(body,{"x-omb-lease":"forged"}))
+    assert.equal(r.status,200)
+    assert.deepEqual(await r.json(),{path,body,secret:computerSecret,background:"1",forged:null})
+  }
+  for (const secret of ["","b".repeat(63),computerSecret+", "+computerSecret,"A".repeat(64)]) {
+    assert.equal((await lab.mobile(pollPath,desktopSharing({},{"x-omb-computer-secret":secret}))).status,403)
+  }
+  for (const [path,headers] of [
+    [pollPath,{"x-omb-background":"0"}],[pollPath+"?x=1",{}],[pollPath+"?",{}],
+    [pollPath.replace("/poll","/%70oll"),{}],[sharing+"/"+computerId+"/forget",{}],
+    [sharing+"/wrong-id/poll",{}],[sharing+"/asks",{}],[sharing+"/"+computerId+"/link",{}],
+  ]) {
+    const r=await lab.mobile(path,desktopSharing({},headers))
+    assert.equal((await r.json()).secret,null)
+    assert.equal((lab.calls.at(-1)).headers.get("x-omb-background"),null)
+  }
+  lab.onSession=async()=>{
+    lab.onSession=null
+    assert.equal((await lab.owner("/api/auth/sessions/"+desktopId,{method:"DELETE",headers:{origin:bookmark}})).status,200)
+  }
+  assert.equal((await lab.mobile(sessionPath,desktopBackground)).status,403)
+  const before=lab.calls.length
+  assert.equal((await lab.mobile(pollPath,desktopSharing())).status,403)
+  assert.equal((await lab.mobile(sessionPath,desktopBackground)).status,403)
+  assert.equal(lab.calls.length,before)
+})
+
+test("the saved desktop's inbox badge stays quiet without changing normal inbox reads",async t=>{
+  const lab=await lendingFixture(t)
+  // place-inbox-watch.mjs checks the badge every two minutes. Electron
+  // includes the cookie and background marker but sends no Origin.
+  for (const [headers,expected] of [
+    [inboxCheck.headers,"1"],
+    [{cookie:desktopCookie,"x-omb-background":"1"},"1"],
+    [desktopRead.headers,null],
+    [{...inboxCheck.headers,"x-omb-background":"1, 1"},null],
+    [{...inboxCheck.headers,"sec-fetch-site":"same-site"},null],
+  ]) {
+    const r=await lab.mobile(inboxPath,{headers})
+    assert.equal(r.status,200)
+    assert.deepEqual(await r.json(),{count:2})
+    const sent=lab.calls.at(-1)
+    assert.equal(sent.path,inboxPath)
+    assert.equal(sent.headers.get("x-omb-background"),expected)
+    assert.equal(sent.headers.get("origin"),null)
+    assert.equal(sent.headers.get("x-omb-computer-secret"),null)
+  }
+  const before=lab.calls.length
+  for (const extra of [{cookie:desktopCookie+"x"},{origin:"https://other.example.com"},{"sec-fetch-site":"cross-site"}]) {
+    assert.equal((await lab.mobile(inboxPath,{headers:{...inboxCheck.headers,...extra}})).status,403)
+  }
+  assert.equal(lab.calls.length,before)
+})
+
+test("native desktop lending is quiet through pause and sleep and a foreground visit wakes Home",async t=>{
+  const lab=await lendingFixture(t)
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
+  for (const [path,init] of [[sessionPath,desktopBackground],[sessionPath,desktopStatus],
+      [discovery,desktopBackground],[discovery,desktopStatus],[inboxPath,inboxCheck],[pollPath,desktopSharing()]]) {
+    const r=await lab.mobile(path,init)
+    assert.equal(r.status,503)
+    assert.equal(r.headers.get("x-omb-cloud-power"),"asleep")
+    assert.deepEqual(await r.json(),{error:"asleep"})
+  }
+  assert.equal((await lab.status()).resumeRequests,0)
+  const r=await lab.mobile("/api/bots",desktopRead)
+  assert.equal(r.status,503)
+  assert.equal((await lab.status()).resumeRequests,1)
+  lab.machine.state="idle"
+  assert.equal((await lab.mobile("/api/bots",desktopRead)).status,200)
+  assert.equal((await lab.mobile(pollPath,desktopSharing())).status,200)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  const before=lab.calls.length
+  assert.equal((await lab.mobile(pollPath,desktopSharing())).headers.get("x-omb-cloud-power"),"asleep")
+  assert.equal(lab.calls.length,before)
+})
+
+test("native desktop lending checks the provider when stored state is awake and refuses a frozen Home",async t=>{
+  const lab=await lendingFixture(t)
+  lab.machine.state="archived"
+  const before=lab.calls.length
+  const off=await lab.mobile(pollPath,desktopSharing())
+  assert.equal(off.headers.get("x-omb-cloud-power"),"asleep")
+  assert.deepEqual(lab.calls.slice(before).map(c=>c.method+":"+c.path),[
+    "GET:/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID,
+  ])
+  lab.machine.team="another-team"
+  const unavailable=await lab.mobile(pollPath,desktopSharing())
+  assert.equal(unavailable.headers.get("x-omb-cloud-power"),"unconfirmed")
+  assert.deepEqual(await unavailable.json(),{error:"unconfirmed"})
+  lab.machine.team=null
+  lab.machine.state="idle"
+  lab.power={idle:true,busy:[]}
+  let start, release
+  const started=new Promise(resolve=>{start=resolve})
+  const archive=new Promise(resolve=>{release=resolve})
+  lab.onArchive=async()=>{start();await archive}
+  const tick=lab.tick()
+  try {
+    await started
+    const before=lab.calls.length
+    assert.equal((await lab.mobile(pollPath,desktopSharing())).headers.get("x-omb-cloud-power"),"asleep")
+    assert.equal(lab.calls.length,before)
+  } finally { release() }
+  await tick
+  assert.equal((await lab.status()).stopRequests,1)
+})
+
+test("native desktop lending drains a delayed poll before sleep and yields to a foreground arrival",async t=>{
+  for (const foreground of [false,true]) {
+    const lab=await lendingFixture(t)
+    let start, release, checked
+    const started=new Promise(resolve=>{start=resolve})
+    const drained=new Promise(resolve=>{release=resolve})
+    const checkedPower=new Promise(resolve=>{checked=resolve})
+    lab.onSharing=async path=>{if(path===pollPath){lab.onSharing=null;start();await drained}}
+    const poll=lab.mobile(pollPath,desktopSharing())
+    try {
+      await started
+      lab.power={idle:true,busy:[]}
+      lab.onPower=()=>checked()
+      const tick=lab.tick()
+      await checkedPower
+      assert.equal((await lab.mobile(pollPath,desktopSharing())).headers.get("x-omb-cloud-power"),"asleep")
+      assert.equal(lab.calls.some(c=>c.path==="/api/cloud/power/sleep"),false)
+      if (foreground) assert.equal((await lab.mobile("/api/bots",desktopRead)).status,200)
+      release()
+      assert.equal((await poll).status,200)
+      await tick
+      assert.equal((await lab.status()).stopRequests,foreground ? 0 : 1)
+    } finally { release() }
+  }
+})
+
+test("native desktop lending accepts job heartbeats and results during a non-idle power check",async t=>{
+  const lab=await lendingFixture(t)
+  let start, release
+  const started=new Promise(resolve=>{start=resolve})
+  const power=new Promise(resolve=>{release=resolve})
+  lab.onPower=async()=>{lab.onPower=null;start();await power}
+  const tick=lab.tick()
+  try {
+    await started
+    for (const action of ["lease","result","result"]) {
+      const path=sharing+"/"+computerId+"/"+action
+      const r=await lab.mobile(path,desktopSharing({jobId:desktopId}))
+      assert.deepEqual(await r.json(),{path,body:{jobId:desktopId},secret:computerSecret,background:"1",forged:null})
+    }
+  } finally { release() }
+  await tick
+  assert.equal((await lab.status()).stopRequests,0)
+})
+
+test("native desktop lending discards an in-flight poll reply after withdrawal",async t=>{
+  const lab=await lendingFixture(t)
+  let start, release
+  const started=new Promise(resolve=>{start=resolve})
+  const pending=new Promise(resolve=>{release=resolve})
+  lab.onSharing=async()=>{start();await pending}
+  const poll=lab.mobile(pollPath,desktopSharing())
+  try {
+    await started
+    const r=await lab.owner("/api/auth/sessions/"+desktopId,{method:"DELETE",headers:{origin:bookmark}})
+    assert.equal(r.status,200)
+  } finally { release() }
+  assert.equal((await poll).status,403)
+  const before=lab.calls.length
+  assert.equal((await lab.mobile(pollPath,desktopSharing())).status,403)
+  assert.equal(lab.calls.length,before)
 })
 
 test("Devices keeps the HTTPS computer link and renders the native phone QR from the same offer",async t=>{
