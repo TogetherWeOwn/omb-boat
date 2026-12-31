@@ -141,7 +141,11 @@ protections. [Boat private-key handling](https://docs.boat.dev/cli-reference#boa
 
 ## First start and private bookmark
 
-Once the specific disposable run is approved, run from a private terminal.
+Use a private terminal for the approved disposable run. For a first
+personal deployment after the [release checks](#release-checks), use
+a new operator directory, config, Worker name and namespace. Verify
+the new owner address, bookmark and independent credentials before
+issuing bindings. Keep the rehearsal machines, data and secrets separate.
 
 ```sh
 op() { "$operator_bin" --state-dir "$operator_dir" --boat "$boat_cli" "$@"; }

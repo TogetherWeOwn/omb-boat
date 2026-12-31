@@ -211,6 +211,17 @@ still surfaced. A valid activation restarted normal reconciliation.
 All 53 Worker tests passed. A private dry run at 07:41:39 matched the
 tested JavaScript and Wasm byte for byte.
 
+The change merged at `3c79ae72`. Cloudflare reported the new version
+at 07:42:58.075. A second deployment query confirmed it served 100%
+of traffic using the same bindings. Generation 8 and the scheduled
+deadline were unchanged while the machine was off. An owner visit at
+07:43:22.977 opened one Boat period at 07:43:24.024. The new Worker
+confirmed the resume, reached an authenticated session and returned
+one bot in 6.938 seconds.
+At 07:53:40.695–07:53:48.802 Boat completed another unforced stop.
+The generation 9 export added 131,842 encrypted bytes. An isolated
+restore at 07:54:07 recovered 349 files and all three test records.
+
 ## Independent checks
 
 The [missing lockfile](https://github.com/TogetherWeOwn/omb-boat/actions/runs/52913455881/job/163816176295)
