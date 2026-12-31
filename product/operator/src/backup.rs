@@ -113,27 +113,38 @@ impl Edge<'_> {
             .context("Worker status did not confirm its pause state")
     }
 
+    pub fn require_active_machine(&self, id: &str) -> Result<()> {
+        let status = self.status()?;
+        ensure!(
+            status["paused"] == false && status["boatMachineId"] == id,
+            "Worker status did not confirm the same active sandbox"
+        );
+        Ok(())
+    }
+
     pub fn activation_status(&self, activation: &ActivationRequest) -> Result<ActivationStatus> {
         let status = self.status()?;
         if status["paused"] == true {
             return Ok(ActivationStatus::Paused);
         }
-
-        // The Worker exposes lastActivation only for its current committed and configured machine.
-        let matching_receipt =
-            serde_json::from_value::<ActivationRequest>(status["lastActivation"].clone())
-                .is_ok_and(|receipt| &receipt == activation);
-        if status["paused"] == false
-            && matching_receipt
-            && status["boatMachineId"] == activation.boat_machine_id
-            && status["generation"]
-                .as_u64()
-                .is_some_and(|generation| generation >= activation.generation)
-        {
+        if active_receipt(&status).as_ref() == Some(activation) {
             Ok(ActivationStatus::Committed)
         } else {
             Ok(ActivationStatus::Unconfirmed)
         }
+    }
+
+    pub fn require_same_machine_rollback(&self, id: &str, pause_id: &PauseId) -> Result<()> {
+        ensure!(
+            active_receipt(&self.status()?).is_some_and(|receipt| {
+                receipt.boat_machine_id == id
+                    && &receipt.pause_id == pause_id
+                    && receipt.generation > 0
+                    && private::hex_digest(&receipt.sha256)
+            }),
+            "Worker status did not confirm the same-machine rollback for the recorded pause"
+        );
+        Ok(())
     }
 
     pub fn activate(&self, activation: &ActivationRequest) -> Result<()> {
@@ -165,6 +176,17 @@ impl Edge<'_> {
         pin.validate()?;
         Ok(pin)
     }
+}
+
+fn active_receipt(status: &Value) -> Option<ActivationRequest> {
+    let receipt: ActivationRequest =
+        serde_json::from_value(status["lastActivation"].clone()).ok()?;
+    (status["paused"] == false
+        && status["boatMachineId"] == receipt.boat_machine_id
+        && status["generation"]
+            .as_u64()
+            .is_some_and(|generation| generation >= receipt.generation))
+    .then_some(receipt)
 }
 
 pub struct Vault<'a> {
