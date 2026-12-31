@@ -2,6 +2,7 @@ mod backup;
 mod boat;
 mod http;
 mod private;
+mod renewal;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -15,6 +16,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use boat::{ACTIONS, Boat, Hosting, Key, Sandbox, StartReply};
 use clap::{Parser, Subcommand};
+use renewal::{Renewal, RenewalAction, RenewalId, RenewalPhase};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -80,6 +82,11 @@ enum Action {
         /// Ask the installed Boat CLI to issue the scoped key with the owner's sign-in.
         #[arg(long)]
         issue_key: bool,
+    },
+    /// Renew the Worker credential in place on the current Home.
+    RenewKey {
+        #[command(subcommand)]
+        action: RenewalAction,
     },
     /// Ask the Worker to pause and drain lifecycle operations.
     Pause {
@@ -191,7 +198,11 @@ enum Phase {
 enum WorkerKey {
     Unissued,
     Issuing,
-    Issued { key: Key },
+    Issued {
+        key: Key,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renewal_id: Option<RenewalId>,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -249,6 +260,8 @@ struct Machine {
     resume_pending: bool,
     transfer: Option<Ipv4Addr>,
     worker_key: WorkerKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal: Option<Renewal>,
 }
 
 impl Machine {
@@ -268,6 +281,7 @@ impl Machine {
             resume_pending: false,
             transfer: None,
             worker_key: WorkerKey::Unissued,
+            renewal: None,
         })
     }
 
@@ -275,6 +289,17 @@ impl Machine {
         self.id
             .as_deref()
             .context("machine has no reconciled Boat ID")
+    }
+
+    fn key_name(&self) -> String {
+        if let WorkerKey::Issued {
+            renewal_id: Some(id),
+            ..
+        } = &self.worker_key
+        {
+            return id.key_name(&self.incarnation);
+        }
+        key_name(&self.incarnation)
     }
 }
 
@@ -356,9 +381,11 @@ impl Operator {
 
     fn retired_is_fenced(&self, retired: &Fence) -> Result<()> {
         ensure!(
-            self.boat
-                .key_id(&retired.id, &key_name(&retired.incarnation))?
-                .is_none(),
+            self.boat.worker_keys_absent(
+                &retired.id,
+                &key_name(&retired.incarnation),
+                self.state.version == 2
+            )?,
             "old Worker key reappeared"
         );
         let sandbox = self.lookup(&retired.incarnation, Some(&retired.id))?;
@@ -888,12 +915,19 @@ impl Operator {
             self.machine().phase == Phase::Ready,
             "verify Home readiness before issuing Worker bindings"
         );
+        ensure!(
+            self.machine()
+                .renewal
+                .as_ref()
+                .is_none_or(|renewal| renewal.phase != RenewalPhase::Committed),
+            "finish the confirmed Worker key renewal before exporting current bindings"
+        );
         self.check_fences()?;
         self.health(20)?;
         let machine = self.observed()?;
         ensure!(machine.running(), "Boat machine is no longer ready");
         self.boat.require_network(&machine.id)?;
-        let name = key_name(&self.machine().incarnation);
+        let name = self.machine().key_name();
         if let Some(file) = key_file {
             ensure!(
                 !matches!(self.machine().worker_key, WorkerKey::Issued { .. }),
@@ -902,7 +936,10 @@ impl Operator {
             let key = self
                 .boat
                 .import_key(&machine.id, &name, &private::read(file)?)?;
-            self.state.machine.worker_key = WorkerKey::Issued { key };
+            self.state.machine.worker_key = WorkerKey::Issued {
+                key,
+                renewal_id: None,
+            };
             self.save()?;
         } else if issue_key {
             ensure!(
@@ -917,7 +954,10 @@ impl Operator {
             self.save()?;
             let key = self.boat.create_key(&machine.id, &name)
                 .context("key creation requires a Boat owner sign-in; use the protected request and import the owner's response")?;
-            self.state.machine.worker_key = WorkerKey::Issued { key };
+            self.state.machine.worker_key = WorkerKey::Issued {
+                key,
+                renewal_id: None,
+            };
             self.save()?;
         }
         if !matches!(self.machine().worker_key, WorkerKey::Issued { .. }) {
@@ -932,7 +972,7 @@ impl Operator {
             )?;
             return Ok(false);
         }
-        let WorkerKey::Issued { key } = &self.machine().worker_key else {
+        let WorkerKey::Issued { key, renewal_id } = &self.machine().worker_key else {
             return Err(anyhow!(
                 "Boat key issuance is unresolved; preserve the private journal"
             ));
@@ -941,20 +981,31 @@ impl Operator {
             self.boat.key_id(&machine.id, &name)?.as_ref() == Some(&key.id),
             "Boat did not confirm the stored Worker key"
         );
+        private::write(
+            &self.bindings_path(renewal_id.as_ref()),
+            &self.worker_bindings(key)?,
+        )?;
+        Ok(true)
+    }
+
+    fn bindings_path(&self, renewal_id: Option<&RenewalId>) -> PathBuf {
+        let incarnation = &self.machine().incarnation;
+        let suffix = renewal_id.map_or_else(String::new, |id| format!("-{}", id.as_str()));
+        self.dir
+            .join(format!("bindings-{incarnation}{suffix}.json"))
+    }
+
+    fn worker_bindings(&self, key: &Key) -> Result<Value> {
         let home = &self.state.home;
         let host = self
             .machine()
             .host
             .as_ref()
             .context("private runtime port is missing")?;
-        private::write(
-            &self
-                .dir
-                .join(format!("bindings-{}.json", self.machine().incarnation)),
-            &json!({
+        Ok(json!({
                 "PUBLIC_ORIGIN": self.state.settings.public_origin,
                 "BOAT_ORIGIN": host.origin,
-                "BOAT_MACHINE_ID": machine.id,
+                "BOAT_MACHINE_ID": self.machine().id()?,
                 "BOAT_API_KEY": key.secret,
                 "BOAT_PORT_AUTH": host.port_auth,
                 "RUNTIME_TOKEN": self.machine().runtime_token,
@@ -963,9 +1014,7 @@ impl Operator {
                 "OMB_CLOUD_MACHINE_ID": home.id,
                 "OMB_CLOUD_BOOTSTRAP_SECRET": home.bootstrap,
                 "OWNER_EMAIL": self.state.settings.owner_email,
-            }),
-        )?;
-        Ok(true)
+        }))
     }
 
     fn pause(&mut self, refresh: bool) -> Result<()> {
@@ -1038,7 +1087,7 @@ impl Operator {
         );
         let retired_id = self.machine().id()?.to_owned();
         let incarnation = self.machine().incarnation.clone();
-        let WorkerKey::Issued { key } = &self.machine().worker_key else {
+        let WorkerKey::Issued { key, .. } = &self.machine().worker_key else {
             return Err(anyhow!("no issued Worker control key is recorded"));
         };
         let key_id = key.id.clone();
@@ -1077,22 +1126,19 @@ impl Operator {
         }
         self.state.machine.phase = Phase::Fencing;
         self.save()?;
-        let name = key_name(&incarnation);
-        private::write(
-            &self.dir.join("key-retirement.json"),
-            &json!({
-                "name": name,
-                "sandboxId": retired_id,
-                "keyId": key_id,
-            }),
-        )?;
-        self.boat
-            .revoke_key(&retired_id, &name, &key_id)
-            .context("revoke the old key through the Boat owner using the private retirement record, then rerun fence")?;
-        let WorkerKey::Issued { key } = &self.machine().worker_key else {
+        self.retire_candidate()?;
+        let WorkerKey::Issued { key, .. } = &self.machine().worker_key else {
             unreachable!();
         };
-        self.boat.verify_key_retired(&retired_id, key)?;
+        self.retire_key(&self.machine().key_name(), &key.id, Some(key))?;
+        ensure!(
+            self.boat.worker_keys_absent(
+                &retired_id,
+                &key_name(&incarnation),
+                self.state.version == 2
+            )?,
+            "another Worker key remains; reconcile with the Boat owner before fencing"
+        );
         if observed.as_ref().is_some_and(Sandbox::running) {
             let _ = self.boat.stop(&retired_id);
         }
@@ -1108,6 +1154,7 @@ impl Operator {
         )?;
         self.state.fenced.push(retired);
         self.state.machine.phase = Phase::Fenced;
+        self.state.machine.renewal = None;
         self.save()
     }
 
@@ -1160,16 +1207,13 @@ impl Operator {
         }
         if phase == Activation::Unrequested {
             let pause_id = self.state.maintenance.pause_id()?.clone();
-            let WorkerKey::Issued { key } = &self.machine().worker_key else {
+            let WorkerKey::Issued { key, .. } = &self.machine().worker_key else {
                 return Err(anyhow!(
                     "export and deploy the replacement's private bindings first"
                 ));
             };
             ensure!(
-                self.boat
-                    .key_id(&id, &key_name(&self.machine().incarnation))?
-                    .as_ref()
-                    == Some(&key.id),
+                self.boat.key_id(&id, &self.machine().key_name())?.as_ref() == Some(&key.id),
                 "replacement Worker key is unavailable"
             );
             ensure!(
@@ -1259,7 +1303,11 @@ fn run(cli: Cli) -> Result<()> {
     let path = cli.state_dir.join("state.json");
     let mut state = if path.try_exists()? {
         let state: State = private::read(&path)?;
-        ensure!(state.version == 1, "unsupported operator journal version");
+        ensure!(
+            matches!(state.version, 1 | 2),
+            "unsupported operator journal version"
+        );
+        state.machine.validate_renewal(state.version)?;
         Some(state)
     } else {
         None
@@ -1349,6 +1397,7 @@ fn run(cli: Cli) -> Result<()> {
             operator.pause(refresh)?;
             "Worker confirmed its control loop is paused."
         }
+        Action::RenewKey { action } => operator.renew_key(action)?,
         Action::Export { vault } => {
             let pin = operator.vault(&binary(&vault)?).export(&operator.edge())?;
             println!(
@@ -1381,6 +1430,7 @@ fn run(cli: Cli) -> Result<()> {
                     "phase": operator.machine().phase,
                     "replacement": operator.machine().restore.is_some(),
                     "retiredWriters": operator.state.fenced.len(),
+                    "keyRenewal": operator.machine().renewal.as_ref().map(|renewal| renewal.phase),
                 })
             );
             return Ok(());

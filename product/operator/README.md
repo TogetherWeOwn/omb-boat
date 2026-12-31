@@ -126,8 +126,64 @@ confirms the key cannot list account credentials. The
 binding file `bindings-<incarnation>.json` has mode 0600. Supply it only to
 the approved private Worker deployment. Keep the owner session and any
 account-wide credential on the control host. Track the scoped key's 30-day
-expiry before relying on unattended wake. This operator supports initial and
-replacement key issuance.
+expiry before relying on unattended wake.
+
+## Renew the Worker key on the same Home
+
+Schedule renewal before expiry so the previous key stays available for rollback.
+Renewal also works after the previous key expires. The Home can be running or
+asleep. Keep the same Worker, durable namespace, hostname, sandbox, and Home
+configuration. Use one operator and finish each owner CLI command and deployment
+before starting another renewal or invoking fencing.
+Use the official CLI's personal owner login for renewal and subsequent fencing.
+Its JSON key inventory must include Boat's session-only scope resources.
+
+1. Run `op renew-key prepare`. Read the owner-only `renewal-request.json`.
+   It contains a unique key name, the current sandbox ID, the existing set of
+   actions, the 30-day TTL, and the candidate bindings filename. Repeating
+   `prepare` returns the same request while it is pending.
+2. With the official Boat CLI signed in as the personal owner, clear any
+   `BOAT_API_KEY`, `BOAT_API_URL`, and `BOAT_ORG` overrides. Check the exact
+   requested name with `boat --org personal api-key list`. Issue the key once
+   using the protected create command above, with the renewal request's name,
+   sandbox ID, actions, and a fresh `issued_key_file`. If creation's outcome is
+   ambiguous, settle it with Boat before continuing. When a key exists but its
+   one-time secret was lost, run `op renew-key abort` to retire the exact
+   undeployed candidate, then prepare a fresh request.
+3. Run `op renew-key stage --key-file "$issued_key_file"`. The operator verifies
+   the exact sandbox, actions, expiry, and live key access. It saves the new
+   bindings in the separate file named by `bindingsFile`. Keep the old bindings
+   and the protected create response available through deployment and
+   retirement. If staging is interrupted, repeat it with the same response.
+4. Through the approved private deployment flow, deploy the candidate bindings
+   to the same Worker and namespace. Verify in the deployment system that the
+   exact revision populated from the candidate file serves all bookmark traffic
+   and handles alarms and cron. Test the private bookmark and normal Home
+   readiness. A Worker status response alone only identifies its sandbox. If
+   the deploy result is ambiguous, reconcile the active revision before
+   confirming deployment.
+5. Set `candidate_key_id` to `apiKey.id` in the protected create response. Run
+   `op renew-key commit --deployed-key-id "$candidate_key_id"`. This confirms
+   deployment of that exact candidate. The operator checks the persisted
+   candidate bindings, the key's live access, and the authenticated Worker's
+   active sandbox. It then records the confirmation before retiring the old
+   key. Retry the same commit after an interruption. If the owner needs to
+   revoke separately, use the exact ID in `key-retirement.json` with the
+   personal Boat owner CLI, then rerun the commit. The operator verifies the
+   old key is absent and Boat rejects its secret. After success, use the new
+   bindings file for later deployments.
+
+Before confirming a deployment, you can abort. If the candidate might be
+serving, restore the previous bindings through the private deployment flow and
+verify the active revision and bookmark first. Then run
+`op renew-key abort --current-deployment-confirmed`. The flag also applies when
+you have verified a staged candidate was never deployed. Without a staged
+candidate, `op renew-key abort` suffices after reconciling any outstanding create
+command. If the old key has expired and the candidate is serving, finish the
+renewal. Once the journal records the commit, retry retirement or use normal
+fencing. A completed rotation requires the current key for a compatible Worker
+code rollback. Use the upgraded operator with a journal that has begun renewal.
+[Boat scoped key creation and listing](https://docs.boat.dev/api-keys/create-and-list)
 
 ## Export and verify backups
 
@@ -153,16 +209,17 @@ generation.
 2. Run `op export --vault "$vault_bin"` against the paused Worker. The local
    head must match its final committed generation and SHA-256 digest.
 3. Run `op fence --vault "$vault_bin"`. The operator confirms pause,
-   verifies the final pin, retires the exact old scoped key, and requests a
-   normal Boat stop when the machine is still running. Re-run after Boat
-   reports a terminal stop and an available snapshot. A pending, failed, or
-   forced stop does not confirm the fence. Honor holds and keep other control
-   clients idle.
+   verifies the final pin, retires the exact old scoped key and any outstanding
+   renewal candidate, and requests a normal Boat stop when the machine is still
+   running. Re-run after Boat reports a terminal stop and an available snapshot.
+   A pending, failed, or forced stop does not confirm the fence. Honor holds
+   and keep other control clients idle.
 4. If the owner session must perform key revocation, read
-   `key-retirement.json`. Revoke that exact old key with
+   `key-retirement.json`. Revoke the exact key shown there with
    `boat api-key revoke ID` in the personal owner session or use the Boat
    API Keys page. Repeat `fence`. The operator reads back the result and
-   requires Boat to reject the retired secret.
+   requires Boat to reject each retired secret it recorded. Repeat for a second
+   key if a renewal was in progress.
 5. If Boat confirms permanent writer loss, place its evidence reference in
    an owner-only JSON file with `machineId`, `providerReference`, and
    `writerPermanentlyUnavailable: true`. Pass `--loss-proof FILE` to

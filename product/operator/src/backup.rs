@@ -113,6 +113,15 @@ impl Edge<'_> {
             .context("Worker status did not confirm its pause state")
     }
 
+    pub fn require_active_machine(&self, id: &str) -> Result<()> {
+        let status = self.status()?;
+        ensure!(
+            status["paused"] == false && status["boatMachineId"] == id,
+            "Worker status did not confirm the same active sandbox"
+        );
+        Ok(())
+    }
+
     pub fn activation_status(&self, activation: &ActivationRequest) -> Result<ActivationStatus> {
         let status = self.status()?;
         if status["paused"] == true {

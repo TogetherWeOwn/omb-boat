@@ -634,9 +634,22 @@ impl Boat {
         self.import_key(id, name, &reply)
     }
 
-    fn key_record(&self, id: &str, name: &str) -> Result<Option<Value>> {
+    fn key_list(&self, id: &str, owner_session: bool) -> Result<Value> {
         self.check_holds(id)?;
         let reply = self.json(&["api-key", "list"], "list scoped keys")?;
+        // Restricted keys return an empty inventory. Boat exposes the selector
+        // resources only to dashboard and CLI login sessions.
+        ensure!(
+            !owner_session
+                || (reply["catalog"]["scopeResources"]["sandboxes"].is_array()
+                    && reply["catalog"]["scopeResources"]["environments"].is_array()),
+            "Boat did not confirm a personal CLI login session for the key inventory"
+        );
+        Ok(reply)
+    }
+
+    fn key_record(&self, id: &str, name: &str, owner_session: bool) -> Result<Option<Value>> {
+        let reply = self.key_list(id, owner_session)?;
         let keys = array(&reply, "apiKeys")?;
         let mut found = keys.iter().filter(|key| key["name"] == name);
         let key = found.next().cloned();
@@ -650,25 +663,73 @@ impl Boat {
         Ok(key)
     }
 
+    pub fn worker_keys_absent(
+        &self,
+        id: &str,
+        base_name: &str,
+        owner_session: bool,
+    ) -> Result<bool> {
+        let reply = self.key_list(id, owner_session)?;
+        let prefix = format!("{base_name}-");
+        Ok(!array(&reply, "apiKeys")?.iter().any(|key| {
+            key["name"]
+                .as_str()
+                .is_some_and(|name| name == base_name || name.starts_with(&prefix))
+        }))
+    }
+
     pub fn key_id(&self, id: &str, name: &str) -> Result<Option<String>> {
         Ok(self
-            .key_record(id, name)?
+            .key_record(id, name, false)?
+            .map(|key| key["id"].as_str().unwrap_or_default().to_owned()))
+    }
+
+    pub fn renewal_key_id(&self, id: &str, name: &str) -> Result<Option<String>> {
+        Ok(self
+            .key_record(id, name, true)?
             .map(|key| key["id"].as_str().unwrap_or_default().to_owned()))
     }
 
     pub fn import_key(&self, id: &str, name: &str, reply: &Value) -> Result<Key> {
-        let key_id = matching_key(&reply["apiKey"], name, id)?;
-        let secret = reply["secret"]
-            .as_str()
-            .context("Boat did not return the Worker key")?;
+        let key = Key::from_reply(id, name, reply)?;
+        let record = self
+            .key_record(id, name, false)?
+            .context("Boat did not list the scoped Worker key")?;
+        self.verify_key(id, &key, &record)?;
+        Ok(key)
+    }
+
+    pub fn verify_renewal_key(&self, id: &str, name: &str, key: &Key) -> Result<()> {
+        let record = self
+            .key_record(id, name, true)?
+            .context("Boat did not list the renewal key")?;
+        let timestamp = |value: &Value| {
+            value
+                .as_str()
+                .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        };
+        let created = timestamp(&record["createdAt"])
+            .context("Boat renewal key creation time is missing or invalid")?;
+        let expires = timestamp(&record["expiresAt"])
+            .context("Boat renewal key must have a finite expiry")?;
+        ensure!(
+            expires > OffsetDateTime::now_utc()
+                && expires > created
+                && expires - created <= time::Duration::days(30)
+                && record["scope"]
+                    .get("expiresAt")
+                    .is_none_or(|value| timestamp(value) == Some(expires)),
+            "Boat renewal key must be active and scoped to at most 30 days"
+        );
+        self.verify_key(id, key, &record)
+    }
+
+    fn verify_key(&self, id: &str, key: &Key, record: &Value) -> Result<()> {
+        let secret = &key.secret;
         ensure!(
             secret.starts_with("boat_") && credential(secret),
             "invalid Worker key format"
         );
-
-        let record = self
-            .key_record(id, name)?
-            .context("Boat did not list the scoped Worker key")?;
         let prefix = record["keyPrefix"]
             .as_str()
             .context("Boat key prefix is missing")?;
@@ -676,7 +737,7 @@ impl Boat {
             .as_str()
             .context("Boat key suffix is missing")?;
         ensure!(
-            record["id"] == key_id
+            record["id"] == key.id
                 && !prefix.is_empty()
                 && last_four.len() == 4
                 && secret.starts_with(prefix)
@@ -701,10 +762,7 @@ impl Boat {
             access["ok"] == true && access["apiKeys"].as_array().is_some_and(Vec::is_empty),
             "Worker credential can see account-level key records"
         );
-        Ok(Key {
-            id: key_id.to_owned(),
-            secret: secret.to_owned(),
-        })
+        Ok(())
     }
 
     fn key_probe(&self, id: &str, secret: &str) -> Result<(u16, Value)> {
@@ -725,8 +783,11 @@ impl Boat {
 
     pub fn verify_key_retired(&self, id: &str, key: &Key) -> Result<()> {
         let (status, reply) = self.key_probe(id, &key.secret)?;
+        let expired = reply["error"] == "api_key_expired"
+            || (reply["code"] == "api_key_expired" && reply["error"]["code"] == "api_key_expired");
         ensure!(
-            status == 401 && reply["ok"] == false,
+            (status == 401 && reply["ok"] == false)
+                || (status == 403 && reply["ok"] != true && expired),
             "Boat did not reject authentication with the retired Worker key"
         );
         Ok(())
@@ -748,6 +809,22 @@ impl Boat {
             "old Boat control key is still present"
         );
         Ok(())
+    }
+}
+
+impl Key {
+    pub fn from_reply(id: &str, name: &str, reply: &Value) -> Result<Self> {
+        ensure!(
+            reply.get("ok").is_none_or(|ok| ok == true),
+            "Boat key creation was refused"
+        );
+        Ok(Self {
+            id: matching_key(&reply["apiKey"], name, id)?.to_owned(),
+            secret: reply["secret"]
+                .as_str()
+                .context("Boat did not return the Worker key")?
+                .to_owned(),
+        })
     }
 }
 
