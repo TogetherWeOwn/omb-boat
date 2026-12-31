@@ -22,7 +22,7 @@ const EFFECT_GRACE: u64 = 30_000;
 
 pub trait Environment: Web {
     fn guard(&self) -> Result<()>;
-    fn budget(&self, starts: u64, hours: f64) -> Result<()>;
+    fn budget(&self, seconds: u32) -> Result<()>;
     fn machine(&self) -> Result<Machine>;
     fn periods(&self, since: u64, through: u64) -> Result<Vec<Period>>;
     fn now(&self) -> Result<u64>;
@@ -64,8 +64,8 @@ impl Environment for Live<'_> {
     fn guard(&self) -> Result<()> {
         self.boat().guard()
     }
-    fn budget(&self, starts: u64, hours: f64) -> Result<()> {
-        self.boat().budget(starts, hours)
+    fn budget(&self, seconds: u32) -> Result<()> {
+        self.boat().budget(seconds)
     }
     fn machine(&self) -> Result<Machine> {
         self.boat().machine()
@@ -92,7 +92,7 @@ impl Environment for Live<'_> {
 struct Checkpoint {
     origin: String,
     owner: String,
-    machine: String,
+    machine: MachineIdentity,
     routine: Routine,
     routine_id: String,
     effect_at: u64,
@@ -102,8 +102,27 @@ struct Checkpoint {
 
 #[derive(Deserialize, Serialize)]
 struct RecoveryIntent {
-    machine: String,
+    machine: MachineIdentity,
     routine: Routine,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct MachineIdentity {
+    id: String,
+    incarnation: String,
+    project: String,
+    task: String,
+}
+
+impl From<&Config> for MachineIdentity {
+    fn from(config: &Config) -> Self {
+        Self {
+            id: config.boat_machine_id.clone(),
+            incarnation: config.boat_incarnation_label.clone(),
+            project: config.boat_project_label.clone(),
+            task: config.boat_task_label.clone(),
+        }
+    }
 }
 
 fn wait<T>(
@@ -172,7 +191,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
     }
     let app = Bookmark { config, web: io };
     io.guard()?;
-    io.budget(2, 1.0)?;
+    io.budget(3600)?;
     let initial = app.status()?;
     if initial.wake_at.is_some() || io.machine()? != Machine::Off {
         return Err("cold exercise requires a stopped synthetic target with no pending alarm");
@@ -206,7 +225,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         return Err("Boat cold wake does not match the two cold visits");
     }
 
-    io.budget(1, 0.5)?;
+    io.budget(1800)?;
     let bot_id = app.default_bot(&first)?;
     if !app.routines(&first)?.is_empty() {
         return Err("the synthetic Home already has routines");
@@ -344,7 +363,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         &Checkpoint {
             origin: config.public_origin.clone(),
             owner: config.owner_email.clone(),
-            machine: config.boat_machine_id.clone(),
+            machine: MachineIdentity::from(config),
             routine,
             routine_id,
             effect_at,
@@ -393,21 +412,27 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
     let original: Checkpoint = state
         .read("exercise.completed")?
         .ok_or("a completed exercise receipt is required before recovery")?;
+    let replacement = MachineIdentity::from(config);
     if original.origin != config.public_origin
         || original.owner != config.owner_email
-        || original.machine == config.boat_machine_id
+        || original.machine.project != replacement.project
+        || original.machine.task != replacement.task
+        || original.machine.id == replacement.id
+        || original.machine.incarnation == replacement.incarnation
     {
-        return Err("recovery requires the same bookmark and owner on a different Boat sandbox");
+        return Err(
+            "recovery requires the same bookmark, owner and deployment labels on a new Boat incarnation",
+        );
     }
     let resumed: Option<RecoveryIntent> = state.read("recovery.intent")?;
     if resumed
         .as_ref()
-        .is_some_and(|intent| intent.machine != config.boat_machine_id)
+        .is_some_and(|intent| intent.machine != replacement)
     {
         return Err("an interrupted recovery write belongs to a different replacement");
     }
     io.guard()?;
-    io.budget(1, 0.25)?;
+    io.budget(900)?;
     let app = Bookmark { config, web: io };
     let status = app.status()?;
     let pin = app.pin()?;
@@ -446,7 +471,7 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
 
     let bot_id = app.default_bot(&session)?;
     let intent = RecoveryIntent {
-        machine: config.boat_machine_id.clone(),
+        machine: replacement,
         routine: Routine {
             name: format!("{}-replacement", original.routine.name),
             bot_id,

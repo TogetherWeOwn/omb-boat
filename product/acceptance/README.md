@@ -35,7 +35,8 @@ parent directories on operator storage independent of Boat and outside Git.
 | `ownerKey`, `exportKey` | The edge login key and the separate private export key |
 | `boatCli` | Absolute path to the verified official Boat executable |
 | `boatMachineId` | Exact dedicated Boat sandbox ID |
-| `boatProjectLabel`, `boatTaskLabel` | Exact values of the sandbox's `project` and `task` labels |
+| `boatProjectLabel`, `boatTaskLabel` | Exact values of the sandbox's `project` and `task` labels. The operator uses `omb-boat` and `personal-home` |
+| `boatIncarnationLabel` | The operator-assigned UUID from the exact sandbox's `omb-incarnation` label |
 | `boatHoldFile` | The absolute path to the operator host's Boat hold list. On the shared host this is `~/.local/state/boat-clean/keep` with the home directory expanded |
 | `boatReadKey` | A scoped, read-only key for the exact Boat sandbox |
 
@@ -47,20 +48,26 @@ Use an empty state directory for each exercise. Allow about 55 minutes.
 product/acceptance/target/release/omb-acceptance exercise /private/drill.json /private/drill-state --confirm-owned-synthetic
 ```
 
-The drill checks ownership, labels, holds, included duration, included starts,
-and zero next-start cost before visiting the bookmark. The export-key-only
-status must identify the exact active `boatMachineId`. The drill verifies
-anonymous admission while the sandbox is off. Two concurrent login clients each load
-the bookmark and read their own stock Home owner session.
+The three Boat labels must resolve to exactly one owned personal sandbox.
+The Boat info reply must confirm the same ID and labels. The export-key-only
+status must identify the exact active `boatMachineId`. Before visiting the
+bookmark, the drill checks holds and an included-capacity quote. The quote
+must allow a zero-dollar start, with paid continuation disabled, three
+included starts per rolling window, and at least 35 minutes left in the
+current billing period. The first exercise preflight requires an hour of
+headroom. The quote is observational. The edge still checks capacity before
+each resume. The drill verifies anonymous admission while the sandbox is off.
+Two concurrent login clients each load the bookmark and read their own stock
+Home owner session.
 
 The drill saves a once-only native routine due 28 minutes after creation. Its script
 returns a unique state value. The drill watches the exact Boat sandbox and the
 read-only edge status through sleep and alarm wake. The armed alarm must match
 the routine's deadline minus the edge's seven-minute wake lead. The drill reads
 the app after the due time and after Boat reports the sandbox ready. The
-routine's persisted run timestamp must fall before that first app read. The routine must record one quiet execution and
-disable itself. The drill waits for the next stop and saves the committed
-backup pin. Each wake must appear once in the Boat ledger and the edge counters.
+routine's persisted run timestamp must fall before that first app read. The
+routine must record one quiet execution and disable itself. The drill waits
+for the next stop and saves the committed backup pin. Each wake must appear once in the Boat ledger and the edge counters.
 For each stop, the ledger must identify the completed normal provider stop.
 
 On success the output begins `PASS exercise`. The private checkpoint contains
@@ -74,8 +81,13 @@ This avoids repeating a routine write that may already have reached the app.
 Give the accepted pin to the operator through the private handoff. The
 operator independently exports and verifies that pin, fences the original,
 restores a clean replacement, and activates it at the same origin. Use a new
-protected config with the replacement's exact Boat ID, labels, read-only
-key, and rotated edge keys. Keep the original state directory.
+protected config with the replacement's exact Boat ID, its new
+`boatIncarnationLabel`, and its scoped read-only key. Keep the project and task
+labels, owner and export credentials, and original state directory. The retired
+sandbox can keep its own incarnation label and remain on Boat.
+
+Configurations and exercise receipts created before incarnation tracking
+need a fresh exercise on an empty state directory for this version.
 
 ```sh
 product/acceptance/target/release/omb-acceptance recovery /private/replacement.json /private/drill-state --confirm-owned-synthetic

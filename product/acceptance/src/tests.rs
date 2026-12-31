@@ -20,6 +20,8 @@ const EPOCH: u64 = 1_800_000_000_000;
 const MINUTE: u64 = 60_000;
 const BOOKMARK: &str = "https://home.example.test";
 const OWNER: &str = "owner@example.test";
+const PRIMARY_INCARNATION: &str = "11111111-1111-4111-8111-111111111111";
+const REPLACEMENT_INCARNATION: &str = "22222222-2222-4222-8222-222222222222";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -31,6 +33,7 @@ enum Fault {
     BadCookie,
     DuplicateEdgeResume,
     WrongMachine,
+    WrongReplacementMachine,
     MissingProviderResume,
     DuplicateProviderResume,
     NoScheduledWake,
@@ -109,7 +112,7 @@ impl Fixtures {
 
     fn status(&self, home: &Home, now: u64) -> Value {
         if home.replacement {
-            return json!({"resumeRequests":0,"resumeAccepted":0,"stopRequests":0,"wakeAt":null,"generation":2,"paused":false,"boatMachineId":"bx_abcdefgh"});
+            return json!({"resumeRequests":0,"resumeAccepted":0,"stopRequests":0,"wakeAt":null,"generation":2,"paused":false,"boatMachineId":if self.fault == Fault::WrongReplacementMachine { "bx_23456789" } else { "bx_abcdefgh" }});
         }
         let mut resume = u64::from(home.cold_start.is_some());
         let mut stop = 0;
@@ -354,7 +357,7 @@ impl Environment for Fixtures {
     fn guard(&self) -> Result<()> {
         Ok(())
     }
-    fn budget(&self, _: u64, _: f64) -> Result<()> {
+    fn budget(&self, _: u32) -> Result<()> {
         Ok(())
     }
     fn machine(&self) -> Result<Machine> {
@@ -441,6 +444,11 @@ impl Temp {
                 "ownerKey":"o".repeat(43),"exportKey":"e".repeat(43),
                 "boatCli":"/private/boat", "boatMachineId":machine,
                 "boatProjectLabel":"fixture","boatTaskLabel":"synthetic",
+                "boatIncarnationLabel": if machine == "bx_23456789" {
+                    PRIMARY_INCARNATION
+                } else {
+                    REPLACEMENT_INCARNATION
+                },
                 "boatHoldFile":"/private/keep", "boatReadKey":"boat_fixture",
             })
             .to_string(),
@@ -461,13 +469,26 @@ impl Drop for Temp {
 fn exercises_and_recovers_the_same_bookmark() {
     let dir = Temp::new();
     let state = State::open(&dir.0).unwrap();
-    let io = Fixtures::new(Fault::None);
+    let mut io = Fixtures::new(Fault::None);
     let primary = dir.config("bx_23456789");
     let replacement = dir.config("bx_abcdefgh");
     assert_eq!(exercise(&io, &primary, &state), Ok(()));
     assert_eq!(io.inner.lock().unwrap().posts, 1);
     assert!(recovery(&io, &primary, &state).is_err());
     io.replacement();
+    io.fault = Fault::WrongReplacementMachine;
+    assert_eq!(
+        recovery(&io, &replacement, &state),
+        Err("edge status did not bind the exact dedicated Boat sandbox"),
+    );
+    io.fault = Fault::None;
+    let mut reused = dir.config("bx_abcdefgh");
+    reused.boat_incarnation_label = PRIMARY_INCARNATION.into();
+    assert!(recovery(&io, &reused, &state).is_err());
+    reused.boat_incarnation_label = REPLACEMENT_INCARNATION.into();
+    reused.boat_task_label = "other-task".into();
+    assert!(recovery(&io, &reused, &state).is_err());
+    assert_eq!(io.inner.lock().unwrap().login_posts, 2);
     assert_eq!(recovery(&io, &replacement, &state), Ok(()));
     assert_eq!(recovery(&io, &replacement, &state), Ok(()));
     assert_eq!(io.inner.lock().unwrap().posts, 2);
@@ -593,6 +614,13 @@ fn recovery_reconciles_a_lost_reply_without_resending_and_rejects_missing_write(
         io.replacement();
         io.fault = fault;
         assert!(recovery(&io, &replacement, &state).is_err());
+        let mut relabeled = dir.config("bx_abcdefgh");
+        relabeled.boat_incarnation_label = "33333333-3333-4333-8333-333333333333".into();
+        assert_eq!(
+            recovery(&io, &relabeled, &state),
+            Err("an interrupted recovery write belongs to a different replacement"),
+        );
+
         assert_eq!(recovery(&io, &replacement, &state).is_ok(), expected);
         assert_eq!(io.inner.lock().unwrap().posts, 2);
         assert_eq!(dir.0.join("recovery.completed").exists(), expected);
@@ -614,4 +642,208 @@ fn protected_files_reject_permission_errors_symlinks_and_reentry() {
     state.record("reserved", &true).unwrap();
     assert!(state.record("reserved", &false).is_err());
     assert_eq!(state.read::<bool>("reserved"), Ok(Some(true)));
+}
+
+#[test]
+fn boat_lookup_distinguishes_the_replacement_from_the_retired_writer() {
+    let dir = Temp::new();
+    let mut config = dir.config("bx_abcdefgh");
+    config.boat_cli = dir.0.join("boat");
+    config.boat_hold_file = dir.0.join("keep");
+    fs::write(
+        &config.boat_cli,
+        r#"#!/bin/sh
+case " $* " in
+    *" list --all --label project=fixture --label task=synthetic --label omb-incarnation=22222222-2222-4222-8222-222222222222 "*)
+        printf '%s\n' '{"ok":true,"sandboxes":[{"id":"bx_abcdefgh","access":"owner","team":null,"labels":{"project":"fixture","task":"synthetic","omb-incarnation":"22222222-2222-4222-8222-222222222222"}}]}'
+        ;;
+    *" list --all --label project=fixture --label task=synthetic "*)
+        printf '%s\n' '{"ok":true,"sandboxes":[{"id":"bx_23456789","access":"owner","team":null,"labels":{"project":"fixture","task":"synthetic","omb-incarnation":"11111111-1111-4111-8111-111111111111"}},{"id":"bx_abcdefgh","access":"owner","team":null,"labels":{"project":"fixture","task":"synthetic","omb-incarnation":"22222222-2222-4222-8222-222222222222"}}]}'
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&config.boat_cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let http = crate::app::Http::new();
+    let boat = crate::boat::Boat {
+        config: &config,
+        http: &http,
+    };
+    assert_eq!(boat.guard(), Ok(()));
+}
+
+#[test]
+fn boat_refuses_ambiguous_unowned_held_and_mismatched_incarnations() {
+    let dir = Temp::new();
+    let mut config = dir.config("bx_abcdefgh");
+    config.boat_cli = dir.0.join("boat");
+    config.boat_hold_file = dir.0.join("keep");
+    fs::write(
+        &config.boat_cli,
+        r#"#!/bin/sh
+case " $* " in
+    *" list --all --label project=fixture --label task=synthetic --label omb-incarnation=22222222-2222-4222-8222-222222222222 "*)
+        cat "$0.list"
+        ;;
+    *" info bx_abcdefgh "*) cat "$0.info" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&config.boat_cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let http = crate::app::Http::new();
+    let boat = crate::boat::Boat {
+        config: &config,
+        http: &http,
+    };
+    let sandbox = json!({
+        "id":"bx_abcdefgh", "access":"owner", "team":null, "state":"ready",
+        "labels":{"project":"fixture", "task":"synthetic", "omb-incarnation":REPLACEMENT_INCARNATION},
+    });
+    let list_path = dir.0.join("boat.list");
+    let info_path = dir.0.join("boat.info");
+    fs::write(&info_path, json!({"ok":true,"sandbox":sandbox}).to_string()).unwrap();
+    assert_eq!(boat.machine(), Ok(Machine::Ready));
+
+    for list in [json!({"ok":true,"sandboxes":[sandbox]}), json!([sandbox])] {
+        fs::write(&list_path, list.to_string()).unwrap();
+        assert_eq!(boat.guard(), Ok(()));
+    }
+    for list in [
+        json!({"ok":false,"sandboxes":[sandbox]}),
+        json!({"ok":true,"sandboxes":[]}),
+        json!({"ok":true,"sandboxes":[sandbox,sandbox]}),
+    ] {
+        fs::write(&list_path, list.to_string()).unwrap();
+        assert!(boat.guard().is_err());
+    }
+    for (path, value) in [
+        ("/id", json!("bx_23456789")),
+        ("/access", json!("view")),
+        ("/access", Value::Null),
+        ("/team", json!({})),
+        ("/labels/project", json!("other-project")),
+        ("/labels/task", json!("other-task")),
+        ("/labels/omb-incarnation", json!(PRIMARY_INCARNATION)),
+        ("/labels/omb-incarnation", Value::Null),
+    ] {
+        let mut unrelated = sandbox.clone();
+        *unrelated.pointer_mut(path).unwrap() = value;
+        fs::write(&list_path, json!({"sandboxes":[unrelated]}).to_string()).unwrap();
+        fs::write(&info_path, unrelated.to_string()).unwrap();
+        let error = "Boat did not confirm the exact owned personal sandbox and incarnation labels";
+        assert_eq!(boat.guard(), Err(error), "{path}");
+        assert_eq!(boat.machine(), Err(error), "{path}");
+    }
+
+    fs::write(&list_path, json!([sandbox]).to_string()).unwrap();
+    fs::write(&info_path, sandbox.to_string()).unwrap();
+    fs::write(&config.boat_hold_file, "bx_23456789\n").unwrap();
+    assert_eq!(boat.guard(), Ok(()));
+    assert_eq!(boat.machine(), Ok(Machine::Ready));
+    fs::write(&config.boat_hold_file, "bx_abcdefgh\n").unwrap();
+    assert_eq!(
+        boat.guard(),
+        Err("a Boat hold covers the dedicated sandbox")
+    );
+    assert_eq!(
+        boat.machine(),
+        Err("a Boat hold covers the dedicated sandbox")
+    );
+}
+
+#[test]
+fn config_requires_the_operators_exact_incarnation_label() {
+    let dir = Temp::new();
+    let _ = dir.config("bx_23456789");
+    let file = dir.0.join("config.json");
+    let original: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for invalid in [
+        Value::Null,
+        json!("11111111-1111-5111-8111-111111111111"),
+        json!("tag;unrelated"),
+    ] {
+        let mut config = original.clone();
+        config["boatIncarnationLabel"] = invalid;
+        fs::write(&file, config.to_string()).unwrap();
+        assert!(Config::load(&file).is_err());
+    }
+    let mut without = original;
+    without
+        .as_object_mut()
+        .unwrap()
+        .remove("boatIncarnationLabel");
+    fs::write(&file, without.to_string()).unwrap();
+    assert!(Config::load(&file).is_err());
+}
+
+pub(crate) fn personal_limits() -> Value {
+    json!({
+        "canStart":true, "nextStartDollars":0, "activeSandboxes":0, "maxActiveSandboxes":5,
+        "keepGoing":{"enabled":false,"mode":"wallet"}, "wallet":{"balanceDollars":12.5},
+        "subscriptionRemainingSeconds":7200,
+        "planIncluded":{"vmHours":10,"vmHoursRemaining":2,"periodEnd":"2099-12-31T23:59:59Z"},
+        "starts":{"unlimited":false, "minute":{"limit":5,"used":2,"remaining":3},
+            "hour":{"limit":50,"used":40,"remaining":10},"day":{"limit":100,"used":97,"remaining":3}},
+        "machineTypes":[{"type":"default","available":true}]
+    })
+}
+
+#[test]
+fn boat_preflight_requires_the_personal_included_quote() {
+    let dir = Temp::new();
+    let mut config = dir.config("bx_abcdefgh");
+    config.boat_cli = dir.0.join("boat");
+    config.boat_hold_file = dir.0.join("keep");
+    fs::write(
+        &config.boat_cli,
+        r#"#!/bin/sh
+case " $* " in
+    *" info bx_abcdefgh "*)
+        printf '%s\n' '{"ok":true,"sandbox":{"id":"bx_abcdefgh","access":"owner","team":null,"billingMultiplier":1,"labels":{"project":"fixture","task":"synthetic","omb-incarnation":"22222222-2222-4222-8222-222222222222"}}}'
+        ;;
+    *" limits --all "*) cat "$0.limits" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&config.boat_cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let http = crate::app::Http::new();
+    let boat = crate::boat::Boat {
+        config: &config,
+        http: &http,
+    };
+    let path = dir.0.join("boat.limits");
+    let good = personal_limits();
+    fs::write(&path, good.to_string()).unwrap();
+    assert_eq!(boat.budget(3600), Ok(()));
+    for (field, bad) in [
+        ("/starts/day", json!({"limit":100,"used":98,"remaining":2})),
+        ("/planIncluded/periodEnd", json!("2000-01-01T00:00:00Z")),
+        ("/keepGoing/enabled", json!(true)),
+        ("/keepGoing", Value::Null),
+        ("/keepGoing/mode", json!("invoice")),
+        ("/activeSandboxes", json!(5)),
+        ("/subscriptionRemainingSeconds", json!(3599)),
+        ("/planIncluded/vmHoursRemaining", json!(0.9)),
+        ("/wallet/balanceDollars", json!(-1)),
+        ("/machineTypes/0/available", json!(false)),
+        ("/nextStartDollars", json!(0.01)),
+        ("/starts/hour", json!({"limit":50,"used":48,"remaining":3})),
+    ] {
+        let mut denied = good.clone();
+        *denied.pointer_mut(field).unwrap() = bad;
+        fs::write(&path, denied.to_string()).unwrap();
+        assert!(boat.budget(3600).is_err(), "{field}");
+    }
+    let mut denied = good;
+    for status in [json!(false), Value::Null, json!("true")] {
+        denied["ok"] = status;
+        fs::write(&path, denied.to_string()).unwrap();
+        assert!(boat.budget(3600).is_err());
+    }
 }

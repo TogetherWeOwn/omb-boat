@@ -1,15 +1,20 @@
 use crate::{Result, app::Http, local::Config};
 use rustix::fs::OFlags;
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     fs::OpenOptions,
     io::Read,
     os::unix::fs::OpenOptionsExt,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const MAX_JSON: usize = 512 * 1024;
+const MIN_INCLUDED_SECONDS: u32 = 35 * 60;
+const MIN_INCLUDED_STARTS: u64 = 3;
+const MAX_QUOTE_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Machine {
@@ -21,14 +26,6 @@ pub enum Machine {
 pub struct Boat<'a> {
     pub config: &'a Config,
     pub http: &'a Http,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Sandbox {
-    id: String,
-    access: Option<String>,
-    labels: std::collections::BTreeMap<String, String>,
 }
 
 impl Boat<'_> {
@@ -59,34 +56,37 @@ impl Boat<'_> {
         if !status.success() || reply.is_err() || bytes.len() > MAX_JSON {
             return Err("official Boat read-only command failed or exceeded its limit");
         }
-        serde_json::from_slice(&bytes).map_err(|_| "unrecognized Boat CLI JSON")
+        let reply: Value =
+            serde_json::from_slice(&bytes).map_err(|_| "unrecognized Boat CLI JSON")?;
+        if reply.get("ok").is_some_and(|ok| ok != true) {
+            return Err("official Boat read-only command was refused");
+        }
+        Ok(reply)
     }
 
     pub fn guard(&self) -> Result<()> {
         self.check_hold()?;
         let project = format!("project={}", self.config.boat_project_label);
         let task = format!("task={}", self.config.boat_task_label);
-        let value = self.command(&["list", "--all", "--label", &project, "--label", &task])?;
-        let sandboxes: Vec<Sandbox> = serde_json::from_value(if value.is_array() {
-            value
-        } else {
-            value["sandboxes"].clone()
-        })
-        .map_err(|_| "unrecognized labeled Boat sandbox list")?;
-        let [sandbox] = sandboxes.as_slice() else {
-            return Err("the labels did not resolve to exactly one dedicated Boat sandbox");
+        let incarnation = format!("omb-incarnation={}", self.config.boat_incarnation_label);
+        let reply = self.command(&[
+            "list",
+            "--all",
+            "--label",
+            &project,
+            "--label",
+            &task,
+            "--label",
+            &incarnation,
+        ])?;
+        let rows = reply
+            .as_array()
+            .or_else(|| reply["sandboxes"].as_array())
+            .ok_or("unrecognized labeled Boat sandbox list")?;
+        let [sandbox] = rows.as_slice() else {
+            return Err("the labels did not resolve to exactly one dedicated Boat incarnation");
         };
-        if sandbox.id != self.config.boat_machine_id
-            || sandbox
-                .access
-                .as_deref()
-                .is_some_and(|access| access != "owner")
-            || sandbox.labels.get("project") != Some(&self.config.boat_project_label)
-            || sandbox.labels.get("task") != Some(&self.config.boat_task_label)
-        {
-            return Err("the labeled Boat sandbox does not match the owned synthetic target");
-        }
-        Ok(())
+        confirm_target(sandbox, self.config)
     }
 
     fn check_hold(&self) -> Result<()> {
@@ -126,13 +126,7 @@ impl Boat<'_> {
         } else {
             &value
         };
-        if sandbox["id"] != self.config.boat_machine_id
-            || sandbox["access"] != "owner"
-            || sandbox["labels"]["project"] != self.config.boat_project_label
-            || sandbox["labels"]["task"] != self.config.boat_task_label
-        {
-            return Err("Boat info did not confirm owned machine identity and labels");
-        }
+        confirm_target(sandbox, self.config)?;
         Ok(sandbox.clone())
     }
 
@@ -140,25 +134,24 @@ impl Boat<'_> {
         classify_machine(&self.info()?)
     }
 
-    pub fn budget(&self, starts: u64, hours: f64) -> Result<()> {
+    pub fn budget(&self, seconds: u32) -> Result<()> {
         let info = self.info()?;
         let multiplier = info["billingMultiplier"]
             .as_f64()
             .filter(|n| *n > 0.0)
             .ok_or("Boat did not report the machine time multiplier")?;
+        let requested = Instant::now();
         let limits = self.command(&["limits", "--all"])?;
-        if limits["canStart"] != true
-            || limits["nextStartDollars"].as_f64() != Some(0.0)
-            || !limits["planIncluded"]["vmHoursRemaining"]
-                .as_f64()
-                .is_some_and(|remaining| remaining >= hours * multiplier)
-            || !["minute", "hour", "day"].iter().all(|window| {
-                limits["starts"][window]["remaining"]
-                    .as_u64()
-                    .is_some_and(|left| left >= starts)
-            })
-        {
-            return Err("Boat cannot confirm enough included time and free starts");
+        if !included_quote(
+            &limits,
+            OffsetDateTime::now_utc(),
+            requested.elapsed(),
+            seconds,
+            multiplier,
+        ) {
+            return Err(
+                "Boat cannot confirm a fresh zero-dollar personal quote with three included starts per rolling window and enough current-period runtime",
+            );
         }
         Ok(())
     }
@@ -197,6 +190,90 @@ impl Boat<'_> {
             None,
         )
     }
+}
+
+fn included_quote(
+    limits: &Value,
+    now: OffsetDateTime,
+    quote_age: Duration,
+    seconds: u32,
+    multiplier: f64,
+) -> bool {
+    let seconds = seconds.max(MIN_INCLUDED_SECONDS);
+    let plan = &limits["planIncluded"];
+    let allowance = plan["vmHours"].as_f64();
+    let period_end = plan["periodEnd"]
+        .as_str()
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
+    let slots = limits["activeSandboxes"]
+        .as_u64()
+        .zip(limits["maxActiveSandboxes"].as_u64());
+    let mut defaults = limits["machineTypes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|machine| machine["type"] == "default");
+    let available = defaults
+        .next()
+        .is_some_and(|machine| machine["available"] == true && machine["reason"].is_null())
+        && defaults.next().is_none();
+
+    quote_age <= MAX_QUOTE_AGE
+        && limits["canStart"] == true
+        && ["teamId", "teamRole", "team", "nextSeat", "startWindowFull"]
+            .iter()
+            .all(|field| limits[*field].is_null())
+        && (limits["linearSeats"].is_null() || limits["linearSeats"].as_u64() == Some(0))
+        && limits["nextStartDollars"].as_f64() == Some(0.0)
+        && limits["keepGoing"]["enabled"] == false
+        && matches!(
+            limits["keepGoing"]["mode"].as_str(),
+            Some("fail" | "wallet")
+        )
+        && limits["wallet"]["balanceDollars"]
+            .as_f64()
+            .is_some_and(|balance| balance >= 0.0)
+        && slots.is_some_and(|(active, maximum)| active < maximum)
+        && plan["vmHoursRemaining"].as_f64().is_some_and(|remaining| {
+            remaining * 3600.0 >= f64::from(seconds) * multiplier
+                && allowance.is_some_and(|total| remaining <= total)
+        })
+        && limits["subscriptionRemainingSeconds"]
+            .as_u64()
+            .is_some_and(|remaining| remaining >= u64::from(seconds))
+        && period_end.is_some_and(|end| end > now + time::Duration::seconds(i64::from(seconds)))
+        && limits["starts"]["unlimited"] == false
+        && ["minute", "hour", "day"]
+            .iter()
+            .all(|window| included_window(&limits["starts"][window]))
+        && available
+}
+
+fn included_window(window: &Value) -> bool {
+    let (Some(limit), Some(used), Some(remaining)) = (
+        window["limit"].as_u64(),
+        window["used"].as_u64(),
+        window["remaining"].as_u64(),
+    ) else {
+        return false;
+    };
+    remaining >= MIN_INCLUDED_STARTS && limit.checked_sub(used) == Some(remaining)
+}
+
+fn confirm_target(sandbox: &Value, config: &Config) -> Result<()> {
+    if sandbox["id"] != config.boat_machine_id
+        || sandbox["access"] != "owner"
+        || sandbox.get("team") != Some(&Value::Null)
+        || ["teamId", "teamRole", "visibility"]
+            .iter()
+            .any(|field| !sandbox[*field].is_null())
+        || sandbox["labels"]["project"] != config.boat_project_label
+        || sandbox["labels"]["task"] != config.boat_task_label
+        || sandbox["labels"]["omb-incarnation"] != config.boat_incarnation_label
+    {
+        return Err("Boat did not confirm the exact owned personal sandbox and incarnation labels");
+    }
+    Ok(())
 }
 
 fn classify_machine(info: &serde_json::Value) -> Result<Machine> {
@@ -410,6 +487,42 @@ mod tests {
             "access": "owner",
             "archiveAfter": null
         })
+    }
+
+    #[test]
+    fn quote_expires_and_must_cover_the_full_current_period_headroom() {
+        let limits = crate::tests::personal_limits();
+        let now = OffsetDateTime::parse("2099-12-31T22:59:58Z", &Rfc3339).unwrap();
+        assert!(included_quote(
+            &limits,
+            now,
+            Duration::from_secs(10),
+            3600,
+            1.0
+        ));
+        assert!(!included_quote(
+            &limits,
+            now,
+            Duration::from_secs(11),
+            3600,
+            1.0
+        ));
+        let one_hour_left = now + time::Duration::seconds(1);
+        assert!(!included_quote(
+            &limits,
+            one_hour_left,
+            Duration::ZERO,
+            3600,
+            1.0
+        ));
+        let under_35_minutes = now + time::Duration::minutes(26);
+        assert!(!included_quote(
+            &limits,
+            under_35_minutes,
+            Duration::ZERO,
+            900,
+            1.0
+        ));
     }
 
     #[test]

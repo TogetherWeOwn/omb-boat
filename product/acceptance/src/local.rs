@@ -22,6 +22,7 @@ pub struct Config {
     pub boat_machine_id: String,
     pub boat_project_label: String,
     pub boat_task_label: String,
+    pub boat_incarnation_label: String,
     pub boat_hold_file: PathBuf,
     pub boat_read_key: String,
 }
@@ -68,6 +69,7 @@ impl Config {
                 })
             || !token(&config.boat_project_label)
             || !token(&config.boat_task_label)
+            || !valid_incarnation(&config.boat_incarnation_label)
             || !config.boat_cli.is_absolute()
             || !config.boat_hold_file.is_absolute()
             || !config.boat_read_key.starts_with("boat_")
@@ -78,6 +80,16 @@ impl Config {
         }
         Ok(config)
     }
+}
+
+fn valid_incarnation(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            14 => byte == b'4',
+            19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
 }
 
 fn token(value: &str) -> bool {
