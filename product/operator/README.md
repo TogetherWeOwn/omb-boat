@@ -215,6 +215,63 @@ Each download is limited to 1 GiB. Generations already pinned stay available
 for verification. An accepted pin can only protect writes captured by that
 generation.
 
+## Confirm a runtime switch on the same Boat
+
+`op confirm-runtime` records a separately approved and independently
+reviewed runtime switch, including a rollback, on an existing Home. Use
+one operator for the maintenance window. Keep the original Boat, Worker
+bindings, durable namespace, Home data and identity, and installed Vault
+executable.
+
+The Worker must report its current `pauseId` in authenticated
+`GET /_omb/status` for the confirmed pause on the bound machine. The
+Worker in this revision omits that field, so the operator refuses to
+record a switch against it. Check this prerequisite before staging a
+binary. A saved response to the original pause request cannot establish
+which pause is current.
+
+1. Retain trusted local copies of the previous and reviewed replacement
+   runtime binaries and the unchanged Vault binary. Use the official
+   Boat CLI in the personal owner context. Finish any pending operations
+   for that machine.
+2. Record the approved pause with `op pause`. If starting fresh after a
+   completed activation, use the deliberate `op pause --refresh`.
+   Run `op export --vault "$vault_bin"` while paused and keep the verified
+   nonzero pin and archives on independent storage. The pin covers writes
+   captured in that generation. Drain existing sessions and coordinate
+   any remaining writers before switching files.
+3. During the approved manual maintenance, stage the replacement as the
+   executable at `/home/user/omb/bin/omb-runtime`. Update
+   `/home/user/omb/binaries.sha256` to the canonical two-line
+   `sha256sum` format with the runtime first and the unchanged Vault
+   second. Use their installed absolute paths, two spaces after each
+   digest, and a newline after each entry. Finish the file changes and
+   close any separately approved transfer before verification. Keep the
+   files and pause stable until the command returns.
+4. From the control host, confirm the switch while the same Boat is running
+   and the same Worker pause is still current.
+
+   ```sh
+   op confirm-runtime --previous "$previous_runtime_bin" \
+     --runtime "$next_runtime_bin" --vault "$vault_bin" --confirm-switch
+   ```
+
+   The command re-verifies the backup pin, reads the installed files and
+   checksum manifest through Boat, and records the verified switch in the
+   private operator journal. Supervisor lifecycle, readiness and checking
+   the original peer identity are manual steps in the approved maintenance.
+   Verify readiness and identity before resuming the Worker with the
+   same-machine activation and reconciliation procedure below.
+5. If confirmation is interrupted, keep the same files and pause in
+   place and repeat the exact command. An already recorded switch still
+   requires current evidence. If any evidence changed, reconcile the
+   actual state before proceeding. Keep the upgraded operator for retry.
+   To roll back a recorded switch under an approved pause, restore the
+   prior executable and its manifest manually, then run the same command
+   with the two runtime arguments reversed. If the forward switch never
+   reached the journal, restore the executable and manifest that still
+   match the journal. Keep the journal intact throughout.
+
 ## Recover after disk loss or retire the primary
 
 1. Run `op pause`. If the Worker reports HTTP 409, let in-flight control
@@ -341,6 +398,7 @@ cargo test --locked --workspace --manifest-path product/operator/Cargo.toml
 
 The process tests use fake Boat, curl, and Vault commands on Linux with
 Python 3. They exercise interrupted creation, holds, admission refusal,
-scoped key import, pin verification, writer fencing, clean restore, and cutover.
+scoped key import, pin verification, runtime-switch readback and replay,
+writer fencing, clean restore, and cutover.
 Live provider access, scoped owner credentials, and deployment approval are
 prerequisites for an integration run.

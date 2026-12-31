@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -215,6 +215,55 @@ impl Lab {
         self.issue();
     }
 
+    fn pause_for_runtime_switch(&self) -> PathBuf {
+        self.start_fixture();
+        self.snapshot(1, None, "before-runtime-switch");
+        self.ok(&["pause"]);
+        self.ok(&["export", "--vault", self.vault()]);
+        self.provider_change(|p| p["reportCurrentPauseId"] = json!(true));
+        let next = self.programs.join("next-runtime");
+        let mut bytes = fs::read(&self.runtime).unwrap();
+        bytes.extend_from_slice(b"\n# Reviewed replacement fixture\n");
+        fs::write(&next, bytes).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o700)).unwrap();
+        next
+    }
+
+    fn live_installation(&self) -> PathBuf {
+        let state = self.settings();
+        self.root
+            .path()
+            .join(state["machine"]["id"].as_str().unwrap())
+            .join("omb")
+    }
+
+    fn stage_runtime(&self, runtime: &Path) {
+        let live = self.live_installation();
+        fs::copy(runtime, live.join("bin/omb-runtime")).unwrap();
+        fs::write(
+            live.join("binaries.sha256"),
+            format!(
+                "{:x}  /home/user/omb/bin/omb-runtime\n{:x}  /home/user/omb/bin/omb-vault\n",
+                Sha256::digest(fs::read(runtime).unwrap()),
+                Sha256::digest(fs::read(&self.vault).unwrap())
+            ),
+        )
+        .unwrap();
+    }
+
+    fn confirm_runtime_args<'a>(&'a self, previous: &'a Path, next: &'a Path) -> [&'a str; 8] {
+        [
+            "confirm-runtime",
+            "--previous",
+            previous.to_str().unwrap(),
+            "--runtime",
+            next.to_str().unwrap(),
+            "--vault",
+            self.vault(),
+            "--confirm-switch",
+        ]
+    }
+
     fn prepare_renewal(&self) -> Value {
         self.ok(&["renew-key", "prepare"]);
         let path = self.operator.join("renewal-request.json");
@@ -257,6 +306,232 @@ impl Lab {
         private_json(&path, &key);
         (path, key)
     }
+}
+
+#[test]
+fn confirm_runtime_records_same_machine_switch_replays_and_rolls_back() {
+    let lab = Lab::new();
+    let next = lab.pause_for_runtime_switch();
+    let before = lab.settings();
+    let args = lab.confirm_runtime_args(&lab.runtime, &next);
+    lab.fails(&args, "live binary or manifest digest");
+    lab.stage_runtime(&next);
+
+    // The operator can lose the success reply after the atomic journal update.
+    lab.ok(&args);
+    let recorded = lab.settings();
+    let state_path = lab.operator.join("state.json");
+    let recorded_inode = fs::metadata(&state_path).unwrap().ino();
+    let mut expected = before.clone();
+    expected["machine"]["binaries"]["runtime_sha256"] =
+        json!(format!("{:x}", Sha256::digest(fs::read(&next).unwrap())));
+    expected["machine"]["runtime_switch"] = recorded["machine"]["runtime_switch"].clone();
+    assert_eq!(recorded, expected);
+    assert_eq!(lab.count("runtime:confirm-read"), 2);
+    lab.ok(&args);
+    assert_eq!(lab.count("runtime:confirm-read"), 3);
+    assert_eq!(fs::metadata(&state_path).unwrap().ino(), recorded_inode);
+    assert_eq!(lab.settings(), recorded);
+
+    let pause = lab.provider();
+    lab.provider_change(|p| p["pauseId"] = json!("f".repeat(32)));
+    lab.fails(&args, "recorded pause");
+    lab.set_provider(&pause);
+    assert_eq!(lab.settings(), recorded);
+
+    lab.fails(
+        &lab.install_args("install"),
+        "trusted binaries changed within an installation",
+    );
+    lab.ok(&[
+        "install",
+        "--runtime",
+        next.to_str().unwrap(),
+        "--vault",
+        lab.vault(),
+    ]);
+
+    lab.stage_runtime(&lab.runtime);
+    lab.fails(&args, "live binary or manifest digest");
+    assert_eq!(lab.settings(), recorded);
+    let rollback = lab.confirm_runtime_args(&next, &lab.runtime);
+    lab.ok(&rollback);
+    lab.ok(&rollback);
+    lab.ok(&lab.install_args("install"));
+    let mut rolled_back = lab.settings();
+    assert!(
+        rolled_back["machine"]
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_switch")
+            .is_some()
+    );
+    assert_eq!(rolled_back, before);
+    assert_eq!(lab.count("runtime:start:bx_sample1"), 1);
+    for event in [
+        "boat:resume",
+        "boat:stop",
+        "boat:scp",
+        "worker:activated",
+        "network:open",
+    ] {
+        assert_eq!(lab.count(event), 0);
+    }
+    assert_eq!(lab.count("https:/_omb/pause"), 1);
+}
+
+#[test]
+fn confirm_runtime_rejects_unconfirmed_stale_or_conflicting_evidence() {
+    let lab = Lab::new();
+    let next = lab.pause_for_runtime_switch();
+    let before = lab.settings();
+    let args = lab.confirm_runtime_args(&lab.runtime, &next);
+    let baseline = lab.provider();
+    lab.stage_runtime(&next);
+    let state_path = lab.operator.join("state.json");
+    let state_bytes = fs::read(&state_path).unwrap();
+
+    lab.fails(&args[..7], "--confirm-switch");
+    lab.fails(
+        &[&args[..], &["--unexpected"]].concat(),
+        "unexpected argument",
+    );
+    lab.fails(
+        &lab.confirm_runtime_args(&lab.runtime, &lab.runtime),
+        "runtime binaries must differ",
+    );
+    let wrong_previous = lab.programs.join("wrong-previous");
+    fs::write(&wrong_previous, b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&wrong_previous, fs::Permissions::from_mode(0o700)).unwrap();
+    lab.fails(
+        &lab.confirm_runtime_args(&wrong_previous, &next),
+        "previous runtime does not match",
+    );
+    let mut wrong_vault = args;
+    wrong_vault[6] = args[4];
+    lab.fails(&wrong_vault, "Vault does not match");
+    assert_eq!(lab.count("runtime:confirm-read"), 0);
+
+    for (field, bad, error) in [
+        ("reportCurrentPauseId", json!(false), "current pause ID"),
+        ("paused", json!(false), "recorded pause"),
+        ("pauseId", json!("f".repeat(32)), "recorded pause"),
+        ("statusBoatMachineId", json!("bx_sample2"), "recorded pause"),
+        ("statusGeneration", json!(2), "backup generation"),
+        (
+            "head",
+            json!({"generation":0, "sha256":"0".repeat(64), "bytes":1}),
+            "invalid backup receipt",
+        ),
+        (
+            "head",
+            json!({"generation":1, "sha256":"1".repeat(64), "bytes":1}),
+            "verified pin",
+        ),
+        ("duplicate", json!(true), "multiple sandboxes"),
+    ] {
+        let mut provider = baseline.clone();
+        provider[field] = bad;
+        lab.set_provider(&provider);
+        lab.fails(&args, error);
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+    }
+    for (field, bad, error) in [
+        ("state", json!("stopped"), "currently running"),
+        ("id", json!("bx_sample2"), "changed the bound sandbox ID"),
+        ("access", json!("member"), "unexpected sandbox or owner"),
+        ("inboundAllow", json!(["192.0.2.18"]), "inbound isolation"),
+    ] {
+        let mut provider = baseline.clone();
+        provider["machines"][0][field] = bad;
+        lab.set_provider(&provider);
+        lab.fails(&args, error);
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+    }
+    lab.set_provider(&baseline);
+    for (field, bad, error) in [
+        (
+            "transfer",
+            json!("192.0.2.18"),
+            "pending machine operations",
+        ),
+        ("resume_pending", json!(true), "pending machine operations"),
+        ("activation", json!("pending"), "pending machine operations"),
+        (
+            "renewal",
+            json!({"id":"AAAAAAAAAAA", "key":null, "phase":"pending"}),
+            "pending machine operations",
+        ),
+        ("phase", json!("fencing"), "ready Home"),
+    ] {
+        let mut changed = before.clone();
+        changed["machine"][field] = bad;
+        if field == "renewal" {
+            changed["version"] = json!(2);
+        }
+        private_json(&state_path, &changed);
+        lab.fails(&args, error);
+        assert_eq!(lab.settings(), changed);
+    }
+    private_json(&state_path, &before);
+    let archive = lab.operator.join("archives/1.ombv");
+    fs::write(archive, "changed encrypted artifact").unwrap();
+    lab.fails(&args, "payload does not match");
+    assert_eq!(lab.settings(), before);
+    assert_eq!(lab.count("runtime:confirm-read"), 0);
+}
+
+#[test]
+fn confirm_runtime_retries_after_interrupted_or_delayed_readback() {
+    let lab = Lab::new();
+    let next = lab.pause_for_runtime_switch();
+    let before = lab.settings();
+    let good = lab.provider();
+    let args = lab.confirm_runtime_args(&lab.runtime, &next);
+    lab.stage_runtime(&next);
+    let live_vault = lab.live_installation().join("bin/omb-vault");
+    fs::write(&live_vault, "changed remote Vault").unwrap();
+    lab.fails(&args, "live binary or manifest digest");
+    fs::copy(&lab.vault, &live_vault).unwrap();
+
+    let manifest = lab.live_installation().join("binaries.sha256");
+    let expected_manifest = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{expected_manifest}\n")).unwrap();
+    lab.fails(&args, "live binary or manifest digest");
+    fs::write(&manifest, expected_manifest).unwrap();
+
+    for (receipt, error) in [
+        (json!({"status":1}), "Boat runtime command failed"),
+        (json!({"omit":["signal"]}), "invalid Boat exec receipt"),
+        (
+            json!({"fields":{"stdoutTruncated":true}}),
+            "truncated output",
+        ),
+        (
+            json!({"fields":{"stderrTruncated":true}}),
+            "truncated output",
+        ),
+        (
+            json!({"fields":{"stdout":"fixture diagnostic"}}),
+            "live binary or manifest digest",
+        ),
+        (
+            json!({"fields":{"stderr":"fixture diagnostic"}}),
+            "live binary or manifest digest",
+        ),
+    ] {
+        lab.provider_change(|p| p["execReceipts"] = json!({"sha256sum": receipt}));
+        let output = lab.fails(&args, error);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture diagnostic"));
+        assert_eq!(lab.settings(), before);
+    }
+
+    lab.set_provider(&good);
+    lab.provider_change(|p| p["replacePauseDuringRuntimeRead"] = json!(true));
+    lab.fails(&args, "recorded pause");
+    assert_eq!(lab.settings(), before);
+    lab.set_provider(&good);
+    lab.ok(&args);
 }
 
 #[test]

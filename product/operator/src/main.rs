@@ -3,6 +3,7 @@ mod boat;
 mod http;
 mod private;
 mod renewal;
+mod runtime_switch;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -17,6 +18,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use boat::{ACTIONS, Boat, Hosting, Key, Sandbox, StartReply};
 use clap::{Parser, Subcommand};
 use renewal::{Renewal, RenewalAction, RenewalId, RenewalPhase};
+use runtime_switch::RuntimeSwitch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -34,6 +36,7 @@ const CHAIN: &str = "/home/user/omb/runtime-state/chain";
 const VAULT: &str = "/home/user/omb/bin/omb-vault";
 const VAULT_KEY: &str = "/home/user/omb/vault.key";
 const RUNTIME: &str = "/home/user/omb/bin/omb-runtime";
+const BINARIES_MANIFEST: &str = "/home/user/omb/binaries.sha256";
 const RUNTIME_TOKEN: &str = "/home/user/omb/runtime.token";
 const HOME_ENV: &str = "/home/user/omb/home.env";
 
@@ -69,6 +72,21 @@ enum Action {
         /// Permit SCP from one explicit control-host IPv4 during installation.
         #[arg(long)]
         transfer_source_ipv4: Option<Ipv4Addr>,
+    },
+    /// Record a manually switched runtime after verifying the current Home pause.
+    ConfirmRuntime {
+        /// Trusted copy of the previously recorded runtime executable.
+        #[arg(long)]
+        previous: PathBuf,
+        /// Trusted copy of the replacement runtime executable.
+        #[arg(long)]
+        runtime: PathBuf,
+        /// Trusted copy of the unchanged Vault executable.
+        #[arg(long)]
+        vault: PathBuf,
+        /// Confirm the separately approved manual switch.
+        #[arg(long, required = true)]
+        confirm_switch: bool,
     },
     /// Cold start the installed Home and verify app health through the private origin.
     Start,
@@ -231,6 +249,15 @@ struct Binaries {
     vault_sha256: String,
 }
 
+impl Binaries {
+    fn manifest(&self) -> String {
+        format!(
+            "{}  {RUNTIME}\n{}  {VAULT}\n",
+            self.runtime_sha256, self.vault_sha256
+        )
+    }
+}
+
 #[derive(Copy, Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct TreeIdentity {
     device: u64,
@@ -261,6 +288,8 @@ struct Machine {
     id: Option<String>,
     host: Option<Hosting>,
     binaries: Option<Binaries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_switch: Option<RuntimeSwitch>,
     restore: Option<Pin>,
     restore_parent: Option<TreeIdentity>,
     restored_tree: Option<TreeIdentity>,
@@ -287,6 +316,7 @@ impl Machine {
             id: None,
             host: None,
             binaries: None,
+            runtime_switch: None,
             restore,
             restore_parent: None,
             restored_tree: None,
@@ -631,15 +661,8 @@ impl Operator {
             self.stage_files(id, runtime, vault, &hosting)?;
         }
         self.boat.require_network(id)?;
-        self.boat.exec(
-            id,
-            &[
-                "sha256sum",
-                "--check",
-                "--strict",
-                "/home/user/omb/binaries.sha256",
-            ],
-        )?;
+        self.boat
+            .exec(id, &["sha256sum", "--check", "--strict", BINARIES_MANIFEST])?;
         self.boat.exec(id, &["chmod", "700", RUNTIME, VAULT])?;
         self.boat.exec(
             id,
@@ -664,11 +687,7 @@ impl Operator {
             .binaries
             .as_ref()
             .context("missing binary receipt")?;
-        let sums = format!(
-            "{}  {RUNTIME}\n{}  {VAULT}\n",
-            binaries.runtime_sha256, binaries.vault_sha256
-        );
-        self.upload_text(id, "/home/user/omb/binaries.sha256", sums.as_bytes())?;
+        self.upload_text(id, BINARIES_MANIFEST, binaries.manifest().as_bytes())?;
         let local = self.vault(vault);
         self.upload_private(id, &local.key(), VAULT_KEY)?;
         let home = &self.state.home;
@@ -1472,6 +1491,16 @@ fn run(cli: Cli) -> Result<()> {
             );
             operator.install(&binary(&runtime)?, &binary(&vault)?, transfer_source_ipv4)?;
             "Home installed. Run start to verify private app readiness."
+        }
+        Action::ConfirmRuntime {
+            previous,
+            runtime,
+            vault,
+            confirm_switch,
+        } => {
+            ensure!(confirm_switch, "runtime switch requires --confirm-switch");
+            operator.confirm_runtime(&previous, &runtime, &vault)?;
+            "Runtime switch verified and recorded for the paused Home."
         }
         Action::Start => {
             operator.start()?;

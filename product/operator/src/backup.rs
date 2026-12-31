@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -96,7 +97,7 @@ impl Edge<'_> {
         Ok(PauseReply::Paused(PauseId::try_from(pause_id.to_owned())?))
     }
 
-    fn status(&self) -> Result<Value> {
+    fn status<T: DeserializeOwned>(&self) -> Result<T> {
         let auth = format!("Bearer {}", self.export_key);
         Request {
             origin: self.origin,
@@ -108,13 +109,13 @@ impl Edge<'_> {
     }
 
     pub fn paused(&self) -> Result<bool> {
-        self.status()?["paused"]
+        self.status::<Value>()?["paused"]
             .as_bool()
             .context("Worker status did not confirm its pause state")
     }
 
     pub fn require_active_machine(&self, id: &str) -> Result<()> {
-        let status = self.status()?;
+        let status: Value = self.status()?;
         ensure!(
             status["paused"] == false && status["boatMachineId"] == id,
             "Worker status did not confirm the same active sandbox"
@@ -122,8 +123,41 @@ impl Edge<'_> {
         Ok(())
     }
 
+    pub fn require_paused_head(&self, id: &str, pause_id: &PauseId, pin: &Pin) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Status {
+            paused: bool,
+            boat_machine_id: String,
+            pause_id: Option<PauseId>,
+            generation: u64,
+        }
+
+        ensure!(
+            &self.head()? == pin,
+            "Worker backup head does not match the independently verified pin"
+        );
+        let status: Status = self.status()?;
+        ensure!(
+            status.paused && status.boat_machine_id == id,
+            "Worker status did not confirm the recorded pause on the bound machine"
+        );
+        let current = status
+            .pause_id
+            .context("Worker status did not report its current pause ID")?;
+        ensure!(
+            &current == pause_id,
+            "Worker status did not confirm the recorded pause ID"
+        );
+        ensure!(
+            status.generation == pin.generation,
+            "Worker status did not confirm the pinned backup generation"
+        );
+        Ok(())
+    }
+
     pub fn activation_status(&self, activation: &ActivationRequest) -> Result<ActivationStatus> {
-        let status = self.status()?;
+        let status: Value = self.status()?;
         if status["paused"] == true {
             return Ok(ActivationStatus::Paused);
         }

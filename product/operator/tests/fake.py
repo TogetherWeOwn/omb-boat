@@ -174,10 +174,24 @@ def run_exec(machine, timeout, command, params, state):
         for path in paths:
             remote(path).chmod(int(mode, 8))
     elif command == "sha256sum":
-        for check in remote(params[-1]).read_text().splitlines():
-            sha, path = check.split("  ")
-            assert hashlib.sha256(remote(path).read_bytes()).hexdigest() == sha
-            print(f"{path}: OK")
+        if params[0] == "--":
+            assert params[1:] == [
+                "/home/user/omb/bin/omb-runtime",
+                "/home/user/omb/bin/omb-vault",
+                "/home/user/omb/binaries.sha256",
+            ]
+            log("runtime:confirm-read")
+            for path in params[1:]:
+                print(hashlib.sha256(remote(path).read_bytes()).hexdigest() + "  " + path)
+            if state.get("replacePauseDuringRuntimeRead"):
+                state["pauseId"] = "f" * 32
+                save(state)
+        else:
+            assert params[:2] == ["--check", "--strict"]
+            for check in remote(params[-1]).read_text().splitlines():
+                sha, path = check.split("  ")
+                assert hashlib.sha256(remote(path).read_bytes()).hexdigest() == sha
+                print(f"{path}: OK")
     elif command == "sudo":
         sudo_exec(machine, params, state)
     elif command.endswith("/omb-runtime"):
@@ -511,6 +525,8 @@ def curl():
                 result["lastActivation"] = state.get("statusReceipt", receipt)
             if not state.get("omitStatusBoatMachineId"):
                 result["boatMachineId"] = state.get("statusBoatMachineId", state.get("boundMachine", state.get("workerMachine")))
+            if paused and state.get("reportCurrentPauseId"):
+                result["pauseId"] = state["pauseId"]
             reply(result)
         elif url.path == "/_omb/activate":
             body = json.loads(json.loads(dict(config)["data-binary"]))
