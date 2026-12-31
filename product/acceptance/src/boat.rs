@@ -417,7 +417,7 @@ impl Ledger {
             let stop_id = if let Some(stop) = wake.stop {
                 let at = timestamp(&stop.requested_at)?;
                 if !stop.id.strip_prefix("stop_").is_some_and(|id| {
-                    id.len() == 32
+                    matches!(id.len(), 16 | 32)
                         && id
                             .bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -455,6 +455,8 @@ mod tests {
 
     const MACHINE: &str = "bx_23456789";
     const START: u64 = 1_767_225_600_000;
+    const SHORT_STOP: &str = "stop_0123456789abcdef";
+    const LONG_STOP: &str = "stop_0123456789abcdef0123456789abcdef";
 
     fn start() -> serde_json::Value {
         json!({
@@ -463,7 +465,7 @@ mod tests {
             "periods":[
                 {"start":"2026-01-01T00:01:00Z","end":null,"first":false,"stop":null},
                 {"start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:00:20Z",
-                 "first":false,"stop":{"id":"stop_0123456789abcdef0123456789abcdef",
+                 "first":false,"stop":{"id":LONG_STOP,
                  "requestedAt":"2026-01-01T00:00:10Z"}},
                 {"start":"2025-12-31T23:50:00Z","end":"2025-12-31T23:59:59Z",
                  "first":true,"stop":null}
@@ -620,6 +622,35 @@ mod tests {
     }
 
     #[test]
+    fn ledger_preserves_both_observed_stop_id_lengths() {
+        for id in [LONG_STOP, SHORT_STOP] {
+            let mut raw = start();
+            raw["periods"][1]["stop"]["id"] = json!(id);
+            let periods = observed(raw).unwrap_or_else(|error| panic!("{id}: {error}"));
+            assert_eq!(periods[0].stop_id.as_deref(), Some(id));
+        }
+    }
+
+    #[test]
+    fn ledger_refuses_malformed_stop_ids() {
+        for id in [
+            "stop_",
+            "stop_0123456789abcde",
+            "stop_0123456789abcdef0",
+            "stop_0123456789abcdef0123456789abcde",
+            "stop_0123456789abcdef0123456789abcdef0",
+            "stop_0123456789abcdeF",
+            "stop_0123456789abcdef0123456789abcdeg",
+            "wake_0123456789abcdef",
+            "stop_0123456789abc/ef",
+        ] {
+            let mut raw = start();
+            raw["periods"][1]["stop"]["id"] = json!(id);
+            assert!(observed(raw).is_err(), "{id}");
+        }
+    }
+
+    #[test]
     fn refuses_incomplete_mislabeled_or_contradictory_boat_observations() {
         for (path, value) in [
             ("/sandboxId", json!("bx_abcdefgh")),
@@ -637,24 +668,27 @@ mod tests {
 
     #[test]
     fn normal_stop_requires_matched_completed_provider_receipt() {
-        let receipt = json!({
-            "ok":true,"type":"stop.status","id":MACHINE,
-            "stop":{"id":"stop_fixture","status":"completed","forced":false}
-        });
-        let verify = |value| {
-            serde_json::from_value::<StopReply>(value)
-                .unwrap()
-                .verify(MACHINE, "stop_fixture")
-        };
-        assert_eq!(verify(receipt.clone()), Ok(()));
-        for (path, value) in [
-            ("/stop/id", json!("stop_other")),
-            ("/stop/status", json!("superseded")),
-            ("/stop/forced", json!(true)),
-        ] {
-            let mut rejected = receipt.clone();
-            *rejected.pointer_mut(path).unwrap() = value;
-            assert!(verify(rejected).is_err());
+        for (id, other) in [(SHORT_STOP, LONG_STOP), (LONG_STOP, SHORT_STOP)] {
+            let receipt = json!({
+                "ok":true,"type":"stop.status","id":MACHINE,
+                "stop":{"id":id,"status":"completed","forced":false}
+            });
+            let verify = |value| {
+                serde_json::from_value::<StopReply>(value)
+                    .unwrap()
+                    .verify(MACHINE, id)
+            };
+            assert_eq!(verify(receipt.clone()), Ok(()));
+            for (path, value) in [
+                ("/id", json!("bx_abcdefgh")),
+                ("/stop/id", json!(other)),
+                ("/stop/status", json!("superseded")),
+                ("/stop/forced", json!(true)),
+            ] {
+                let mut rejected = receipt.clone();
+                *rejected.pointer_mut(path).unwrap() = value;
+                assert!(verify(rejected).is_err(), "{id} {path}");
+            }
         }
     }
 }
