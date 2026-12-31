@@ -213,7 +213,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
         assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
         if (url.pathname==="/api/cloud/pairing") {
           assert.deepEqual(JSON.parse(body),{owner:session.owner,purpose:"browser"})
-          return Response.json({purpose:"browser",credential:pair,expiresAt:Date.now()+120000})
+          return Response.json({purpose:"browser",credential:pair,expiresAt:Date.now()+offset+120000})
         }
         if(url.pathname==="/api/cloud/power/sleep"){
           if(lab.refuse)return Response.json({ok:false,busy:["work"]},{status:409})
@@ -226,11 +226,11 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
       }
       if (url.pathname==="/api/auth/pair"){
         assert.deepEqual(JSON.parse(body),{code:pair,browser:true,cookie:true})
-        return Response.json({session},{headers:{"set-cookie":lab.session+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600"}})
+        return Response.json({session:{...session,expiresAt:Date.now()+offset+3600000}},{headers:{"set-cookie":lab.session+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600"}})
       }
       if (url.pathname==="/api/auth/session"){
         assert.ok(req.headers.get("cookie").includes(lab.session))
-        return Response.json({...session,kind:"session",via:"cookie",cloudHome:true,...lab.readback})
+        return Response.json({...session,expiresAt:Date.now()+offset+3600000,kind:"session",via:"cookie",cloudHome:true,...lab.readback})
       }
       if (url.pathname === "/api/health") {
         if (lab.delay) await new Promise(resolve=>setTimeout(resolve,lab.delay))
@@ -1891,6 +1891,55 @@ test("a bookmark owner cookie cannot extend a desktop grant after expiry or revo
     const before=lab.calls.length
     assert.equal((await lab.mobile(sessionPath,desktopBackground)).status,403)
     assert.equal(lab.calls.length,before)
+  }
+})
+
+test("root recovers via verified browser owner bootstrap when an edge desktop grant expires, revokes or evicts while Home still accepts the cookie",async t=>{
+  for (const cause of ["registry expiry","edge revoke","eviction"]) {
+    const lab=await lendingFixture(t,{ownerProfile:true})
+    if (cause==="registry expiry") {
+      lab.machine.archiveAfter=new Date(Date.now()+4501000).toISOString()
+      await lab.restart(3601000)
+      lab.sessionOverride={expiresAt:Date.now()+7200000}
+    } else if (cause==="edge revoke") {
+      const normal=lab.desktopReply
+      lab.desktopReply=(req,path,body)=>path===sessionPath && lab.expired
+        ? Response.json({code:"session_expired"},{status:401}) : normal(req,path,body)
+      lab.expired=true
+      assert.equal((await lab.mobile(sessionPath,withOwner(lab,desktopStatus))).status,401)
+      lab.expired=false
+    } else {
+      const first=lab.desktopIdentity
+      for (let index=0; index<32; index++) {
+        await lab.open()
+        lab.desktopIdentity={...first,id:"fixture-device-"+index}
+        const cookie=desktopCookie.split("=")[0]+"=omb_sess_"+Buffer.alloc(32,20+index).toString("base64url")
+        lab.desktopCookie=cookie+desktopSet.slice(desktopCookie.length)
+        assert.equal((await lab.mobile("/api/auth/pair",desktopPost(windows))).status,200)
+      }
+      lab.desktopIdentity=first
+    }
+    const before=lab.calls.length
+    assert.equal((await lab.mobile(sessionPath,desktopStatus)).status,403)
+    assert.equal(lab.calls.length,before)
+    // Wrong owner, guest, or team sessions still fail closed on the root pre-check.
+    for (const bad of [
+      {owner:"other@example.invalid"},
+      {cloudGuest:true},
+      {team:{name:"Org"}},
+    ]) {
+      lab.sessionOverride={expiresAt:Date.now()+7200000,...bad}
+      const refused=await lab.mobile("/",withOwner(lab,{headers:{cookie:desktopCookie},redirect:"manual"}))
+      assert.equal(refused.status,503,cause+" "+JSON.stringify(bad))
+      assert.equal(refused.headers.get("set-cookie"),null)
+    }
+    lab.sessionOverride={expiresAt:Date.now()+7200000}
+    const root=await lab.mobile("/",withOwner(lab,{headers:{cookie:desktopCookie},redirect:"manual"}))
+    assert.equal(root.status,303,cause)
+    assert.equal(root.headers.get("location"),"/")
+    assert.ok(root.headers.get("set-cookie").startsWith(lab.session+";"),cause)
+    const reloaded=await lab.mobile("/",{headers:{cookie:lab.owner.cookie+"; "+lab.session},redirect:"manual"})
+    assert.equal(reloaded.status,200,cause)
   }
 })
 
