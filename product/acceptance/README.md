@@ -41,7 +41,7 @@ parent directories on operator storage independent of Boat and outside Git.
 
 ## Exercise the bookmark and unattended routine
 
-Use an empty state directory for each exercise. Allow about 45 minutes.
+Use an empty state directory for each exercise. Allow about 55 minutes.
 
 ```sh
 product/acceptance/target/release/omb-acceptance exercise /private/drill.json /private/drill-state --confirm-owned-synthetic
@@ -53,11 +53,12 @@ status must identify the exact active `boatMachineId`. The drill verifies
 anonymous admission while the sandbox is off. Two concurrent login clients each load
 the bookmark and read their own stock Home owner session.
 
-The drill saves a once-only native routine whose script returns a unique state
-value. It watches the exact Boat sandbox and the read-only edge status through
-sleep and alarm wake. It first reads the app after the due time and after Boat
-reports the sandbox ready. The routine's persisted run timestamp must fall
-before that first app read. The routine must record one quiet execution and
+The drill saves a once-only native routine due 28 minutes after creation. Its script
+returns a unique state value. The drill watches the exact Boat sandbox and the
+read-only edge status through sleep and alarm wake. The armed alarm must match
+the routine's deadline minus the edge's seven-minute wake lead. The drill reads
+the app after the due time and after Boat reports the sandbox ready. The
+routine's persisted run timestamp must fall before that first app read. The routine must record one quiet execution and
 disable itself. The drill waits for the next stop and saves the committed
 backup pin. Each wake must appear once in the Boat ledger and the edge counters.
 For each stop, the ledger must identify the completed normal provider stop.

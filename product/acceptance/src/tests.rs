@@ -35,6 +35,8 @@ enum Fault {
     DuplicateProviderResume,
     NoScheduledWake,
     StopWithoutAlarm,
+    WrongAlarmLead,
+    SlowColdStart,
     MissingStop,
     EarlyWake,
     LateEffect,
@@ -79,7 +81,7 @@ impl Fixtures {
     fn times(&self, home: &Home) -> Option<(u64, u64, u64)> {
         let due = home.original.as_ref()?["schedule"]["at"].as_u64()?;
         let first_stop = due - 14 * MINUTE;
-        let wake = due - 3 * MINUTE;
+        let wake = due - 7 * MINUTE;
         Some((due, first_stop, wake))
     }
 
@@ -116,7 +118,11 @@ impl Fixtures {
             if now >= first_stop {
                 stop = 1;
                 if self.fault != Fault::StopWithoutAlarm && now < wake {
-                    alarm = Some(wake);
+                    alarm = Some(if self.fault == Fault::WrongAlarmLead {
+                        wake - MINUTE
+                    } else {
+                        wake
+                    });
                 }
             }
             if now >= wake && self.fault != Fault::NoScheduledWake {
@@ -194,13 +200,30 @@ impl Web for Fixtures {
                 if !home.replacement {
                     assert!(home.login_posts >= 2);
                 }
-                home.cold_start.get_or_insert(now);
+                let cookie = header("cookie").unwrap();
+                if cookie.contains("omb_session_443_home=") {
+                    let mut landing = reply(200, json!("homepage"));
+                    landing
+                        .headers
+                        .insert("content-type", "text/html".parse().unwrap());
+                    return Ok(landing);
+                }
+                let cold_start = *home.cold_start.get_or_insert(now);
+                if self.fault == Fault::SlowColdStart
+                    && !home.replacement
+                    && now < cold_start + 6 * MINUTE + 30_000
+                {
+                    let mut waiting = reply(503, json!("Home is starting"));
+                    waiting.headers.insert("refresh", "3".parse().unwrap());
+                    return Ok(waiting);
+                }
                 home.visits += 1;
-                let mut landing = reply(200, json!("homepage"));
+                let mut landing = reply(303, Value::Null);
+                landing.headers.insert("location", "/".parse().unwrap());
                 landing
                     .headers
                     .insert("content-type", "text/html".parse().unwrap());
-                let index = header("cookie").unwrap().chars().last().unwrap();
+                let index = cookie.chars().last().unwrap();
                 let attrs = if self.fault == Fault::BadCookie {
                     "Domain=example.test; Path=/; Max-Age=600; HttpOnly; SameSite=Lax"
                 } else {
@@ -451,6 +474,16 @@ fn exercises_and_recovers_the_same_bookmark() {
 }
 
 #[test]
+fn joins_a_slow_cold_start_and_follows_the_local_pairing_redirect() {
+    let dir = Temp::new();
+    let state = State::open(&dir.0).unwrap();
+    let primary = dir.config("bx_23456789");
+    let io = Fixtures::new(Fault::SlowColdStart);
+    assert_eq!(exercise(&io, &primary, &state), Ok(()));
+    assert_eq!(io.inner.lock().unwrap().visits, 2);
+}
+
+#[test]
 fn rejects_impossible_successes_and_records_no_recovery_checkpoint() {
     for (fault, error) in [
         (
@@ -495,7 +528,11 @@ fn rejects_impossible_successes_and_records_no_recovery_checkpoint() {
         ),
         (
             Fault::StopWithoutAlarm,
-            "Home slept without a confirmed future alarm for this routine",
+            "Home slept without the expected deadline-based routine alarm",
+        ),
+        (
+            Fault::WrongAlarmLead,
+            "Home slept without the expected deadline-based routine alarm",
         ),
         (
             Fault::MissingStop,

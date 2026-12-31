@@ -13,9 +13,11 @@ use std::{
 };
 
 const MINUTE: u64 = 60_000;
-const COLD_WAIT: u64 = 4 * MINUTE;
+const COLD_WAIT: u64 = 7 * MINUTE;
+const BOOKMARK_REFRESH: u64 = 3_000;
+const ALARM_LEAD: u64 = 7 * MINUTE;
 const IDLE_WAIT: u64 = 15 * MINUTE;
-const SCHEDULE_AHEAD: u64 = 20 * MINUTE;
+const SCHEDULE_AHEAD: u64 = 28 * MINUTE;
 const EFFECT_GRACE: u64 = 30_000;
 
 pub trait Environment: Web {
@@ -151,7 +153,7 @@ fn login<E: Environment>(app: &Bookmark<'_, E>, cookie: &str) -> Result<Session>
     wait(
         app.web,
         COLD_WAIT,
-        1000,
+        BOOKMARK_REFRESH,
         "bookmark did not become ready in time",
         || app.visit(cookie, app.web.now()?),
     )
@@ -242,8 +244,8 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
             let off_at = io.now()?;
             let alarm = status
                 .wake_at
-                .filter(|at| *at > off_at && *at <= routine.due)
-                .ok_or("Home slept without a confirmed future alarm for this routine")?;
+                .filter(|at| *at > off_at && *at == routine.due - ALARM_LEAD)
+                .ok_or("Home slept without the expected deadline-based routine alarm")?;
             if status.stop_requests.checked_sub(initial.stop_requests) != Some(1)
                 || status.generation <= initial.generation
             {
