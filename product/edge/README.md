@@ -1,10 +1,9 @@
 # Private Home bookmark
 
-This first stage wakes one preconfigured small or default Boat sandbox.
-It has no provisioning route. Use disposable fixtures only. Do not deploy
-this stage. Signed Home sessions and consent, backup and sleep still need
-the Home protocol crate. Until then, the alarm keeps checking a running VM
-and can keep extending its TTL.
+This Worker wakes one preconfigured small or default Boat sandbox.
+It has no provisioning route. Use disposable fixtures only. A deployment
+needs a separately approved personal account and an independent restore
+drill. Keep all existing hosting and release protections.
 
 ## Run locally
 
@@ -42,7 +41,10 @@ Worker secrets and out of Git, logs and build output.
 | BOAT_API_KEY | Key restricted to that sandbox, with sandbox.read, sandbox.update, sandbox.resume, sandbox.stop, exec and account.read for limits |
 | RUNTIME_TOKEN | Separate supervisor key |
 | OWNER_KEY | Separate personal bookmark key |
-| EXPORT_KEY | Separate administrator key for read-only evidence |
+| EXPORT_KEY | Administrator key for maintenance, status and encrypted exports |
+| OWNER_EMAIL | Personal Home owner address |
+| OMB_CLOUD_MACHINE_ID | Stable stock Home identity across Boat replacements |
+| OMB_CLOUD_BOOTSTRAP_SECRET | Stock Home signing secret, separate from the other keys |
 
 Generate each personal, administrator and supervisor key from 32 random bytes, encoded as
 unpadded base64url. Authenticate at the root with a form POST. The signed
@@ -67,12 +69,15 @@ uses archived for a stopped snapshot. The Worker also recognizes
 stopped with a completed stop, owner access and no active TTL. Both
 require a retained snapshot and a valid stop timestamp.
 A resume requires a restorable archive, fresh personal wallet limits,
-an available concurrent slot and start in every window, a zero next start
-charge, and enough included time for the 15-minute TTL plus one minute.
-The Worker refuses starts and renewals if Boat reports keepGoing.enabled.
-Use only a personal sandbox billed to that same wallet. The API does
-not reserve capacity against other users of a shared account. Disable
-paid starts and overage at the account before live use.
+an available concurrent slot, at least three remaining starts in each
+rolling window and a zero next start charge. A TTL renewal spends no
+start. Both operations require explicit keepGoing.enabled=false and
+at least 20 minutes of included time in the current period, covering
+the 15-minute TTL plus five minutes. A lower subscription time balance
+also blocks the write. Wallet funds never count toward either check.
+The limits read and mutation are separate calls. Other account users
+can spend the margin between them. Disable paid starts and overage at
+the account before live use.
 
 A lost resume reply leaves the archive timestamp in durable storage.
 Repeated visits inspect the sandbox. The next attempt needs a definite rejection or two matching archived
@@ -82,20 +87,140 @@ key, so a provider that hides a pending resume past this window can still
 receive a second request. There is no automatic replacement.
 
 Read `GET /_omb/status` using `Authorization: Bearer EXPORT_KEY` without
-an Origin header to compare resume dispatches and accepted replies.
-This reads only the object's stored counters. A crash or transport failure
-can separate a dispatch from a provider receipt. Check Boat independently
-before inferring how many starts it billed.
+an Origin header. The private, uncached JSON includes `boatMachineId`,
+`paused`, `generation`, `wakeAt` (Unix milliseconds or null),
+`resumeRequests`, `resumeAccepted`, `lastResumeHttpStatus`, `lastActivation`
+and `stopRequests`. Reading it makes no Boat or app request, schedules no
+alarm and writes no state. Keep the entire response private.
+
+The Worker records each resume dispatch before sending it. Only an HTTP
+202 response increments the acceptance count. It records the status as
+soon as headers arrive and discards the unused body. A null status means
+no response was recorded for the last dispatch or no resume was issued.
+Compare the counters with Boat's periods before assuming the machine is
+still off. A lost reply can leave an accepted start uncounted.
+Before the first authenticated visit the ID is the configured
+`BOAT_MACHINE_ID`. That visit records the binding. While paused, status
+continues to identify the recorded machine even after replacement
+bindings are deployed. Only a committed activation switches the ID.
+An unpaused mismatch fails closed. Counters span replacements. A crash
+or lost reply can separate a dispatch from a provider receipt. Check
+Boat independently before inferring how many starts it billed.
 
 A running machine needs a valid stock health response. A failed check
-allows only the fixed supervisor start command, at most once per minute.
-An HTML visit refreshes every three seconds while starting. Other requests
-receive 503 and Retry-After. The readiness window is 90 seconds across
-visits. Failed checks show a retry link. A confirmed ready result can
+allows only the fixed supervisor start command. After acceptance or an
+ambiguous response the object waits five minutes before another command.
+A definite rejection allows retry after a minute. Independent probes
+continue while Docker starts. Only health and signed power confirm
+readiness. An HTML visit refreshes every three seconds while starting.
+Other requests receive 503 and Retry-After. Visits share a seven-minute
+readiness window across restarts, with up to 15 seconds per check.
+A timeout shows a retry link. A confirmed ready result can
 serve concurrent requests for ten seconds. An alarm checks the TTL every
 minute. A five-minute cron reconciles a missed alarm. The Worker requests
 only an extension within included time and verifies the new expiry. It
 cannot prevent provider auto-stop if quota or connectivity runs out.
+
+## Signed access and sleep
+
+The Worker uses `omb-home` to validate the public health response and
+sign a fresh power read. Opening the root with an authenticated owner
+cookie also checks the stock session. For a new session the Worker
+redeems a signed pairing window and confirms the owner, scopes and
+session ID before sending the stock cookie to the browser.
+
+On an idle power report, an alarm requests native consent. A refusal,
+a malformed reply or a clock difference greater than 30 seconds keeps
+Home running. Only the consent deadline determines wake time. The
+Worker wakes seven minutes before it, allowing five minutes for runtime
+startup and two for Boat resume, hydration and readiness checks. It
+declines sleep if that alarm would fall within the 85-second lease plus
+30 seconds from the consent request. This keeps Home awake even with
+valid consent when the deadline is at most 535 seconds away. A null
+deadline has no scheduled wake. An early alarm rechecks the durable plan. A late alarm or cron
+delivery acts on the current plan. A missed alarm can delay work until
+the next five-minute cron. Each visit increments a durable counter.
+A change during freeze cancels stop. A visit after dispatch requests a
+wake as soon as Boat confirms archival. The Worker never retries a stop
+from an earlier consent.
+
+The runtime must fence writers on consent and support prepare, archive,
+HEAD verification and thaw. The lease lasts at most 85 seconds.
+One authenticated GET streams the encrypted archive into the object.
+It reads 64 KiB at a time, requires an exact byte count and EOF, and
+compares SHA-256 with the supervisor receipt. It syncs every 16 chunks
+and at completion, then verifies each stored chunk and the full digest.
+The object checks the freeze and commits the pin, head and end of the
+immutable chunk range in one transaction. A retry can reuse only space
+after that range. Earlier lease-keyed backups remain readable.
+Before stopping, it rechecks the alarm, pause, freeze and visit counter.
+A failed transfer or verification prevents a stop. A sudden disk loss
+can lose all changes since the last accepted snapshot.
+
+## Backup limits
+
+The cap is 32 MiB per encrypted generation, or 512 SQLite values. This
+covers more than twice the initial stock archive size. Hashing and
+storage run inside the [Durable Object](https://developers.cloudflare.com/durable-objects/platform/limits/).
+The [outer Worker](https://developers.cloudflare.com/workers/platform/limits/)
+passes the export response through. The object checks the digest before
+sending headers and reads the immutable chunks again as the client
+consumes the fixed-length response.
+
+Before transfer the object reserves space under 800 million bytes of
+SQLite storage, allowing 4 KiB per chunk for overhead plus 64 KiB for
+metadata. It checks actual usage during transfer. It reserves up to
+16,384 chunk writes per UTC day across all attempts, including failures.
+That covers 32 full-sized transfers and leaves room for alarms and
+other writes within the [account's free allowance](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+These local checks cannot reserve account capacity against other users.
+Allow for prior generations and SQLite overhead when planning retention.
+No committed generations are deleted. Insufficient capacity prevents
+further protected stops. Keep an independent verified export of the
+whole chain before changing storage or reverting to an older Worker
+that cannot read streamed generations.
+
+## Maintenance and recovery
+
+Send the administrator bearer token only in the Authorization header,
+without an Origin header. Use a private client and keep all output
+private. Use the same Worker name and SQLite namespace after replacement.
+
+1. POST `/_omb/pause`. Retry HTTP 409 until 200. The response has
+   `paused` true and a fresh `pauseId` of 32 lowercase hexadecimal
+   characters. Save it privately. Every completed pause replaces the
+   previous ID, including a pause during fencing. If a pause reply was
+   lost or an older Worker left no ID, pause again. This blocks new
+   Worker traffic. Existing streams and writers require external fencing.
+2. GET `/_omb/export/head` for generation, sha256 and bytes. Download
+   `/_omb/export/N` for every generation from 1 through that pin. Keep
+   the independently held key and pin apart from the old disk. Verify
+   the complete chain with `omb-vault` before retiring the old writer.
+3. Fence the old VM and revoke its control. Restore with `omb-vault`
+   and stage the accepted chain on the replacement. Keep the same Home
+   identity and update the Boat bindings.
+4. POST `/_omb/activate` with JSON fields `generation`, `sha256`,
+   `boatMachineId` and the latest `pauseId`. Every activation requires
+   that ID, including the first replacement. The current head and
+   committed pin must agree and the target must match the deployed
+   bindings. Activation confirms the reconciliation alarm and commits
+   the binding, receipt and unpause together. HTTP 200 returns `paused`
+   false and the exact `boatMachineId`. Verify status and signed Home power.
+
+If the activation reply is lost, repeat the same request with the same
+pause ID. While the binding and pin are still current, an exact retry
+reads the receipt without scheduling another alarm or resetting lifecycle
+state. A newer pin, another pause or a retired machine invalidates that
+retry. If a backup advanced the pin, read `lastActivation` from status.
+The receipt identifies the committed machine, pause ID, generation and
+SHA-256. Require all four to match the saved request and verify that the
+current generation is at least the restored generation. A paused or
+unactivated Home has no active receipt. If a pause races activation,
+confirm a fresh pause and verify the pin and target again before proceeding.
+
+For an intentional cancellation **before fencing**, retain the current
+bindings and use the latest pause ID and verified pin to reactivate the
+original machine. Never reopen a fenced writer.
 
 For rollback, disable the public entry point and cron, preserve the
 namespace, and reconcile the VM and alarm before reverting the code.

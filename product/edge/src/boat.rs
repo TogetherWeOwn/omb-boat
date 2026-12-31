@@ -2,6 +2,8 @@ use serde::Deserialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const TTL_SECONDS: i64 = 900;
+const REQUIRED_SECONDS: i64 = TTL_SECONDS + 300;
+const REQUIRED_STARTS: u32 = 3;
 
 #[derive(Debug, PartialEq)]
 pub enum Machine {
@@ -103,7 +105,8 @@ struct Limits {
     team: Option<serde_json::Value>,
     linear_seats: Option<u32>,
     next_seat: Option<serde_json::Value>,
-    keep_going: Option<KeepGoing>,
+    keep_going: KeepGoing,
+    subscription_remaining_seconds: Option<i64>,
     plan_included: Plan,
     next_start_dollars: Option<f64>,
     starts: Starts,
@@ -144,17 +147,19 @@ pub fn included(body: &[u8], now: i64, resume: bool) -> bool {
         && l.team_role.is_none()
         && l.linear_seats.unwrap_or(0) == 0
         && l.next_seat.is_none()
-        && !l.keep_going.is_some_and(|v| v.enabled)
-        && plan.vm_hours_remaining * 3600.0 >= (TTL_SECONDS + 60) as f64
+        && !l.keep_going.enabled
+        && l.subscription_remaining_seconds
+            .is_none_or(|s| s >= REQUIRED_SECONDS)
+        && plan.vm_hours_remaining * 3600.0 >= REQUIRED_SECONDS as f64
         && millis(&plan.period_end)
-            .is_some_and(|end| end > now.saturating_add((TTL_SECONDS + 60) * 1000))
+            .is_some_and(|end| end > now.saturating_add(REQUIRED_SECONDS * 1000))
         && (!resume
             || (l.can_start
                 && l.active_sandboxes < l.max_active_sandboxes
                 && l.next_start_dollars == Some(0.0)
                 && [l.starts.minute, l.starts.hour, l.starts.day]
                     .iter()
-                    .all(|w| w.remaining > 0)))
+                    .all(|w| w.remaining >= REQUIRED_STARTS)))
 }
 
 #[cfg(test)]
@@ -166,7 +171,8 @@ mod tests {
     fn refuses_paid_or_unknown_capacity() {
         let limits = json!({"ok":true,"canStart":true,"activeSandboxes":1,"maxActiveSandboxes":2,
         "planIncluded":{"vmHoursRemaining":2,"periodEnd":"2027-01-01T00:00:00Z"},
-        "nextStartDollars":0,"starts":{"minute":{"remaining":1},"hour":{"remaining":1},"day":{"remaining":1}}});
+        "keepGoing":{"enabled":false,"mode":"wallet"},"wallet":{"balanceDollars":42},
+        "nextStartDollars":0,"starts":{"minute":{"remaining":3},"hour":{"remaining":3},"day":{"remaining":3}}});
         let allowed = |v: &serde_json::Value| included(v.to_string().as_bytes(), 0, true);
         assert!(allowed(&limits));
         for has_seat_plan in [true, false] {
@@ -179,11 +185,17 @@ mod tests {
                 personal.as_object_mut().unwrap().remove("teamRole");
             }
         }
+        let mut renewal = limits.clone();
+        renewal["starts"]["minute"]["remaining"] = json!(0);
+        renewal["canStart"] = json!(false);
+        assert!(included(renewal.to_string().as_bytes(), 0, false));
         let mut paid = limits.clone();
         paid["keepGoing"] = json!({"enabled":true});
         assert!(!allowed(&paid));
         assert!(!included(paid.to_string().as_bytes(), 0, false));
         for (path, value) in [
+            ("/keepGoing", json!(null)),
+            ("/keepGoing", json!({})),
             ("/canStart", json!(false)),
             ("/activeSandboxes", json!(2)),
             ("/nextStartDollars", json!(0.01)),

@@ -9,6 +9,39 @@ pub type Result<T> = std::result::Result<T, JsValue>;
 extern "C" {
     pub type Io;
     #[wasm_bindgen(method)]
+    pub fn storage_bytes(this: &Io) -> f64;
+    #[wasm_bindgen(method, catch)]
+    pub fn chunk(this: &Io, key: &str) -> Result<JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub fn stage(this: &Io, index: usize, bytes: &Uint8Array) -> Result<()>;
+    #[wasm_bindgen(method, catch)]
+    pub fn publish(this: &Io, key: &str, receipt: &str, first: usize, end: usize) -> Result<()>;
+    #[wasm_bindgen(method, catch)]
+    pub fn commit_activation(
+        this: &Io,
+        previous: &str,
+        id: &str,
+        receipt: &str,
+        initial_state: &str,
+    ) -> Result<()>;
+    #[wasm_bindgen(method, catch)]
+    pub async fn download(
+        this: &Io,
+        url: &str,
+        options: &str,
+        timeout: f64,
+        expected: usize,
+    ) -> Result<JsValue>;
+    pub type Download;
+    #[wasm_bindgen(method, catch)]
+    pub async fn take(this: &Download, size: usize) -> Result<JsValue>;
+    #[wasm_bindgen(method)]
+    pub fn close(this: &Download);
+    #[wasm_bindgen(method, catch)]
+    pub async fn alarm_time(this: &Io) -> Result<JsValue>;
+    #[wasm_bindgen(method)]
+    pub fn nonce(this: &Io) -> String;
+    #[wasm_bindgen(method)]
     pub async fn delay(this: &Io, ms: u32);
     #[wasm_bindgen(method)]
     pub fn now(this: &Io) -> f64;
@@ -35,6 +68,7 @@ extern "C" {
 pub struct Reply {
     pub status: u16,
     pub body: Vec<u8>,
+    pub cookies: Vec<String>,
 }
 
 impl Io {
@@ -57,7 +91,15 @@ impl Io {
         if !(start..until).contains(&self.ms()) || body.len() > max as usize {
             return Err(JsValue::NULL);
         }
-        Ok(Reply { status, body })
+        let cookies = Array::from(&reply.get(2))
+            .iter()
+            .filter_map(|v| v.as_string())
+            .collect();
+        Ok(Reply {
+            status,
+            body,
+            cookies,
+        })
     }
 
     pub async fn boat(
@@ -82,7 +124,11 @@ impl Io {
             &format!("https://boat.dev/api/v1{target}"),
             options,
             until.min(self.ms() + 6000),
-            256 * 1024,
+            if method == "POST" && path == "/resume" {
+                0
+            } else {
+                256 * 1024
+            },
         )
         .await
     }
@@ -109,26 +155,5 @@ impl Io {
         } else {
             Err(JsValue::NULL)
         }
-    }
-
-    pub async fn healthy(&self, until: i64) -> bool {
-        let url = format!("{}/api/health", self.setting("BOAT_ORIGIN"));
-        let options = json!({"method":"GET","headers":{
-            "cookie":format!("_port_auth={}",self.setting("BOAT_PORT_AUTH")),
-            "x-omb-runtime":self.setting("RUNTIME_TOKEN")}});
-        let Ok(r) = self
-            .call(&url, options, until.min(self.ms() + 3000), 65536)
-            .await
-        else {
-            return false;
-        };
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Health {
-            app: String,
-        }
-        r.status == 200
-            && serde_json::from_slice::<Health>(&r.body).is_ok_and(|v| v.app == "openmausbot")
-            && self.ms() < until
     }
 }
