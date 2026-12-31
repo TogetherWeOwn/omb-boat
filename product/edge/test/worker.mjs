@@ -471,6 +471,23 @@ test("signed browser pairing releases only a verified cookie", async t=>{
   assert.equal(lab.calls.filter(c=>c.path.endsWith("/pairing")).length,2)
 })
 
+test("the owner page preserves the browser's same-origin form POST before any wake",async t=>{
+  const lab=await fixture(t)
+  const prompt=await lab.send("/")
+  assert.equal(prompt.status,401)
+  assert.match(await prompt.text(),/<form method="post" action="\/_omb\/login">/)
+  assert.equal(prompt.headers.get("referrer-policy"),"same-origin")
+  for (const supplied of [null,"null","https://elsewhere.test"]) {
+    const headers={"content-type":"application/x-www-form-urlencoded"}
+    if (supplied!==null) headers.origin=supplied
+    const rejected=await lab.send("/_omb/login",{method:"POST",body:"key="+key,headers,redirect:"manual"})
+    assert.equal(rejected.status,403)
+    assert.equal(rejected.headers.get("set-cookie"),null)
+  }
+  await lab.login()
+  assert.equal(lab.calls.length,0)
+})
+
 test("frozen multi-chunk backup, lost stop reply and missed wake across restarts",async t=>{
   const lab=await fixture(t)
   await lab.idle()
