@@ -1,0 +1,19 @@
+name = "omb-edge"
+main = "worker.mjs"
+compatibility_date = "2026-07-01"
+workers_dev = true
+preview_urls = false
+
+[build]
+command = "./build.sh"
+
+[[durable_objects.bindings]]
+name = "HOME"
+class_name = "Home"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Home"]
+
+[triggers]
+crons = ["*/5 * * * *"]

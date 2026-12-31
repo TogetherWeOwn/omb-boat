@@ -1,0 +1,81 @@
+# Private Home bookmark
+
+This first stage wakes one preconfigured small or default Boat sandbox.
+It has no provisioning route. Use disposable fixtures only. Do not deploy
+this stage. Signed Home sessions and consent, backup and sleep still need
+the Home protocol crate. Until then, the alarm keeps checking a running VM
+and can keep extending its TTL.
+
+## Run locally
+
+Use stable Rust with Clippy, rustfmt, the wasm32-unknown-unknown target,
+wasm-bindgen-cli 0.2.130 and Node 24. From this directory run
+
+```sh
+cargo fmt --all --check
+cargo test --workspace --locked
+cargo clippy --workspace --locked --all-targets -- -D warnings
+./build.sh
+npm ci --ignore-scripts
+npm test
+```
+
+The tests run the compiled Wasm on workerd via Miniflare with synthetic
+bindings and outbound services. They need no account or browser. Wrangler
+runs the same build script. The JavaScript module binds Wasm to Workers
+fetch, WebSocket upgrades, streaming bodies, timers, secrets, SQLite-backed
+Durable Object storage and alarms. Rust owns the session signature,
+admission checks, Boat requests and lifecycle.
+
+## Bindings
+
+Use one Worker and one SQLite Durable Object named `home` in the `HOME`
+namespace. Keep that namespace across releases. Keep all values below in
+Worker secrets and out of Git, logs and build output.
+
+| Name | Value |
+| --- | --- |
+| PUBLIC_ORIGIN | Exact HTTPS workers.dev origin, without a trailing slash |
+| BOAT_MACHINE_ID | Fixed sandbox ID |
+| BOAT_ORIGIN | Exact private HTTPS origin for hosted port 8787 on that sandbox |
+| BOAT_PORT_AUTH | Raw private port token for the Boat cookie |
+| BOAT_API_KEY | Key restricted to that sandbox, with sandbox.read, sandbox.update, sandbox.resume, sandbox.stop, exec and account.read for limits |
+| RUNTIME_TOKEN | Separate supervisor key |
+| OWNER_KEY | Separate personal bookmark key |
+
+Generate each personal and supervisor key from 32 random bytes, encoded as
+unpadded base64url. Authenticate at the root with a form POST. The signed
+host-only cookie lasts seven days. Rotate OWNER_KEY to invalidate it.
+The private supervisor must strip the port cookie and runtime header,
+restore the public Host and Origin, and protect all upstream paths.
+Expose only its loopback listener through Boat private hosting. Never
+publish the port token in a link.
+
+## Wake behavior
+
+Every cold check verifies the sandbox ID, subdomain, size, state and TTL.
+A resume requires a restorable archive, fresh personal wallet limits,
+an available concurrent slot and start in every window, a zero next start
+charge, and enough included time for the 15-minute TTL plus one minute.
+Use only a personal sandbox billed to that same wallet. The API does
+not reserve capacity against other users of a shared account. Disable
+paid starts and overage at the account before live use.
+
+A lost resume reply leaves the archive timestamp in durable storage.
+Repeated visits inspect the sandbox. They never resend for the same
+archive without a definite rejection. If the machine remains archived,
+check the provider before intervention. There is no automatic replacement.
+
+A running machine needs a valid stock health response. A failed check
+allows only the fixed supervisor start command, at most once per minute.
+An HTML visit refreshes every three seconds while starting. Other requests
+receive 503 and Retry-After. The readiness window is 90 seconds across
+visits. Failed checks show a retry link. A confirmed ready result can
+serve concurrent requests for ten seconds. An alarm checks the TTL every
+minute. A five-minute cron reconciles a missed alarm. The Worker requests
+only an extension within included time and verifies the new expiry. It
+cannot prevent provider auto-stop if quota or connectivity runs out.
+
+For rollback, disable the public entry point and cron, preserve the
+namespace, and reconcile the VM and alarm before reverting the code.
+Disabling HTTP alone leaves Durable Object alarms active.
