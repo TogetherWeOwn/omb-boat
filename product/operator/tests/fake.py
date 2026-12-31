@@ -350,8 +350,15 @@ def curl():
                 reply({"paused": False})
             else:
                 state["paused"] = True
+                state["pauseRevision"] = state.get("pauseRevision", 0) + 1
+                state["pauseId"] = f'{state["pauseRevision"]:032x}'
                 save(state)
-                reply({"paused": True})
+                if state.get("lostPauseReply"):
+                    die()
+                pause_id = "INVALID" if state.get("invalidPauseId") else state["pauseId"]
+                reply({"paused": True, "pauseId": pause_id})
+        elif url.path == "/_omb/status":
+            reply({"paused": bool(state.get("paused"))})
         elif url.path == "/_omb/activate":
             body = json.loads(json.loads(dict(config)["data-binary"]))
             target = body["boatMachineId"]
@@ -360,8 +367,10 @@ def curl():
                 reply({"paused": True})
             elif not state["paused"] and body == state.get("acceptedActivation"):
                 reply({"paused": False, "boatMachineId": target})
-            elif (not state["paused"] or
-                  any(body[k] != state["head"][k] for k in ("generation", "sha256"))):
+            elif (not state["paused"]
+                  or ((not state.get("allowMissingPauseId") or "pauseId" in body)
+                      and body.get("pauseId") != state.get("pauseId"))
+                  or any(body[k] != state["head"][k] for k in ("generation", "sha256"))):
                 status = 409
                 reply({"paused": state["paused"]})
             else:

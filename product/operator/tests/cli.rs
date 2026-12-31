@@ -732,8 +732,152 @@ fn lost_activation_reply_replays_the_same_intent_after_worker_progress() {
     lab.ok(&export);
     lab.ok(&activate);
     lab.ok(&activate);
-    assert_eq!(lab.count("https:/_omb/activate"), 2);
+    assert_eq!(lab.count("https:/_omb/activate"), 3);
     assert_eq!(lab.count("worker:activated"), 1);
+}
+
+#[test]
+fn delayed_activation_cannot_clear_a_newer_pause() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    lab.ok(&lab.install_args("recover"));
+    lab.ok(&["start"]);
+    lab.issue();
+
+    let activate = ["activate", "--vault", lab.vault()];
+    lab.provider_change(|p| {
+        p["allowMissingPauseId"] = json!(true);
+        p["lostActivationReply"] = json!(true);
+    });
+    lab.fails(&activate, "private HTTPS request failed");
+    let recorded = lab.settings();
+    let mut conflicting = recorded.clone();
+    conflicting["machine"]["activation_request"]["pauseId"] =
+        json!("f0000000000000000000000000000001");
+    private_json(&lab.operator.join("state.json"), &conflicting);
+    lab.fails(&activate, "does not match the recorded pause");
+    assert_eq!(lab.count("https:/_omb/activate"), 1);
+    private_json(&lab.operator.join("state.json"), &recorded);
+
+    lab.provider_change(|p| {
+        p["paused"] = json!(true);
+        p["pauseRevision"] = json!(2);
+        p["pauseId"] = json!("00000000000000000000000000000002");
+        p["lostActivationReply"] = json!(false);
+    });
+    lab.fails(&activate, "HTTP 409");
+    assert_eq!(lab.provider()["paused"], true);
+    assert_eq!(lab.count("worker:activated"), 1);
+    lab.fails(&["pause"], "activation is unresolved");
+    assert_eq!(lab.count("https:/_omb/pause"), 1);
+
+    lab.ok(&["pause", "--refresh"]);
+    lab.ok(&activate);
+    assert_eq!(lab.provider()["paused"], false);
+    assert_eq!(
+        lab.provider()["acceptedActivation"]["pauseId"],
+        lab.provider()["pauseId"]
+    );
+    assert_eq!(lab.count("worker:activated"), 2);
+    lab.provider_change(|p| {
+        p["paused"] = json!(true);
+        p["pauseRevision"] = json!(4);
+        p["pauseId"] = json!("00000000000000000000000000000004");
+    });
+    lab.fails(&activate, "HTTP 409");
+    assert_eq!(lab.provider()["paused"], true);
+    assert_eq!(lab.count("worker:activated"), 2);
+}
+
+#[test]
+fn interrupted_pause_receipt_is_reacquired_before_fencing_and_reused_on_retry() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.provider_change(|p| p["lostPauseReply"] = json!(true));
+    lab.fails(&["pause"], "private HTTPS request failed");
+
+    lab.provider_change(|p| {
+        p["lostPauseReply"] = json!(false);
+        p["invalidPauseId"] = json!(true);
+    });
+    lab.fails(&["pause"], "invalid Worker pause ID");
+    lab.provider_change(|p| p["invalidPauseId"] = json!(false));
+    lab.ok(&["pause"]);
+    lab.ok(&["pause"]);
+    let pause = lab.provider()["pauseId"].clone();
+    assert_eq!(lab.count("https:/_omb/pause"), 3);
+
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    lab.ok(&lab.install_args("recover"));
+    lab.ok(&["start"]);
+    lab.issue();
+    lab.ok(&["activate", "--vault", lab.vault()]);
+    lab.fails(&["pause"], "already confirmed activation");
+    assert_eq!(lab.count("https:/_omb/pause"), 3);
+    assert_eq!(lab.provider()["acceptedActivation"]["pauseId"], pause);
+}
+
+#[test]
+fn lost_pause_reply_does_not_repause_an_active_worker() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.provider_change(|p| p["lostPauseReply"] = json!(true));
+    lab.fails(&["pause"], "private HTTPS request failed");
+
+    lab.provider_change(|p| {
+        p["lostPauseReply"] = json!(false);
+        p["paused"] = json!(false);
+    });
+    lab.fails(
+        &["pause"],
+        "pause outcome is unresolved while the Worker is active",
+    );
+    lab.fails(
+        &["fence", "--vault", lab.vault()],
+        "pause outcome is unresolved while the Worker is active",
+    );
+    assert_eq!(lab.count("https:/_omb/pause"), 1);
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(lab.count("boat:stop"), 0);
+}
+
+#[test]
+fn old_fenced_journal_requires_a_fresh_pause_receipt() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["fence", "--vault", lab.vault()]);
+
+    let mut legacy = lab.settings();
+    legacy.as_object_mut().unwrap().remove("maintenance");
+    private_json(&lab.operator.join("state.json"), &legacy);
+    lab.fails(&lab.install_args("recover"), "record a Worker pause");
+    assert_eq!(lab.count("boat:new"), 1);
+    lab.ok(&["pause"]);
+    lab.ok(&lab.install_args("recover"));
+    lab.ok(&["start"]);
+    lab.issue();
+
+    let mut legacy = lab.settings();
+    legacy["machine"]["activation"] = json!("pending");
+    legacy["machine"]
+        .as_object_mut()
+        .unwrap()
+        .remove("activation_request");
+    private_json(&lab.operator.join("state.json"), &legacy);
+    let activate = ["activate", "--vault", lab.vault()];
+    lab.fails(&activate, "legacy activation");
+    assert_eq!(lab.count("https:/_omb/activate"), 0);
+    lab.ok(&["pause", "--refresh"]);
+    lab.ok(&activate);
 }
 
 #[test]

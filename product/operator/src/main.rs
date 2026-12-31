@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use backup::{Edge, Pin, Vault, binary};
+use backup::{ActivationRequest, Edge, PauseId, PauseReply, Pin, Vault, binary};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use boat::{ACTIONS, Boat, Hosting, Key, Sandbox, StartReply};
@@ -82,7 +82,11 @@ enum Action {
         issue_key: bool,
     },
     /// Ask the Worker to pause and drain lifecycle operations.
-    Pause,
+    Pause {
+        /// Deliberately begin a new pause instead of resuming the recorded request.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Download and independently verify the Worker backup chain and advance the local pin.
     Export {
         #[arg(long)]
@@ -241,6 +245,7 @@ struct Machine {
     restored_tree: Option<TreeIdentity>,
     #[serde(default)]
     activation: Activation,
+    activation_request: Option<ActivationRequest>,
     resume_pending: bool,
     transfer: Option<Ipv4Addr>,
     worker_key: WorkerKey,
@@ -259,6 +264,7 @@ impl Machine {
             restore_parent: None,
             restored_tree: None,
             activation: Activation::Unrequested,
+            activation_request: None,
             resume_pending: false,
             transfer: None,
             worker_key: WorkerKey::Unissued,
@@ -272,12 +278,34 @@ impl Machine {
     }
 }
 
+#[derive(Default, Deserialize, Serialize)]
+#[serde(tag = "state", content = "pauseId", rename_all = "kebab-case")]
+enum Maintenance {
+    #[default]
+    Unrequested,
+    Requesting,
+    Paused(PauseId),
+}
+
+impl Maintenance {
+    fn pause_id(&self) -> Result<&PauseId> {
+        match self {
+            Self::Paused(id) => Ok(id),
+            _ => Err(anyhow!(
+                "record a Worker pause with its acknowledged pause ID first"
+            )),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct State {
     version: u8,
     settings: Settings,
     home: Home,
     machine: Machine,
+    #[serde(default)]
+    maintenance: Maintenance,
     fenced: Vec<Fence>,
 }
 
@@ -940,6 +968,61 @@ impl Operator {
         Ok(true)
     }
 
+    fn pause(&mut self, refresh: bool) -> Result<()> {
+        if refresh {
+            self.state.machine.activation = Activation::Unrequested;
+            self.state.machine.activation_request = None;
+            self.state.maintenance = Maintenance::Requesting;
+            self.save()?;
+        } else {
+            match self.machine().activation {
+                Activation::Pending => {
+                    return Err(anyhow!(
+                        "activation is unresolved; replay it or deliberately start a new pause with --refresh"
+                    ));
+                }
+                Activation::Confirmed => {
+                    return Err(anyhow!(
+                        "Worker already confirmed activation; start a new pause deliberately with --refresh"
+                    ));
+                }
+                Activation::Unrequested => (),
+            }
+            match self.state.maintenance {
+                Maintenance::Paused(_) => {
+                    ensure!(
+                        self.edge().paused()?,
+                        "Worker is active despite the recorded pause; start a new pause deliberately with --refresh"
+                    );
+                    return Ok(());
+                }
+                Maintenance::Requesting => {
+                    ensure!(
+                        self.edge().paused()?,
+                        "pause outcome is unresolved while the Worker is active; use --refresh to deliberately start another pause"
+                    );
+                }
+                Maintenance::Unrequested => {
+                    self.state.maintenance = Maintenance::Requesting;
+                    self.save()?;
+                }
+            }
+        }
+        match self.edge().pause()? {
+            PauseReply::Draining => {
+                self.state.maintenance = Maintenance::Unrequested;
+                self.save()?;
+                Err(anyhow!(
+                    "Worker is still draining (HTTP 409); retry the pause"
+                ))
+            }
+            PauseReply::Paused(pause_id) => {
+                self.state.maintenance = Maintenance::Paused(pause_id);
+                self.save()
+            }
+        }
+    }
+
     fn fence(&mut self, vault: &Path, proof: Option<LossProof>) -> Result<()> {
         if self.machine().phase == Phase::Fenced {
             let retired = self
@@ -964,7 +1047,7 @@ impl Operator {
             .pin()?
             .context("export and verify the final Worker backup first")?;
         self.vault(vault).verify(&pin)?;
-        self.edge().control("/_omb/pause", "", None)?;
+        self.pause(false)?;
         ensure!(
             self.edge().head()? == pin,
             "export the paused Worker's final head before fencing"
@@ -1030,7 +1113,15 @@ impl Operator {
 
     fn recover(&mut self, runtime: &Path, vault: &Path, source: Option<Ipv4Addr>) -> Result<()> {
         self.check_fences()?;
-        if self.machine().phase == Phase::Fenced {
+        let replacing = self.machine().phase == Phase::Fenced;
+        ensure!(
+            replacing || self.machine().restore.is_some(),
+            "fence the old writer before provisioning a replacement"
+        );
+        if !matches!(self.machine().phase, Phase::Installed | Phase::Ready) {
+            self.state.maintenance.pause_id()?;
+        }
+        if replacing {
             let retired = self
                 .state
                 .fenced
@@ -1045,10 +1136,6 @@ impl Operator {
             self.state.machine = Machine::new(Some(retired.pin.clone()))?;
             self.save()?;
         }
-        ensure!(
-            self.machine().restore.is_some(),
-            "fence the old writer before provisioning a replacement"
-        );
         self.install(runtime, vault, source)
     }
 
@@ -1064,10 +1151,14 @@ impl Operator {
         );
         self.check_fences()?;
         let id = self.machine().id()?.to_owned();
-        if self.machine().activation == Activation::Confirmed {
-            return Ok(());
+        if self.machine().activation != Activation::Unrequested {
+            ensure!(
+                self.machine().activation_request.is_some(),
+                "legacy activation has no pause ID; use pause --refresh before activating"
+            );
         }
         if self.machine().activation == Activation::Unrequested {
+            let pause_id = self.state.maintenance.pause_id()?.clone();
             let WorkerKey::Issued { key } = &self.machine().worker_key else {
                 return Err(anyhow!(
                     "export and deploy the replacement's private bindings first"
@@ -1092,14 +1183,40 @@ impl Operator {
                 "local pin no longer matches the replacement"
             );
             local.verify(&pin)?;
+            self.state.machine.activation_request = Some(ActivationRequest {
+                generation: pin.generation,
+                sha256: pin.sha256.clone(),
+                boat_machine_id: id.clone(),
+                pause_id,
+            });
             self.state.machine.activation = Activation::Pending;
             self.save()?;
         }
 
-        let body = json!({"generation": pin.generation, "sha256": pin.sha256, "boatMachineId": id})
-            .to_string();
-        self.edge().control("/_omb/activate", &body, Some(&id))?;
+        let request = self
+            .machine()
+            .activation_request
+            .as_ref()
+            .context("missing saved activation request")?;
+        ensure!(
+            request.boat_machine_id == id
+                && request.generation == pin.generation
+                && request.sha256 == pin.sha256,
+            "saved activation does not match the recorded restore pin and machine"
+        );
+        let confirmed = self.machine().activation == Activation::Confirmed;
+        if !confirmed {
+            ensure!(
+                &request.pause_id == self.state.maintenance.pause_id()?,
+                "saved activation does not match the recorded pause"
+            );
+        }
+        self.edge().activate(request)?;
+        if confirmed {
+            return Ok(());
+        }
         self.state.machine.activation = Activation::Confirmed;
+        self.state.maintenance = Maintenance::Unrequested;
         self.save()
     }
 }
@@ -1160,6 +1277,7 @@ fn run(cli: Cli) -> Result<()> {
                     export_key: token()?,
                 },
                 machine: Machine::new(None)?,
+                maintenance: Maintenance::Unrequested,
                 fenced: Vec::new(),
             });
             private::write(&path, &state)?;
@@ -1213,8 +1331,8 @@ fn run(cli: Cli) -> Result<()> {
                 "Protected key request saved. Import the response from a Boat owner."
             }
         }
-        Action::Pause => {
-            operator.edge().control("/_omb/pause", "", None)?;
+        Action::Pause { refresh } => {
+            operator.pause(refresh)?;
             "Worker confirmed its control loop is paused."
         }
         Action::Export { vault } => {

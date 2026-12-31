@@ -148,7 +148,8 @@ generation.
 ## Recover after disk loss or retire the primary
 
 1. Run `op pause`. If the Worker reports HTTP 409, let in-flight control
-   drain and repeat. Keep the same Worker and its durable namespace.
+   drain and repeat. A successful response records the Worker-issued pause ID
+   in the private operator journal. Keep the same Worker and its durable namespace.
 2. Run `op export --vault "$vault_bin"` against the paused Worker. The local
    head must match its final committed generation and SHA-256 digest.
 3. Run `op fence --vault "$vault_bin"`. The operator confirms pause,
@@ -180,8 +181,8 @@ generation.
 7. Run `op start` and export replacement bindings using a new scoped key.
    Deploy them through the approved private flow to the same paused Worker.
    Then run `op activate --vault "$vault_bin"`. The Worker must confirm
-   the exact pinned generation and the deployed replacement machine ID
-   before accepting traffic and alarms. Verify the private bookmark and the
+   the recorded pause ID, exact pinned generation and digest, and deployed
+   replacement machine ID before accepting traffic and alarms. Verify the private bookmark and the
    Worker's resumed wake schedule under the deployment approval.
 
 If you abort before revoking the old key, activate the original bindings
@@ -213,10 +214,19 @@ unresolved. A lost publication reply can be reconciled by matching the final
 directory's device and inode. Keep every accepted archive and pin. Root-only
 staging retains its encrypted inputs and protected key.
 
+If a pause reply is lost and the Worker still reports paused, repeat
+`op pause` to obtain a fresh pause ID. If it reports active, the operator
+leaves the Worker active. Use `op pause --refresh` only when deliberately
+starting new maintenance. Journals that predate pause IDs require a new
+pause before recovery or activation. If a legacy activation is already
+recorded, use the deliberate refresh command.
+
 If the activation reply is lost, rerun `op activate` with the same operator
 directory. The Worker must support replay of the exact activation request.
-The operator journals that request before dispatch. Retry uses the same Boat
-ID and restored pin even after Worker wake, sleep, or backup progress.
+The operator journals the pause ID, restore pin and Boat ID before dispatch
+and submits the same request on retry. A newer pause invalidates that
+request. The operator leaves the newer pause in place. A deliberate refresh
+starts a new activation intent with a new acknowledged pause ID.
 
 ## Run the synthetic checks
 

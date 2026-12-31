@@ -31,25 +31,92 @@ impl Pin {
     }
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String")]
+pub struct PauseId(String);
+
+impl TryFrom<String> for PauseId {
+    type Error = anyhow::Error;
+
+    fn try_from(id: String) -> Result<Self> {
+        ensure!(
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "invalid Worker pause ID"
+        );
+        Ok(Self(id))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationRequest {
+    pub generation: u64,
+    pub sha256: String,
+    pub boat_machine_id: String,
+    pub pause_id: PauseId,
+}
+
+pub enum PauseReply {
+    Draining,
+    Paused(PauseId),
+}
+
 pub struct Edge<'a> {
     pub origin: &'a str,
     pub export_key: &'a str,
 }
 
 impl Edge<'_> {
-    pub fn control(&self, path: &str, body: &str, target: Option<&str>) -> Result<()> {
+    pub fn pause(&self) -> Result<PauseReply> {
         let auth = format!("Bearer {}", self.export_key);
         let request = Request {
             origin: self.origin,
-            path,
+            path: "/_omb/pause",
             headers: &[("Authorization", &auth)],
-            body: Some(body),
+            body: Some(""),
+        };
+        let (status, reply): (_, Value) = request.response()?;
+        if status == 409 {
+            return Ok(PauseReply::Draining);
+        }
+        ensure!(status == 200, "private endpoint returned HTTP {status}");
+        ensure!(reply["paused"] == true, "Worker did not confirm pause");
+        let pause_id = reply["pauseId"]
+            .as_str()
+            .context("Worker did not return its pause ID")?;
+        Ok(PauseReply::Paused(PauseId::try_from(pause_id.to_owned())?))
+    }
+
+    pub fn paused(&self) -> Result<bool> {
+        let auth = format!("Bearer {}", self.export_key);
+        let request = Request {
+            origin: self.origin,
+            path: "/_omb/status",
+            headers: &[("Authorization", &auth)],
+            body: None,
+        };
+        let reply: Value = request.json()?;
+        reply["paused"]
+            .as_bool()
+            .context("Worker status did not confirm its pause state")
+    }
+
+    pub fn activate(&self, activation: &ActivationRequest) -> Result<()> {
+        let auth = format!("Bearer {}", self.export_key);
+        let body = serde_json::to_string(activation)?;
+        let request = Request {
+            origin: self.origin,
+            path: "/_omb/activate",
+            headers: &[("Authorization", &auth)],
+            body: Some(&body),
         };
         let reply: Value = request.json()?;
         ensure!(
-            reply["paused"] == target.is_none()
-                && target.is_none_or(|id| reply["boatMachineId"] == id),
-            "unexpected Worker maintenance reply"
+            reply["paused"] == false && reply["boatMachineId"] == activation.boat_machine_id,
+            "unexpected Worker activation reply"
         );
         Ok(())
     }
