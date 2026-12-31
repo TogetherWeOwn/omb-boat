@@ -15,9 +15,8 @@ verified backup chain.
 
 ## Check the versions and accounts
 
-- Use the stock OpenMausBot source revision
-  `4e0eaa556301a05f2711eba6f79ff804c23f114c` and the runtime's pinned image
-  `ghcr.io/milind-soni/openmausbot-cloud-home@sha256:34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767`.
+- Use the stock OpenMausBot source and immutable image digest pinned by the
+  reviewed Home adapter and runtime. Record both for the candidate.
   The compatibility scope is personal browser access and native Home power
   and routine behavior. Treat managed desktop pairing, team Homes, model
   access, credits, Connected Apps, and other vendor services as separate
@@ -25,11 +24,11 @@ verified backup chain.
   contact upstream services. The pilot used synthetic data without model
   or messaging credentials. See the [source compatibility notes](compatibility.md).
 - On the control host use the official Boat CLI executable, curl 8.4 or newer
-  with its normal certificate store, and a synchronized clock. Boat CLI
-  **1.0.210** was observed in the pilot. Record the version you actually
-  verify. The operator invokes the executable with `--org personal --no-update`
-  and uses the CLI's existing sign-in. Keep owner access available privately
-  for scoped key issuance and retirement. [Official Boat CLI](https://docs.boat.dev/cli-reference)
+  with its normal certificate store, and a synchronized clock. Record the
+  actual CLI version. The operator invokes the executable with
+  `--org personal --no-update` and uses the CLI's existing sign-in. Keep owner
+  access available privately for scoped key issuance and retirement.
+  [Official Boat CLI](https://docs.boat.dev/cli-reference)
 - Use the intended personal Boat wallet. Check `boat limits` in that scope,
   your current reservations and the sandbox list before any start. For the
   included-only run, configure extra starts to fail and keep paid continuation
@@ -50,14 +49,29 @@ verified backup chain.
   can consume the margin. Keep other account activity out of the window.
   Wallet funds do not supply included time. If limits or ownership cannot
   be confirmed, wait and recheck. [Boat billing](https://docs.boat.dev/billing#wallet)
-- Use the intended **Cloudflare Workers Free** account with MFA and a
-  `workers.dev` subdomain. Verify the account and Worker name in your local
+- For a Free deployment, use **Cloudflare Workers Free** with a SQLite
+  Durable Object. Use MFA and a `workers.dev` subdomain. Verify the account
+  and Worker name in your local
   Wrangler session. Keep deployment access scoped to that account and off
   the Boat machine. The supplied `wrangler.toml` binds `HOME` to the `Home`
   class with the `v1` SQLite migration. The instance is named `home`.
   Preserve the name, account and namespace after first deploy. Free quotas
   are shared and can interrupt availability.
   [SQLite Durable Objects on Free](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+
+### Monitor Cloudflare usage
+
+On an approved metered plan, check Worker requests and CPU time, Durable
+Object requests and duration, SQLite rows read and written, and stored
+bytes. Check usage during both idle and active periods. Cron, alarms and
+retained archives can consume resources even without bookmark visits.
+The pilot's calendar-window analytics showed low usage. Those windows
+are operational measurements. Reconcile them against billing for the
+actual subscription period and the posted invoice. No bill ceiling was
+confirmed. Cloudflare's usage controls cover selected estimated charges.
+Check the exclusions for stored data and subscription fees before
+relying on a spending limit.
+[Cloudflare spend management](https://developers.cloudflare.com/billing/manage/spend-management)
 
 ## Prepare the control host
 
@@ -80,7 +94,11 @@ the corresponding `omb-operator`, `omb-runtime` and `omb-vault` release
 binaries. Set `boat_cli` to the absolute path of the official executable.
 Build the runtime and Vault binaries for the target Boat Linux system.
 
-Check the personal wallet and existing Home reservations privately.
+Run the operator and the official CLI in the same dedicated local sign-in
+profile. Use a short private path to the CLI home so OpenSSH can create its
+control socket. Keep the existing hold file visible from that profile.
+Check the personal wallet and existing Home reservations privately before
+starting.
 
 ```sh
 "$boat_cli" --org personal --no-update limits
@@ -164,18 +182,25 @@ op bindings --approved-private-deployment --key-file "$issued_key_file"
 ```
 
 The exact actions are `sandbox.read,sandbox.resume,sandbox.update,sandbox.stop,exec,account.read`.
-The operator checks the scope and live key record, reads the assigned sandbox
-with the key and checks that it cannot see account key records. If the
+The operator accepts Boat's scoped UUID key record and the supported legacy
+record format. It checks the provider record, exact actions and one-machine
+scope, reads the assigned sandbox with the key, and checks that it cannot
+see account key records. Keep the owner-issued JSON protected through import
+and readback. If the
 local operator session can issue keys, `--issue-key` can replace the manual
 owner issuance and import. Keep broad credentials and the owner session on
-the control host. Save the expiry privately. Later acceptance tests use a
-different key scoped to `sandbox.read` on the test sandbox.
+the control host. Save the expiry privately. For acceptance, issue a separate
+key with the same official command using `--sandbox` for the drill's exact
+machine and `--actions sandbox.read`. Use the read-only key only in the
+protected drill configuration for provider periods and stop receipts.
+It is separate from the Worker's control key and the CLI's sign-in.
 [Boat key creation and revocation](https://docs.boat.dev/cli-reference#boat-api-key)
 
-Prepare the edge build with Node 24, stable Rust, the
-`wasm32-unknown-unknown` target, and `wasm-bindgen-cli` 0.2.130. Use a
-verified local Wrangler 4 version with both deploy flags, and record its
-version with the release. Use `wrangler login` locally as needed and verify
+Prepare the edge build with the Node and Rust toolchain from the candidate's
+edge README, the `wasm32-unknown-unknown` target, and the matching
+`wasm-bindgen-cli`. Use a verified local Wrangler version that supports
+both deploy flags, and record the versions with the release. Use
+`wrangler login` locally as needed and verify
 the intended account with `wrangler whoami`. For an approved deployment,
 set `worker_name` to the name selected for the exact public origin and
 `bindings_file` to the absolute path of the mode-0600
@@ -192,8 +217,10 @@ Keep all credentials in that private JSON file as Worker secrets. Confirm
 the deployed origin matches the configured origin. Save the Worker revision
 and binding-file reference privately. Open the bookmark and enter the
 `OWNER_KEY` in the login form. The Worker issues a seven-day host-only
-cookie and uses signed, short-lived native pairing to establish and verify
-the stock owner session. An anonymous request must be denied access to the
+cookie. At the bookmark, it checks any existing stock owner session and
+uses signed native pairing when the stock cookie is missing, expired or
+rejected. It verifies the new session before returning the stock cookie.
+An anonymous request must be denied access to the
 app and must leave a stopped sandbox off. Keep the bookmark, cookies and
 private Boat port out of public output. After key issuance the Worker owns
 normal resume and sleep.
@@ -249,8 +276,9 @@ sleep flow capture them. Verify the resulting external pin and keep clients
 off the bookmark through cutover. For an unexpected loss, start with the
 last available verified generation and account for writes it missed.
 
-1. Run `op pause`. Repeat HTTP 409 after the Worker has drained. Confirm
-   the exact Worker and its namespace. Pause blocks new Worker traffic.
+1. Run `op pause`. On HTTP 409, let in-flight control drain and retry.
+   The operator saves the returned `pauseId` in its private journal.
+   Confirm the exact Worker and namespace. Pause blocks new Worker traffic.
    Account for existing streams and any other writers or control clients.
 2. Run `op export --vault "$vault_bin"` and verify that the independent
    pin matches the paused Worker's final generation and SHA-256. If either
@@ -259,7 +287,8 @@ last available verified generation and account for writes it missed.
    for a lost Worker namespace and no way to recover uncaptured writes.
 3. Run `op fence --vault "$vault_bin"`. This checks the pin again,
    retires the exact old Boat key and normally stops the old writer if it
-   is still running. Confirm the provider's final offline state. If
+   is still running. Confirm a terminal stopped or archived state and a
+   retained snapshot. A pending, failed or forced stop is insufficient. If
    revocation needs the owner, use the exact key ID in
    `key-retirement.json` with `boat --org personal api-key revoke ID`,
    then repeat `fence`. If Boat confirms permanent writer loss, supply
@@ -267,27 +296,40 @@ last available verified generation and account for writes it missed.
    `providerReference` and `writerPermanentlyUnavailable: true`. A timeout
    or missing list entry alone gives no such proof.
 4. Run `op recover --runtime "$runtime_bin" --vault "$vault_bin"`. It
-   verifies the independent pin, restores into root-only staging and
-   publishes the verified data tree with the original numeric ownership.
+   verifies the independent pin, records the identity of root-only staging
+   before restore, and publishes the verified data tree with the original
+   numeric ownership. Keep the replacement offline while staging or
+   publication is unresolved.
    The clean replacement keeps the stock Home UUID, bootstrap secret and
    data. It gets a different Boat ID, new private port and runtime token.
    After fencing, keep the old writer offline and retain its data and the
    accepted evidence.
 5. Run `op start` and use the same `bindings` workflow to issue and export
    the replacement's scoped key. Deploy those bindings to the **same paused
-   Worker**. Run `op activate --vault "$vault_bin"`. It checks the deployed
-   replacement ID and exact pin before allowing traffic and alarms. Confirm
-   authenticated access at the old bookmark, read back a known restored
+   Worker**. Run `op activate --vault "$vault_bin"`. Activation requires
+   the latest acknowledged pause ID, exact pinned generation and SHA-256,
+   and deployed replacement Boat ID. Confirm authenticated access at the
+   old bookmark, read back a known restored
    write, and verify a new durable write and the resumed sleep/wake schedule.
    Record the last acknowledged write and the actual loss window.
 
-If activation loses its reply, keep clients out and retry the same
-`op activate` while the binding and pin are still current. The Worker
-can return the recorded result without scheduling another alarm.
-A newer pin, a new pause or a retired machine invalidates that retry.
-Check the authenticated status and exported head before changing anything.
-While paused, status still identifies the recorded writer after replacement
-bindings are deployed. Committed activation switches the reported ID.
+If a pause reply is lost and the Worker still reports paused, repeat
+`op pause` to obtain a fresh pause ID. If it reports active, resolve any
+pending activation first. Use `op pause --refresh` only to deliberately
+start new maintenance. A journal without a pause ID needs an acknowledged
+pause before recovery or activation. Keep other control clients idle so
+a separate pause cannot replace the ID during cutover.
+
+If activation loses its reply, keep clients out and rerun `op activate`
+with the same journal. On an active Worker, it matches the machine ID,
+pause ID, generation and digest against `lastActivation` in authenticated
+status. That receipt can confirm the saved activation even after backups
+advance the current pin. If the Worker is still paused and the activation
+is pending, it can replay the saved request. The Worker refuses a stale
+request after a newer pause or pin. An active Worker with a missing or
+different receipt leaves activation unresolved. While paused, status still
+identifies the recorded writer after replacement bindings are deployed.
+Committed activation switches the reported ID.
 
 ## Change credentials, update or roll back
 
@@ -324,22 +366,25 @@ export, fencing and restore on a clean machine using its latest pin.
 
 For Worker rollback, confirm pause and reconcile the VM, freeze and alarm.
 Control public access and cron during the rollback. Turning off HTTP leaves
-Durable Object alarms active. Restore only compatible code with the current
-bindings and namespace. Earlier code may be unable to read streamed
-generations or respect current lifecycle state. Verify maintenance, app
-readiness, archive readback and the next alarm before reopening access.
+Durable Object alarms active. Keep a tested Worker and operator fallback
+pair. Use it only if both versions understand the current backup format,
+namespace, operator journal, pause IDs and activation receipts. Preserve
+the current active machine's bindings and the newest verified pin. Keep
+the system paused if the fallback cannot safely read current state.
+Verify maintenance, app readiness, archive readback and the next alarm
+before reopening access.
 
 ## Troubleshoot a failed step
 
 | Symptom | What to check |
 | --- | --- |
-| Create or resume reply lost | Run `op status` and inspect the same machine and exact labels using the official Boat CLI in the personal wallet. A failed lookup gives no evidence that the machine is absent. Preserve the journal and reconcile with Boat before retrying the same step. An unresolved create or resume can remain blocked even on retry. Do not initialize a new operator state to clear it. |
-| `inbound_closed` on file upload | For an approved retry of the same `install` or `recover`, use `--transfer-source-ipv4` with the single IPv4 address Boat sees for the control host. It opens a temporary one-host SCP exception and must confirm removal before restore or startup. After interruption, rerun with the same operator state and binaries so it can clear the recorded exception. Preserve unrelated allowlist entries. |
+| Create or resume reply lost | Run `op status` and inspect the same machine and exact labels using the official Boat CLI in the personal wallet. A failed lookup gives no evidence that the machine is absent. Preserve the journal and reconcile with Boat before retrying the same step. A definite `no_ready_machine` refusal with matching provider state allows an explicit retry and a fresh quote. An ambiguous outcome stays blocked. |
+| `inbound_closed` on file upload | For an approved retry of the same `install` or `recover`, use `--transfer-source-ipv4` with the single IPv4 address Boat sees for the control host. This temporary SCP exception requires fully enforced Boat-only inbound with an empty direct allowlist first. After interruption, rerun with the same journal and binaries. Confirm the exception is closed before restore or startup. If unrelated entries appear, retain them and reconcile the policy before proceeding. |
 | SSH reports a ControlPath too long | Use a shorter private path to the same dedicated CLI home and hold file, preserving permissions and credentials. Retry the same install on the same recorded sandbox. A dedicated CLI home whose SSH socket path exceeded the 108-byte Unix socket limit caused a transfer failure that was resolved this way. |
 | Boat is ready but the bookmark is waiting | Allow the cold Docker budget. Inspect the protected `/home/user/omb/runtime-state/runtime.log`, the pinned image pull and authenticated health privately. The bookmark refreshes HTML every three seconds while starting and shares a seven-minute readiness window. Check Boat and scoped-key validity before issuing any new operation. |
 | App returns 503 during capture, or never thaws | Check the freeze lease and Boat state. The runtime watchdog thaws on expiry. A supervisor restart reconciles its on-disk lease. The Worker thaws the matching lease on cancellation or wake. Before sending traffic, verify that the runtime and stock power are ready. Never force a stop or manually unpause during an in-flight backup decision. |
 | No alarm, missed wake or rejected stop | Compare the alarm and UTC clock with the final consent deadline, the Worker's stored state and provider wake and stop receipts. A null deadline has no scheduled workload wake. Check account limits and any paused state, then let the control loop reconcile. Keep the release hold if the unattended workload has no persisted receipt. |
-| Archive too large, interrupted transfer, or restore reply lost | Keep earlier pins, ciphertext, private staging and the journal. Retry an export in the same operator directory. Confirm a root-staged restore and its publication receipt before startup. An existing unconfirmed restore path is not a completion signal. Keep the target offline until it is reconciled. |
+| Archive too large, interrupted transfer, or restore reply lost | Keep earlier pins, ciphertext, private staging and the journal. Retry an export in the same operator directory. Retry a lost restore or publication reply with the same journal and binaries. The operator can reconcile a completed tree against the recorded staging identity and final device and inode. Keep the target offline until that readback succeeds. |
 | Worker rejects a key or the port | Check the exact current bindings, expiry, scoped key rights and the issued private-port cookie. The Boat cookie alone is expected to reach the runtime and still receive 401 without the runtime credential. For a lost key-creation reply, an owner can inspect the exact key name and retire a confirmed orphan before reissuing. Never substitute an account-wide key. |
 
 ## Release checks
@@ -374,10 +419,19 @@ product/acceptance/target/release/omb-acceptance recovery \
 Run `exercise` with empty private state and allow about 55 minutes. Two
 concurrent authenticated visits must share one cold resume. The drill
 checks a native once-only routine during an unattended interval, with a
-persisted effect before the first post-wake app read. Match both wakes
-and both completed normal stops to independent Boat records. Verify the
-reported backup pin off-Boat. Between the two commands, fence and replace
-the machine through this runbook. For `recovery`, reuse the original
+persisted effect before the first post-wake app read. For each wake,
+match one Boat period to the Worker's dispatch and acceptance counters.
+For each shutdown, capture the exact stop ID from CLI info while the
+machine is off and verify its distinct completed, unforced provider
+receipt. The stop request must follow the write acknowledgement and be
+at or after the last pre-dispatch observation. Stop completion must be
+at or before the off observation. A period can omit the stop ID. The separate receipt and edge
+counter are still required, and any stop metadata present in the period
+must agree. The drill allows the billed period to close up to 250 ms before
+the stop request. That tolerance applies only to billing order.
+
+Verify the reported backup pin off-Boat. Between the two commands, fence
+and replace the machine through this runbook. For `recovery`, reuse the original
 checkpoint with a new protected config for the already active replacement
 and its new Boat ID, incarnation and read-only key. Keep the same project,
 task, and active owner and export credentials. Confirm the same bookmark,
@@ -387,39 +441,39 @@ a fresh disposable target and empty state. `INCOMPLETE` leaves the drill
 unproven. Separately test a real browser session and WebSocket traffic,
 active-work sleep refusal, delayed alarms, and the recovery loss window.
 
-**Integration checks.** Acceptance requires the exact `boatMachineId`
-from authenticated `GET /_omb/status`. Edge `280bdd9` omitted that field.
-Use the reviewed edge revision below, which reports the bound machine,
-and verify the deployed response on each side of cutover.
-
-The second live pilot reached authenticated health but stopped at key
-import. Boat issued a scoped key with a UUID record ID. Operator
-`32e1fdc` expects a `sak_` prefix for the record ID. Verify a corrected
-candidate against the real owner-issued key and exact scope before
-deploying bindings. Keep the rejected response protected. Do not edit the
-provider record or widen the key to get past the check.
+**Integration checks.** Read authenticated `GET /_omb/status` before and
+after cutover. Check the exact `boatMachineId` and the saved activation
+receipt. For wakes, the Worker records dispatch separately from acceptance.
+It records `lastResumeHttpStatus` when headers arrive and increments
+`resumeAccepted` only for HTTP 202. A null status means no HTTP status
+was recorded for the last dispatch or no dispatch was made. A lost
+response can leave a provider start uncounted. Reconcile with Boat periods
+before retrying. Keep the acceptance check and private evidence intact.
 
 **Observed scope.** The pilot recorded native busy refusal, pairing and
 owner readback, three encrypted generations with off-VM digest checks, and
 a completed normal Boat stop. The corrected runtime reached authenticated
 owner access 45 seconds after a CLI resume on the same sandbox ID without
 a manual pull. The routine pilot used a timer inside a running VM, and
-the restore used a separate directory on the same VM. The pilot did not
-exercise the deployed Cloudflare bookmark or alarm, recover a separately
-held key on a replacement sandbox, or measure end-to-end data loss for this
-release. The separate operator installation reached private authenticated
-health in 89 seconds after the SCP path fix. Keep the live deployment held
-until a non-author has verified the affected behavior and recorded the
-remaining evidence for the exact release.
+the restore used a separate directory on the same VM. The operator
+installed a separate disposable Home, reached private authenticated
+health after the SCP path fix, and imported Boat's scoped UUID key with
+the corrected operator. Two real cold login sessions reached that Home
+through Cloudflare. The initial Worker revision lacked the expected rise
+in `resumeAccepted` during that exercise. Its cause and verification on
+the corrected revision are still open. There is no live acceptance PASS.
+Keep deployment held until the exact integrated release has independent
+evidence for the shared wake, unattended routine, and recovery on a
+replacement using the separately held key and verified chain.
 
 ### Source revisions used for this runbook
 
 | Remote branch | Revision | Source |
 | --- | --- | --- |
-| `origin/t3/operator` | `32e1fdc` | `product/operator` |
+| `origin/t3/operator` | `de1d200` | `product/operator` |
 | `origin/t3/home-bridge` | `6089660` | `product/home` |
-| `origin/t3/edge-lifecycle` | `a747f08` | `product/edge` |
+| `origin/t3/edge-lifecycle` | `354eee8` | `product/edge` |
 | `origin/t3/runtime` | `be947b9` | `product/runtime` |
-| `origin/t3/acceptance` | `a375c35` | `product/acceptance` |
+| `origin/t3/acceptance` | `e2ce66f` | `product/acceptance` |
 | `origin/main` | `4c465e3` | `product/vault` |
-| `origin/docs/operational-evidence` | `500ef38` | `docs/boat-pilot.md` |
+| `origin/docs/operational-evidence` | `666ddd8` | `docs/boat-pilot.md` |
