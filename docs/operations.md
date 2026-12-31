@@ -6,6 +6,9 @@ separate approval, exercise it with disposable data. Keep existing installs
 out of the exercise. The [release checks](#release-checks) describe the
 evidence still required before opening a real Home.
 
+Use an integrated build containing PR #23 (quick resume confirmation)
+and PR #24 (same-machine key renewal and pause reconciliation).
+
 Your permanent bookmark is a Cloudflare Worker. It admits the owner, wakes
 one Boat sandbox, and sends requests to a private supervisor on that sandbox.
 The supervisor runs the stock OpenMausBot Cloud Home image. A SQLite Durable
@@ -349,8 +352,8 @@ in place while resolving the gap.
    `--loss-proof FILE` with mode-0600 JSON containing `machineId`,
    `providerReference` and `writerPermanentlyUnavailable: true`. A timeout
    or missing list entry alone gives no such proof.
-   With the PR #24 candidate, use the personal owner CLI session for
-   fencing after renewal. The operator retires any outstanding renewal
+   Use the personal owner CLI session for fencing after renewal.
+   The operator retires any outstanding renewal
    candidate as well as the current Worker key. If the owner must revoke
    separately, follow the current `key-retirement.json` for each exact key
    and retry fencing until the operator verifies retirement.
@@ -406,21 +409,18 @@ Rotating `OWNER_KEY` invalidates the edge login cookie. A changed
 `EXPORT_KEY` must match operator maintenance and export access. Treat the
 runtime token and Boat port credential as paired with their live origin.
 Preserve the stock bootstrap identity across a restore and retain the Vault
-key for old generations. Main issues 30-day Boat control keys. On main,
-`bindings` refuses a second key import for the existing incarnation
-and controlled replacement is the supported path to a fresh key.
-It preserves owner and export access and also supports runtime or Vault
-upgrades after checking archive compatibility. `install` refuses
-changed binary hashes for an existing incarnation.
+key for old generations. Use `bindings` for initial key issuance and
+`renew-key` for replacing that key on the same machine. A controlled
+replacement preserves owner and export access and also supports runtime
+or Vault upgrades after checking archive compatibility. `install`
+refuses changed binary hashes for an existing incarnation.
 
-### Same-machine key renewal proposed in PR #24
+### Same-machine key renewal
 
-Use this procedure only on an approved build of the exact PR #24
-candidate recorded below. Main does not yet include it. Schedule
-renewal before the old key expires so rollback remains possible.
-The candidate allows renewal after old-key expiry, but that key can no
-longer control the Home. The new key must be active with a finite
-lifetime of at most 30 days from issuance.
+Schedule renewal before the old key expires so rollback remains possible.
+You can still renew after expiry. Until the replacement key is deployed,
+the expired key cannot control the Home. The new key must be active with
+a finite lifetime of at most 30 days from issuance.
 
 Keep the original sandbox, Worker, bookmark, durable namespace and
 Home settings. Home may be running or asleep. Finish any paused
@@ -457,8 +457,10 @@ operation before starting another renewal or invoking fencing.
 5. Set `candidate_key_id` from `apiKey.id` in the protected creation
    response. Run `op renew-key commit --deployed-key-id "$candidate_key_id"`.
    The operator checks the bindings file, live key and active sandbox,
-   then journals confirmation before retiring the previous key. Retry
-   the same commit if interrupted. After it records confirmation, it
+   then journals confirmation before retiring the previous key. If the
+   reply is lost, check `op status` and retry the same commit with the
+   same key ID. A `committed` renewal has recorded confirmation and
+   may still be retiring the previous key. At that point the operator
    can regenerate a missing candidate file from the saved key after
    verifying live access. If the owner must revoke separately, use
    the exact ID in `key-retirement.json` and retry the commit. Once
@@ -488,8 +490,8 @@ activation reply is lost, check authenticated `lastActivation` for the
 exact request and confirm the original binding is active. The current
 generation may have advanced since the activation.
 
-With the PR #24 candidate, finish the cancellation with
-`op pause --reconcile` using the same journal. This reads the active
+Finish the cancellation with `op pause --reconcile` using the same
+journal. This reads the active
 receipt for the same sandbox and exact acknowledged pause ID and records
 the cancellation locally. It does not submit a new pause or activate
 the Worker. Repeat reconciliation if interrupted and keep using the
@@ -632,17 +634,15 @@ Read authenticated `GET /_omb/status` before and after cutover. Check the
 exact `boatMachineId` and saved activation receipt. For wakes, the Worker
 records dispatch separately from acceptance. It records
 `lastResumeHttpStatus` when headers arrive. HTTP 202 acknowledges the
-request and increments `resumeAccepted` immediately. On main, the
-counter only recognizes HTTP 202. A successful quick resume with HTTP
-200 can therefore leave the acceptance drill incomplete.
+request and increments `resumeAccepted` immediately.
 
-The PR #23 candidate recorded below counts HTTP 200 only after a separate
-Boat read confirms that the same sandbox is `ready`, `running` or
+The Worker counts HTTP 200 only after a separate Boat read confirms
+that the same sandbox is `ready`, `running` or
 `idle`, with a future expiry and no pending stop. A delayed confirmation
 can be picked up on a later check while that dispatch is still being
-reconciled. The candidate stores the confirmed dispatch marker and the
+reconciled. The Worker stores the confirmed dispatch marker and the
 updated acceptance count in one transaction so a retry or controller
-restart cannot count that quick resume twice. This is proposed behavior.
+restart cannot count that quick resume twice.
 
 For either response, confirm one new Boat period and authenticated Home
 readiness. Header status alone cannot prove application readiness. A
@@ -681,9 +681,8 @@ unattended routine and replacement restore. [Redacted pilot record](https://gith
 
 | Reference | Revision | Source |
 | --- | --- | --- |
-| `origin/main` | `5d360e2a` | Integrated Worker with owner-form fix, Home adapter, runtime, Vault, operator and acceptance CLI |
+| `origin/main` | `74d02c60fc41574c82712ce20ed7aaee95c56e30` | Includes PR #23 quick resume confirmation |
 | PR #16 merged head | `7171d1fa` | `product/acceptance` |
 | PR #22 merged on main | `18f6788` | `product/edge/worker.mjs` |
-| PR #23 proposed | `5ea80d554e6c09c62a97de43b7acbc1d5a23a394` | Quick-resume counting in `product/edge` |
-| PR #24 proposed | `3cb054647d2aa211153c1ec36c10530a2f0c2aa7` | Key renewal and pause reconciliation in `product/operator` |
+| PR #24 | `3cb054647d2aa211153c1ec36c10530a2f0c2aa7` | Key renewal and pause reconciliation required by this guide |
 | `origin/docs/operational-evidence` | `3f242e0` | Redacted `docs/boat-pilot.md` |
