@@ -225,17 +225,25 @@ impl Lab {
         read_json(&path)
     }
 
-    fn owner_boat(&self, args: &[&str]) -> Output {
-        Command::new(self.programs.join("boat"))
+    fn owner_boat_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(self.programs.join("boat"));
+        command
             .args(["--org", "personal", "--no-update"])
             .args(args)
-            .env("OMB_OPERATOR_FIXTURE", self.root.path())
-            .output()
-            .unwrap()
+            .env("OMB_OPERATOR_FIXTURE", self.root.path());
+        command
+    }
+
+    fn owner_boat(&self, args: &[&str]) -> Output {
+        self.owner_boat_command(args).output().unwrap()
     }
 
     fn owner_create_key(&self, request: &Value) -> Output {
-        self.owner_boat(&[
+        self.owner_create_key_command(request).output().unwrap()
+    }
+
+    fn owner_create_key_command(&self, request: &Value) -> Command {
+        self.owner_boat_command(&[
             "api-key",
             "create",
             request["name"].as_str().unwrap(),
@@ -636,6 +644,29 @@ fn owner_key_inventory_fixture_emits_only_public_metadata() {
     let output = lab.owner_boat(&["api-key", "revoke", id, "--json"]);
     assert!(output.status.success());
     assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap() == json!({"ok": true}));
+}
+
+#[test]
+fn owner_key_creation_fixture_returns_its_receipt_over_the_capture_pipe() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let request = lab.prepare_renewal();
+    let redirected = lab.root.path().join("redirected-create.json");
+    let result = lab
+        .owner_create_key_command(&request)
+        .stdout(fs::File::create(&redirected).unwrap())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::metadata(&redirected).unwrap().len(), 0);
+    assert_eq!(lab.provider()["keys"].as_array().unwrap().len(), 1);
+
+    let (path, receipt) = lab.issue_candidate(&request);
+    let provider = lab.provider();
+    assert_eq!(provider["keys"].as_array().unwrap().len(), 2);
+    assert_eq!(provider["keys"][1]["metadata"], receipt["apiKey"]);
+    assert!(provider["keys"][1].get("secret").is_none());
+    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
 }
 
 #[test]

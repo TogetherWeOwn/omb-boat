@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import time
 from urllib.parse import urlparse
@@ -40,6 +41,16 @@ def reply(value):
 
 def fixture_bearer(serial):
     return f"boat_live_synthetic_key_{serial:04}"
+
+
+def write_fixture_key_creation(metadata, serial):
+    # The Rust harness captures the one-time create response on a subprocess
+    # pipe. Build it from public metadata and the deterministic test value only.
+    json.dump(
+        {"ok": True, "apiKey": public_key_metadata(metadata), "secret": fixture_bearer(serial)},
+        sys.stdout,
+    )
+    sys.stdout.write("\n")
 
 
 def public_key_metadata(record):
@@ -348,7 +359,7 @@ def boat():
         if action == "list":
             reply(key_inventory(state))
         elif action == "create":
-            if state.get("denyKeyCreate"):
+            if state.get("denyKeyCreate") or not stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode):
                 die()
             name = args[2]
             machine = args[args.index("--sandbox") + 1]
@@ -371,7 +382,7 @@ def boat():
             save(state)
             if state.get("lostKeyCreateReply"):
                 die()
-            reply({"ok": True, "apiKey": public_key_metadata(metadata), "secret": fixture_bearer(serial)})
+            write_fixture_key_creation(metadata, serial)
         elif action == "revoke":
             if state.get("denyKeyRevoke"):
                 if state.get("hideInventoryAfterDeniedRevoke"):
