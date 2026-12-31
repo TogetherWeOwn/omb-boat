@@ -1,5 +1,5 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
-  android_page, android_style_hash,
+  android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
@@ -15,6 +15,8 @@ const page = (status, body, extra = {}) => new Response(
   } },
 )
 const denied = () => page(403, "Access denied.")
+// A no-referrer document sends Origin: null on a form POST.
+const prompt = () => page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>', {"referrer-policy":"same-origin"})
 const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
 const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
   ? page(503, 'Home is starting. This page will refresh in three seconds. <a href="/">Try now</a>.', {refresh:"3", "retry-after":"3"})
@@ -56,6 +58,11 @@ export default {
       if (!req.url.startsWith(url.origin + "/")) return denied()
       const route = classify(req,env,url)
       if (route === Route.Deny) return denied()
+      if (route === Route.PairPage) return new Response(pair_page(),{headers:{
+        "content-type":"text/html;charset=UTF-8","cache-control":"private, no-store, no-transform",
+        "referrer-policy":"same-origin","x-content-type-options":"nosniff","x-robots-tag":"noindex, nofollow",
+        "content-security-policy":"default-src 'none'; script-src 'sha256-"+pair_script_hash()+"'; style-src 'sha256-"+android_style_hash()+"'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+      }})
       if (route === Route.Android) return await android(req,env,url.origin)
       // The public phone reachability probe identifies the service only.
       if (route === Route.Identity) return Response.json({app:"openmausbot"},{headers:{"cache-control":"no-store"}})
@@ -68,11 +75,7 @@ export default {
         const cookie = login(env.OWNER_KEY, url.origin, form.get("key") || "", Date.now()/1000)
         return cookie ? page(303, "", {location:"/", "set-cookie":cookie}) : denied()
       }
-      if (route === Route.Prompt) {
-        // A no-referrer document sends Origin: null on a form POST.
-        // Keep the exact Origin check while withholding cross-origin referrers.
-        return page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>', {"referrer-policy":"same-origin"})
-      }
+      if (route === Route.Prompt) return prompt()
       return await home(env).fetch(req)
     } catch { return unavailable() }
   },
@@ -115,6 +118,12 @@ async function proxy(req, env, native = false, signal) {
   headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
   headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
   if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
+  // Home's own validators describe the original HTML, before the Devices
+  // adapter. A 304 would leave a previously cached browser without it.
+  if (url.origin===env.BOOKMARK_ORIGIN && url.pathname==="/" && req.method==="GET") {
+    headers.delete("if-none-match")
+    headers.delete("if-modified-since")
+  }
   const response = await fetch(env.BOAT_ORIGIN + url.pathname + url.search, {
     method:req.method, body:req.body, headers, redirect:"manual", cache:"no-store", signal,
   })
@@ -144,13 +153,32 @@ const invalidPair = () => Response.json({code:"pairing_code_wrong",error:"Open a
   {status:401,headers:{"cache-control":"no-store"}})
 const utf8 = body => new TextDecoder("utf-8",{fatal:true}).decode(body)
 
+async function devicesShell(response) {
+  const headers=new Headers(response.headers)
+  let body=response.body
+  if (headers.has("content-encoding")) {
+    // Stock Home may gzip its proxied index. Fetch can also expose decoded
+    // bytes with the original header. Never decompress plain HTML twice.
+    const bytes=await bounded(body,1024*1024)
+    body=bytes[0]===0x1f && bytes[1]===0x8b
+      ? new Response(bytes).body.pipeThrough(new DecompressionStream("gzip"))
+      : bytes
+  }
+  for (const key of ["content-encoding","content-length","etag","last-modified"]) headers.delete(key)
+  return new HTMLRewriter().on("head",{element(head) {
+    head.prepend("<script>"+devices_script()+"</script>",{html:true})
+  }}).transform(new Response(body,{headers}))
+}
+
 // Read only small JSON replies involved in admission. Leave all other
 // responses, including the live event stream, on the streaming path.
 async function visit(io, req) {
   const url = new URL(req.url)
   const path = url.pathname
   const route = classify(req,io.env,url)
-  const pairing = route === Route.Pair
+  const redeem = route === Route.DesktopPair
+  const desktop = route === Route.Desktop
+  const pairing = route === Route.Pair || redeem
   const device = route === Route.Device
   const auth = req.headers.get("authorization") || ""
   if (route===Route.Discovery) {
@@ -161,29 +189,48 @@ async function visit(io, req) {
   if (pairing) {
     if (req.headers.has("content-encoding")) return denied()
     try { payload = utf8(await bounded(req.body,8192)) } catch { return denied() }
-    if (!phone_pair(io,path,payload)) return invalidPair()
+    if (!phone_pair(io,path,payload,undefined,redeem ? "" : undefined)) return invalidPair()
     const headers=new Headers({"content-type":"application/json"})
+    if (redeem) headers.set("origin",url.origin)
     const agent=req.headers.get("user-agent")
     if (agent) headers.set("user-agent",agent)
     req = new Request(req.url,{method:"POST",body:payload,headers})
+  } else if (desktop) {
+    const cookie=desktop_session(io,req.headers.get("cookie"),false)
+    // The owner key expires before the stock browser session. Keep its
+    // ordinary sign-in prompt available when that cookie remains.
+    if (!cookie) return path==="/" && req.method==="GET" && !url.search &&
+      !req.headers.has("upgrade") ? prompt() : denied()
+    req = new Request(req.url,req)
+    req.headers.set("cookie",cookie)
   } else if (device) {
     const tickets = url.searchParams.getAll("ticket")
     if (tickets.length && (tickets.length!==1 || path!=="/api/events" || req.method!=="GET")) return denied()
     if (!phone_device(io,auth,tickets[0])) return denied()
   } else if (route !== Route.Visit) return denied()
   if (!await io.controller.cycle(io,true)) return waiting(req)
-  if (!device && !pairing) {
+  if (!device && !pairing && !desktop) {
     const cookie = await session(io,req.method,path,req.headers.get("cookie") || "",req.headers.has("upgrade"))
     if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
   }
-  const response = await proxy(req,io.env,device || pairing)
+  const response = await proxy(req,io.env,device || (pairing && !redeem))
+  // Only extend the signed-in app shell. Never rewrite a JS bundle, user
+  // document, iframe, error page, or the operator origin.
+  if ((desktop || route===Route.Visit) && url.origin===io.env.BOOKMARK_ORIGIN &&
+      path==="/" && req.method==="GET" && response.status===200 &&
+      response.headers.get("content-type")?.split(";")[0]==="text/html") {
+    return devicesShell(response)
+  }
   if (req.method==="DELETE" && (response.ok || response.status===404) && /^\/api\/auth\/(pairing|sessions)\/[\w-]+$/.test(path)) {
     phone_revoke(io,path,"")
   }
   if (device && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
       (path==="/api/auth/session" && response.status===401))) phone_revoke(io,path,auth)
+  if (desktop && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
+      (path==="/api/auth/session" && response.status===401))) desktop_session(io,req.headers.get("cookie"),true)
+  if (redeem && !response.ok) return response.status>=500 ? unavailable() : invalidPair()
   if (!response.ok || req.method!=="POST") return response
-  const offering = route===Route.Visit && url.origin===io.env.BOOKMARK_ORIGIN && path==="/api/auth/pairing"
+  const offering = (route===Route.Visit || desktop) && url.origin===io.env.BOOKMARK_ORIGIN && path==="/api/auth/pairing"
   const ticket = device && path==="/api/auth/stream-ticket"
   if (!pairing && !offering && !ticket) return response
   const bytes = await bounded(response.body,65536)
@@ -198,6 +245,14 @@ async function visit(io, req) {
       if (info.ok) descriptor=utf8(await bounded(info.body,16384))
     } catch { /* Older Homes can pair without discovery. */ }
     phone_offer(io,reply,descriptor)
+    const geometry=phone_geometry(url.origin,reply)
+    if (geometry) return Response.json({...JSON.parse(reply),bookmarkQr:JSON.parse(geometry)},
+      {headers:{"cache-control":"private, no-store, no-transform"}})
+  }
+  if (redeem) {
+    const cookies=response.headers.getAll("set-cookie")
+    if (cookies.length!==1 || !phone_pair(io,path,payload,reply,cookies[0])) return invalidPair()
+    return Response.json(JSON.parse(reply),{headers:{"cache-control":"no-store","set-cookie":cookies[0]}})
   }
   if (pairing && !phone_pair(io,path,payload,reply)) return invalidPair()
   if (ticket) phone_ticket(io,auth,reply)

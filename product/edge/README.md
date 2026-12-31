@@ -33,13 +33,11 @@ Use the custom HTTPS bookmark for both devices. The phone needs an
 internet connection. It can use the same address on or off a VPN.
 The operator address on workers.dev remains browser-only.
 
-1. Sign in to the bookmark in a browser on a second screen. In that tab,
-   replace the path with `/_omb/android`. Select **Create Android QR**.
-   The signed-in page asks Home for a two-minute invitation. Rust renders
-   the stock `openmausbot://pair` link as an inline QR without an external
-   image service. Opening the page alone issues nothing and cannot wake Boat.
-2. Scan the QR inside the Android app. Some Android scanners require this
-   format. Home's standard Devices panel can display an HTTPS link instead.
+1. Sign in at the bookmark on another screen. Choose **Settings → Devices
+   → Add device → Phone**. Keep the panel open. Rust renders the stock
+   `openmausbot://pair` invitation locally in the same card. **Copy link**
+   uses that same invitation. No external image service sees the code.
+2. Scan the QR inside the Android app.
    If the app has address and code fields, enter the HTTPS bookmark and
    the 12-character code from the same invitation. Keep the invitation,
    device token and owner key private. Never enter the browser owner key as
@@ -49,6 +47,41 @@ The operator address on workers.dev remains browser-only.
    phone, switch networks and reopen the same Home. If it is sleeping,
    allow time for Boat to resume and retry the read. The browser bookmark
    can also wake it. Revoke a lost phone in Devices.
+
+## Connect the Windows desktop app
+
+1. On the signed-in bookmark, choose **Settings → Devices → Add device
+   → Computer → Create computer link**. Keep that panel open. Copy the
+   private link. It grants owner access and expires in two minutes.
+2. In the desktop app select **＋ → Connect to another computer**. Paste
+   the full link, including the code after the hash. Alternatively, enter
+   the bookmark hostname and the new code in the separate fields. A code
+   used for a phone cannot also connect a computer.
+3. If prompted, select **Connect**. Confirm that Home opens, that the
+   computer appears under Devices and that reopening the app returns to
+   the same Home. This connects the app to Home. Sharing the computer's
+   screen, files or terminal is a separate choice.
+
+## How bookmark pairing works
+
+In Cloud Home mode the pinned app assumes the vendor account connects
+computers automatically. Its stock phone QR may encode a web link while
+the native scanner requires the app invitation. The Worker adds a small
+browser adapter only to the authenticated bookmark's root HTML. It uses
+the existing Devices panels, copies the native QR only for the matching
+displayed invitation and adds the computer action to the Cloud card.
+The installed server, desktop and app bundles stay unchanged. Recheck
+these panels after upstream upgrades. The old owner-only `/_omb/android`
+page remains available as a fallback.
+
+The desktop opens Home's standard `/pair#code=…` link. The fragment
+stays in the app until it submits a same-origin JSON request. A browser
+asks for confirmation. The landing page itself never wakes Boat. Only a
+valid pending invitation can reach Home for exchange. The Worker checks
+the single Secure, HttpOnly cookie from Home and records a fingerprint
+of its exact name and value. Later desktop visits forward that cookie
+without using signed owner bootstrap. A revoked desktop cannot obtain a
+new session by refreshing. Revoke lost devices in Settings → Devices.
 
 Home still creates and redeems the single-use invitation. The Worker
 observes only successful owner invitation responses on the custom origin.
@@ -62,30 +95,34 @@ Home checks the credential and permissions on each request. The browser
 sign-in, maintenance endpoints and signed Cloud requests remain separate.
 
 The public health probe names the app without contacting Boat. While an
-invitation or phone session is valid, a saved connection can check Home's
+invitation or device session is valid, a saved connection can check Home's
 identity using the cached public environment ID, version and basic
 capabilities. Neither probe wakes the machine. The descriptor omits the
-server name and operating system.
-Anonymous app data, browser sessions and unrecognized device tokens remain
+server name and operating system and labels the connection with the bookmark host.
+Anonymous app data and unrecognized device credentials remain
 blocked. A stream ticket is short-lived and usable only once for events.
 The object keeps keyed fingerprints, IDs and deadlines in a bounded record.
-It retains up to 16 invitation pairs, 32 phone sessions and 64 stream
+It retains up to 16 invitation pairs, 32 device sessions and 64 stream
 tickets. Replacing the machine, changing the custom host or owner key, or
-reaching the 30-day phone admission limit requires a fresh pairing.
+reaching the original session expiry or 30-day admission limit requires a fresh pairing.
 
 If a code fails, confirm that both devices use the exact custom origin and
-create a new invitation. Signing in again at the bookmark and entering
-the Android path in the same tab resolves a missing owner cookie. A
-cross-site link may be rejected. Invitations issued before the upgrade
-need replacing. For **Settings → Devices → Phones and tablets → Add a
-phone**, keep that panel open while pairing. Closing it can cancel the
-code. The separate Android page's invitation expires after two minutes
-even when you leave it open. A generic browser
-login prompt on the root is expected. Check the app's version and the
-HTTPS address before changing any network settings. To roll back, restore
-the prior Worker code with the same bindings and namespace. This disables
-phone access through the bookmark. Revoke any phone that should no longer
-have access in Home before re-enabling the feature.
+create a new invitation. Closing the panel can cancel it. Reload an old
+bookmark tab once after an upgrade. If the desktop reports a session
+error, allow site cookies. Retry a delayed exchange in the same window.
+To roll back, restore the previous Worker with the same bindings and
+namespace. A phone-only release will deny desktop access and retain its
+original Android fallback. Keep a reader compatible with stored backups.
+
+To exercise the browser adapter in an isolated disposable environment,
+build the Worker and install its locked test dependencies as above.
+Install Playwright 1.58.2, pngjs 7.0.0 and jsQR 1.4.0 in a separate
+parent test directory and install Playwright's Chromium. From the edge
+crate run `OMB_EDGE_BROWSER_TEST=1 node --test --test-name-pattern="Devices browser" test/worker.mjs`.
+This uses synthetic Home responses, the pinned panel structure and the
+desktop bridge marker. It decodes the rendered QR, checks Copy link and
+exercises a desktop reload and browser replay. The actual Windows binary
+and a physical phone still require device verification.
 
 ## Bindings
 

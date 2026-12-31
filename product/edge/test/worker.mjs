@@ -1519,6 +1519,11 @@ test("an alarm failure or a head changed during arming leaves maintenance closed
 // Native requests use the stock server's JSON contracts, never an owner cookie.
 const invitation={id:"test-offer",code:"7KQ2-M9XD-H4TP",credential:"omb_pair_"+Buffer.alloc(32,5).toString("base64url")}
 const phoneToken="omb_sess_"+Buffer.alloc(32,6).toString("base64url")
+const desktopCookie="omb_session_8799_test=omb_sess_"+Buffer.alloc(32,8).toString("base64url")
+const desktopSet=desktopCookie+"; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600; Secure"
+const windows={code:invitation.code,label:"OpenMausBot desktop",cookie:true,attemptId:"desktop-retry"}
+const desktopPost=payload=>jsonPost(payload,{origin:bookmark,"sec-fetch-site":"same-origin"})
+const desktopRead={headers:{cookie:desktopCookie+"; unrelated=hidden"}}
 const streamTicket="omb_tick_"+Buffer.alloc(24,7).toString("base64url")
 const phoneHeaders={authorization:"Bearer "+phoneToken}
 const discovery="/.well-known/openmausbot/environment"
@@ -1548,7 +1553,7 @@ async function phoneFixture(t) {
       lab.inviteRequest=JSON.parse(body)
       if (lab.refuseOffer) return Response.json({error:"private denial"},{status:403})
       const inviteUrl=lab.inviteUrl ?? "openmausbot://pair?address="+encodeURIComponent(bookmark)+"&token="+invitation.credential+"&name=Fixture"
-      return Response.json({...invitation,inviteUrl,expiresAt:Date.now()+600000})
+      return Response.json({...invitation,url:bookmark+"/pair#code="+invitation.code,inviteUrl,expiresAt:Date.now()+600000})
     }
     if(req.method==="DELETE" && path.startsWith("/api/auth/"))return Response.json({ok:true})
     if (path==="/api/pair"||path==="/api/auth/pair"){
@@ -1558,9 +1563,21 @@ async function phoneFixture(t) {
       lab.pairAgent=req.headers.get("user-agent")
       if(lab.onPair)await lab.onPair()
       if (lab.pairStatus)return Response.json({code:"pairing_code_wrong"},{status:lab.pairStatus})
+      if (lab.expectedPair?.cookie) {
+        assert.equal(req.headers.get("origin"),boat)
+        const session={id:"computer",expiresAt:Date.now()+3600000}
+        return Response.json({session},{headers:{"set-cookie":lab.desktopCookie ?? desktopSet}})
+      }
       const details=path==="/api/pair"? {device:{id:"phone"},serverName:"Fixture"}:
         {session:{id:"phone",expiresAt:Date.now()+3600000},environment:{environmentId:"fixture"}}
       return Response.json({token:phoneToken,...details},{headers:{"set-cookie":"app=must-not-be-sent"}})
+    }
+    if (req.headers.get("cookie").includes(desktopCookie)) {
+      assert.equal(req.headers.get("cookie"),desktopCookie+"; _port_auth=synthetic-port")
+      if (path==="/api/auth/session") return Response.json({kind:"session",id:"computer"},{status:lab.expired?401:200})
+      if (path==="/api/auth/logout") return Response.json({ok:true})
+      if (path==="/") return new Response("<!doctype html><html><head><title>Home</title></head><body>Home</body></html>",{headers:{"content-type":"text/html; charset=utf-8"}})
+      return Response.json({path})
     }
     if (req.headers.get("authorization")===phoneHeaders.authorization) {
       assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
@@ -1572,6 +1589,183 @@ async function phoneFixture(t) {
     if(path==="/api/events")return new Response("data: live\n\n",{headers:{"content-type":"text/event-stream"}})
   }
   return lab
+}
+
+test("desktop link loads without a session, while unknown and mixed sign-ins cannot wake Boat",async t=>{
+  const lab=await phoneFixture(t)
+  const before=lab.calls.length
+  const page=await lab.mobile("/pair")
+  assert.equal(page.status,200)
+  const text=await page.text()
+  for (const tag of ["style","script"]) {
+    const content=text.split("<"+tag+">")[1].split("</"+tag+">")[0]
+    const digest=createHash("sha256").update(content).digest("base64")
+    assert.ok(page.headers.get("content-security-policy").includes("sha256-"+digest))
+  }
+  assert.match(text,/history.replaceState/)
+  assert.doesNotMatch(text,/omb_sess_|omb_pair_|__Host-omb-edge/)
+  assert.equal((await lab.send("/pair")).status,403)
+  assert.equal((await lab.mobile("/pair?code=anything")).status,403)
+  assert.equal((await lab.mobile("/api/auth/pair",desktopPost(windows))).status,401)
+  assert.equal((await lab.mobile("/api/bots",desktopRead)).status,403)
+  const expiredOwner=await lab.mobile("/",{headers:{cookie:lab.session}})
+  assert.equal(expiredOwner.status,401)
+  assert.match(await expiredOwner.text(),/Owner key/)
+  assert.equal(lab.calls.length,before)
+  await lab.open()
+  const opened=lab.calls.length
+  for (const headers of [{origin:"null"},{origin:origin},{origin:bookmark,"sec-fetch-site":"cross-site"},
+      {origin:bookmark,...phoneHeaders},{origin:bookmark,"content-encoding":"gzip"}]) {
+    assert.equal((await lab.mobile("/api/auth/pair",jsonPost(windows,headers))).status,403)
+  }
+  for (const invalid of [{...windows,browser:true},{...windows,cookie:false},{...windows,code:"invalid"}]) {
+    assert.equal((await lab.mobile("/api/auth/pair",desktopPost(invalid))).status,401)
+  }
+  assert.equal(lab.calls.length,opened)
+})
+
+test("desktop uses only Home's scoped cookie, survives reload and revokes before another wake",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  lab.expectedPair=windows
+  const redeem=()=>lab.mobile("/api/auth/pair",desktopPost(windows))
+  for (let n=0;n<2;n++) {
+    const response=await redeem()
+    assert.equal(response.status,200)
+    assert.equal(response.headers.get("set-cookie"),desktopSet)
+    assert.equal((await response.json()).token,undefined)
+  }
+  await lab.restart()
+  const session=await lab.mobile("/api/auth/session",desktopRead)
+  assert.equal((await session.json()).id,"computer")
+  const home=await lab.mobile("/",{...desktopRead,redirect:"manual"})
+  assert.equal(home.status,200)
+  assert.match(await home.text(),/Create computer link/)
+  const before=lab.calls.length
+  assert.equal((await lab.mobile("/api/auth/pair",desktopPost({...windows,attemptId:"another-try"}))).status,401)
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost({...windows,cookie:false}))).status,401)
+  for(const path of ["/_omb/status","/_omb/android","/api/cloud/pairing","/api/pair","/api/auth/pair"]) {
+    assert.equal((await lab.mobile(path,desktopRead)).status,403)
+  }
+  for (const headers of [{cookie:desktopCookie+"; "+desktopCookie},{cookie:desktopCookie.replace("test","alt")},
+      {cookie:desktopCookie,authorization:"Bearer bogus"},{cookie:desktopCookie,origin:"https://other.example.com"},
+      {authorization:"Bearer "+desktopCookie.split("=")[1]}]) {
+    assert.equal((await lab.mobile("/api/bots",{headers})).status,403)
+  }
+  assert.equal((await lab.send("/api/bots",desktopRead)).status,403)
+  assert.equal(lab.calls.length,before)
+  const del=await lab.owner("/api/auth/sessions/computer",{method:"DELETE",headers:{origin:bookmark}})
+  assert.equal(del.status,200)
+  const after=lab.calls.length
+  assert.equal((await lab.mobile("/",desktopRead)).status,401)
+  assert.equal((await redeem()).status,401)
+  assert.equal(lab.calls.length,after)
+})
+
+test("desktop rejects invalid cookies and honours cancellation while waiting for Home",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  lab.expectedPair=windows
+  const redeem=()=>lab.mobile("/api/auth/pair",desktopPost(windows))
+  for (const invalid of [desktopSet.replace("; Secure",""),desktopSet+"; Domain=example.com",desktopSet.replace("omb_session_","other_")]) {
+    lab.desktopCookie=invalid
+    const response=await redeem()
+    assert.equal(response.ok,false)
+    assert.equal(response.headers.get("set-cookie"),null)
+    assert.equal((await lab.mobile("/api/bots",desktopRead)).status,403)
+  }
+  lab.desktopCookie=null
+  lab.onPair=async()=>lab.owner("/api/auth/pairing/test-offer",{method:"DELETE",headers:{origin:bookmark}})
+  const cancelled=await redeem()
+  assert.equal(cancelled.status,401)
+  assert.equal(cancelled.headers.get("set-cookie"),null)
+  assert.equal((await lab.mobile("/api/bots",desktopRead)).status,403)
+})
+
+test("desktop session can wake once and logout or expiry prevents future wakes",async t=>{
+  const lab=await phoneFixture(t)
+  lab.expectedPair=windows
+  const connect=async()=>{
+    await lab.open()
+    assert.equal((await lab.mobile("/api/auth/pair",desktopPost(windows))).status,200)
+  }
+  await connect()
+  await lab.restart()
+  Object.assign(lab.machine,{state:"stopped",stop:{status:"completed"},archiveAfter:null,access:"owner"})
+  const read=()=>lab.mobile("/api/bots",desktopRead)
+  await Promise.all([read(),read()])
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  lab.machine.state="idle"
+  lab.machine.archiveAfter=new Date(Date.now()+900000).toISOString()
+  assert.equal((await lab.mobile("/api/auth/logout",{method:"POST",headers:{cookie:desktopCookie,origin:bookmark}})).status,200)
+  assert.equal((await read()).status,403)
+  await connect()
+  await lab.restart(3601000)
+  assert.equal((await read()).status,403)
+})
+
+test("Devices keeps the HTTPS computer link and renders the native phone QR from the same offer",async t=>{
+  const lab=await phoneFixture(t)
+  const offer=async()=>await (await lab.owner("/api/auth/pairing",jsonPost({scopes:["admin","client"]},{origin:bookmark}))).json()
+  const body=await offer()
+  assert.equal(body.url,bookmark+"/pair#code="+invitation.code)
+  assert.match(body.bookmarkQr.path,/^[0-9 Mhvz-]+$/)
+  const qr=await (await lab.owner(androidPath,androidForm)).text()
+  assert.ok(qr.includes('d="'+body.bookmarkQr.path+'"'))
+  lab.inviteUrl="openmausbot://pair?address=https%3A%2F%2Fother.example.com&token="+invitation.credential
+  assert.equal((await offer()).bookmarkQr,undefined)
+})
+
+test("Devices extends compressed and decoded bookmark shells without changing other pages",async t=>{
+  const {gzipSync,gunzipSync}=await import("node:zlib")
+  const lab=await phoneFixture(t)
+  const stock=lab.phone
+  const html="<!doctype html><html><head><title>Home</title></head><body>"+"home ".repeat(512)+"</body></html>"
+  let mode="gzip"
+  let validators
+  lab.phone=(req,path,body)=>{
+    if (path!=="/" && path!=="/other") return stock(req,path,body)
+    validators=["if-none-match","if-modified-since"].map(k=>req.headers.has(k))
+    const bytes=mode==="gzip" ? gzipSync(html) : Buffer.from(html)
+    return new Response(bytes,{encodeBody:"manual",headers:{
+      "content-type":"text/html; charset=utf-8","content-length":String(bytes.length),
+      "content-security-policy":"frame-ancestors 'none'","x-frame-options":"DENY",
+      etag:'W/"stock"',vary:"Accept-Encoding",
+      ...(mode==="plain"?{}:{"content-encoding":"gzip"}),
+    }})
+  }
+  for(const [site,path,encoding] of [[origin,"/","gzip"],[bookmark,"/other","gzip"],
+      [bookmark,"/","gzip"],[bookmark,"/","decoded"],[bookmark,"/","plain"]]){
+    mode=encoding
+    const login=await lab.send("/_omb/login",{method:"POST",body:"key="+key,
+      headers:{origin:site,"content-type":"application/x-www-form-urlencoded"},redirect:"manual"},site)
+    const cookie=login.headers.get("set-cookie").split(";")[0]+"; "+lab.session
+    const r=await lab.send(path,{headers:{cookie,"accept-encoding":"gzip","if-none-match":'W/"stock"',
+      "if-modified-since":"Fri, 01 Jan 2021 12:00:00 GMT"},redirect:"manual"},site)
+    assert.equal(r.status,200)
+    assert.equal(r.headers.get("content-security-policy"),"frame-ancestors 'none'")
+    assert.equal(r.headers.get("x-frame-options"),"DENY")
+    const raw=Buffer.from(await r.arrayBuffer())
+    const decoded=(raw[0]===31 && raw[1]===139 ? gunzipSync(raw) : raw).toString()
+    if (site===bookmark && path==="/") {
+      assert.deepEqual(validators,[false,false])
+      assert.equal(decoded.split("Create computer link").length,2,encoding)
+      assert.ok(decoded.includes("<title>Home</title>"))
+      assert.equal(r.headers.get("etag"),null)
+      assert.equal(r.headers.get("content-encoding"),null)
+    } else {
+      assert.deepEqual(validators,[true,true])
+      assert.equal(decoded,html)
+      assert.equal(r.headers.get("etag"),'W/"stock"')
+    }
+  }
+})
+
+if (process.env.OMB_EDGE_BROWSER_TEST==="1") {
+  test("Devices browser pairs from the bookmark and scans the actual SVG",{timeout:60000},async t=>{
+    const {deviceBrowser}=await import("./browser/devices.mjs")
+    await deviceBrowser(t,{phoneFixture,windows,invitation,key,bookmark})
+  })
 }
 
 const androidPath="/_omb/android"
@@ -1651,7 +1845,7 @@ test("phone QR, retry, fresh bearer after object restart, single-use events and 
   const lab=await phoneFixture(t)
   await lab.open()
   const base=lab.calls.length
-  assert.deepEqual(await (await lab.mobile(discovery)).json(),{environmentId:"fixture",label:"",version:"1.2.3",
+  assert.deepEqual(await (await lab.mobile(discovery)).json(),{environmentId:"fixture",label:new URL(bookmark).host,version:"1.2.3",
     capabilities:{remoteSessions:true,jobs:true,cloudHome:true,selfUpdate:"operator"}})
   for(const headers of [{origin:bookmark},{cookie:"some=value"},phoneHeaders,{"sec-fetch-site":"cross-site"}]){
     assert.equal((await lab.mobile("/api/pair",jsonPost(byQr,headers))).status,403)

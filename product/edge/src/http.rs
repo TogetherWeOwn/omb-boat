@@ -10,6 +10,9 @@ pub enum Route {
     Login,
     Visit,
     Android,
+    PairPage,
+    DesktopPair,
+    Desktop,
     Identity,
     Discovery,
     Pair,
@@ -121,6 +124,22 @@ impl Request {
             return Route::Deny;
         }
         let path = self.path.to_ascii_lowercase();
+        if !primary && !self.query && !self.upgrade && self.authorization.is_empty() {
+            if self.path == "/pair" && self.method == "GET" && self.origin.is_none() {
+                return Route::PairPage;
+            }
+            if self.path == "/api/auth/pair"
+                && self.method == "POST"
+                && self.origin.as_ref() == Some(&self.site)
+                && self
+                    .content_type
+                    .split(';')
+                    .next()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+            {
+                return Route::DesktopPair;
+            }
+        }
         if (!primary || (!self.query && !self.upgrade && self.origin.is_none()))
             && auth::export_allowed(export, &self.authorization)
         {
@@ -228,6 +247,14 @@ impl Request {
         }
         if auth::authorize(owner, &self.site, &self.cookies, now) {
             Route::Visit
+        } else if !primary
+            && self.authorization.is_empty()
+            && !path.starts_with("/api/pair")
+            && crate::phone::desktop_cookie(&self.cookies).is_some()
+        {
+            // Only a candidate. The object checks the exact stock session
+            // before a wake. This never grants signed owner bootstrap.
+            Route::Desktop
         } else if path == "/" && !self.query && !self.upgrade && self.method == "GET" {
             Route::Prompt
         } else {

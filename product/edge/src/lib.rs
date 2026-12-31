@@ -2,6 +2,7 @@ mod android;
 mod auth;
 mod backup;
 pub mod boat;
+mod desktop;
 mod home;
 mod http;
 mod lifecycle;
