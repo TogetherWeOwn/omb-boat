@@ -57,6 +57,10 @@ publish the port token in a link.
 ## Wake behavior
 
 Every cold check verifies the sandbox ID, subdomain, size, state and TTL.
+[Boat bills an existing sandbox to its own wallet](https://docs.boat.dev/organizations/active-wallet).
+Both resume and TTL extension require an explicit null `sandbox.team`.
+A team ID, organization visibility or non-owner access disqualifies it.
+The limits response must independently describe the personal wallet.
 A resume requires a restorable archive, fresh personal wallet limits,
 an available concurrent slot and start in every window, a zero next start
 charge, and enough included time for the 15-minute TTL plus one minute.

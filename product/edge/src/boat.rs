@@ -26,6 +26,10 @@ struct Info {
 #[serde(rename_all = "camelCase")]
 struct Sandbox {
     id: String,
+    team: serde_json::Value,
+    team_id: Option<String>,
+    access: Option<String>,
+    visibility: Option<String>,
     subdomain: String,
     state: String,
     billing_multiplier: f64,
@@ -48,6 +52,10 @@ pub fn inspect(body: &[u8], id: &str, origin: &str) -> Option<Machine> {
     let s = info.sandbox;
     if !info.ok
         || s.id != id
+        || !s.team.is_null()
+        || s.team_id.is_some()
+        || s.access.as_deref().is_some_and(|access| access != "owner")
+        || s.visibility.is_some()
         || origin != format!("https://{}-8787.on.boat.dev", s.subdomain)
         || !matches!(s.size.as_str(), "small" | "default")
         || !(0.0..=1.0).contains(&s.billing_multiplier)
@@ -82,6 +90,7 @@ struct Limits {
     active_sandboxes: u32,
     max_active_sandboxes: u32,
     team_id: Option<String>,
+    team: Option<serde_json::Value>,
     keep_going: Option<KeepGoing>,
     plan_included: Plan,
     next_start_dollars: Option<f64>,
@@ -119,6 +128,7 @@ pub fn included(body: &[u8], now: i64, resume: bool) -> bool {
     };
     let plan = l.plan_included;
     l.ok && l.team_id.is_none()
+        && l.team.is_none()
         && !l.keep_going.is_some_and(|v| v.enabled)
         && plan.vm_hours_remaining * 3600.0 >= (TTL_SECONDS + 60) as f64
         && millis(&plan.period_end)
@@ -166,9 +176,45 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_contradictory_sandbox_ownership_is_not_personal() {
+        let mut info = json!({"ok":true,"sandbox":{
+            "id":"fixture","subdomain":"test","type":"small","billingMultiplier":0.5,
+            "state":"running","archiveAfter":"1970-01-01T00:10:00Z","snapshotAvailable":true
+        }});
+        let observe = |v: &serde_json::Value| {
+            inspect(
+                v.to_string().as_bytes(),
+                "fixture",
+                "https://test-8787.on.boat.dev",
+            )
+        };
+        assert_eq!(observe(&info), None);
+        for team in [
+            json!({"id":"team","name":"Example"}),
+            json!({}),
+            json!(false),
+            json!(""),
+        ] {
+            info["sandbox"]["team"] = team;
+            assert_eq!(observe(&info), None);
+        }
+        info["sandbox"]["team"] = json!(null);
+        assert_eq!(observe(&info), Some(Machine::Ready { expires: 600000 }));
+        for (field, value) in [
+            ("teamId", "team"),
+            ("access", "view"),
+            ("visibility", "private"),
+        ] {
+            let mut denied = info.clone();
+            denied["sandbox"][field] = json!(value);
+            assert_eq!(observe(&denied), None);
+        }
+    }
+
+    #[test]
     fn only_a_known_archived_snapshot_can_resume() {
         let origin = "https://test-8787.on.boat.dev";
-        let mut info = json!({"ok":true,"sandbox":{"id":"fixture","subdomain":"test","type":"small","billingMultiplier":0.5,
+        let mut info = json!({"ok":true,"sandbox":{"id":"fixture","team":null,"subdomain":"test","type":"small","billingMultiplier":0.5,
         "state":"archived","stoppedAt":"1970-01-01T00:01:00Z","snapshotAvailable":true}});
         let observe = |v: &serde_json::Value| inspect(v.to_string().as_bytes(), "fixture", origin);
         assert_eq!(observe(&info), Some(Machine::Off { stopped_at: 60000 }));
