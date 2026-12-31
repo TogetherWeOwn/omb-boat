@@ -1720,6 +1720,8 @@ const computerSecret="a".repeat(64)
 const background={cookie:desktopCookie,origin:bookmark,"x-omb-background":"1"}
 const desktopBackground={headers:background}
 const desktopStatus={headers:{cookie:desktopCookie,origin:bookmark}}
+const inboxPath="/api/inbox/count"
+const inboxCheck={headers:{cookie:desktopCookie,"x-omb-background":"1","sec-fetch-site":"none","sec-fetch-dest":"empty"}}
 const desktopSharing=(body={},headers={})=>({
   method:"POST",body:JSON.stringify(body),
   headers:{"content-type":"application/json","x-omb-computer-secret":computerSecret,...background,...headers},
@@ -1748,6 +1750,7 @@ async function lendingFixture(t) {
       return stock({...lab.desktopIdentity,...lab.sessionOverride})
     }
     if (path===discovery) return stock(lab.liveDescriptor ?? lab.descriptor)
+    if (path===inboxPath) return stock({count:2})
     if (path.startsWith(sharing+"/")) {
       await lab.onSharing?.(path)
       return Response.json({
@@ -1872,13 +1875,40 @@ test("native desktop lending forwards only the stock POST protocol and rechecks 
   assert.equal(lab.calls.length,before)
 })
 
+test("the saved desktop's inbox badge stays quiet without changing normal inbox reads",async t=>{
+  const lab=await lendingFixture(t)
+  // place-inbox-watch.mjs checks the badge every two minutes. Electron
+  // includes the cookie and background marker but sends no Origin.
+  for (const [headers,expected] of [
+    [inboxCheck.headers,"1"],
+    [{cookie:desktopCookie,"x-omb-background":"1"},"1"],
+    [desktopRead.headers,null],
+    [{...inboxCheck.headers,"x-omb-background":"1, 1"},null],
+    [{...inboxCheck.headers,"sec-fetch-site":"same-site"},null],
+  ]) {
+    const r=await lab.mobile(inboxPath,{headers})
+    assert.equal(r.status,200)
+    assert.deepEqual(await r.json(),{count:2})
+    const sent=lab.calls.at(-1)
+    assert.equal(sent.path,inboxPath)
+    assert.equal(sent.headers.get("x-omb-background"),expected)
+    assert.equal(sent.headers.get("origin"),null)
+    assert.equal(sent.headers.get("x-omb-computer-secret"),null)
+  }
+  const before=lab.calls.length
+  for (const extra of [{cookie:desktopCookie+"x"},{origin:"https://other.example.com"},{"sec-fetch-site":"cross-site"}]) {
+    assert.equal((await lab.mobile(inboxPath,{headers:{...inboxCheck.headers,...extra}})).status,403)
+  }
+  assert.equal(lab.calls.length,before)
+})
+
 test("native desktop lending is quiet through pause and sleep and a foreground visit wakes Home",async t=>{
   const lab=await lendingFixture(t)
   lab.power={idle:true,busy:[]}
   await lab.tick()
   assert.equal((await lab.status()).stopRequests,1)
   for (const [path,init] of [[sessionPath,desktopBackground],[sessionPath,desktopStatus],
-      [discovery,desktopBackground],[discovery,desktopStatus],[pollPath,desktopSharing()]]) {
+      [discovery,desktopBackground],[discovery,desktopStatus],[inboxPath,inboxCheck],[pollPath,desktopSharing()]]) {
     const r=await lab.mobile(path,init)
     assert.equal(r.status,503)
     assert.equal(r.headers.get("x-omb-cloud-power"),"asleep")

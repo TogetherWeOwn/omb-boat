@@ -261,6 +261,19 @@ impl Request {
         {
             // Only a candidate. The object checks the exact stock session
             // before a wake. This never grants signed owner bootstrap.
+            // Electron's saved-place inbox badge sends no Origin. It only
+            // needs the count, never the personal lending session view.
+            if self.canonical
+                && !self.upgrade
+                && self.method == "GET"
+                && self.path == "/api/inbox/count"
+                && self.origin.is_none()
+                && matches!(self.fetch_site.as_deref(), None | Some("none"))
+                && self.background.as_deref() == Some("1")
+                && self.computer_secret.is_none()
+            {
+                return Route::DesktopStatus;
+            }
             if self.canonical
                 && !self.upgrade
                 && self.origin.as_ref() == Some(&self.site)

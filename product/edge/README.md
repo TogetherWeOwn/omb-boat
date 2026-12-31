@@ -113,14 +113,22 @@ error, allow site cookies. Retry a delayed exchange in the same window.
 
 ## Share a paired desktop with Home
 
-After you add the bookmark by hand in the stock OpenMausBot desktop app,
-go to **This computer → Settings → This app → Your computers**. Turn on
-the **Let …’s bots use this computer** switch for your bookmark to share the screen and apps
-when local computer control is ready. To review or change access, open
+Open the custom bookmark to wake Home. In the paired stock desktop app,
+go to **This computer → Settings → This app → Your computers**. Allow
+about 30 seconds for an existing pairing to refresh. Turning on **Let
+…’s bots use this computer** for your bookmark shares the screen and
+apps when local computer control is ready. To change access, open
 **Choose what it can use**. Review **Computer control**, the folders and
 **Allow edits**, and **Unrestricted terminal**, which runs as your local
 user beyond the chosen folders. Select **Save access → Allow access** to
 confirm changes. Turn off the switch to withdraw this Home’s access.
+**Pause** affects every server this computer lends to until you resume.
+
+Check that the row says **On** and that Home lists the computer as
+online in **Settings → Devices**. Keep the desktop app open. If the
+row reports a problem with local control, open the desktop’s **Screen**
+panel and check the local driver. Pairing alone grants no control.
+This switch does not migrate any local bots, sign-ins or conversations.
 
 The Worker supports this opt-in for the pinned 0.1.227 personal Cloud
 Home. It presents an own-server session only to the same-origin desktop
@@ -131,11 +139,14 @@ ineligible. The stock app still stores and enforces your consent, and
 Home still authorizes each operation. If an older pairing has no
 discovery snapshot, open a fresh invitation in Home to refresh it.
 
-Only the desktop lending POSTs forward the computer secret. Lending
-and the desktop’s saved-server status reads use Home only while it is
-awake. During planned sleep the Worker lets admitted calls finish
+Only the desktop lending POSTs forward the computer secret. Lending,
+the saved-server status check and the background inbox count use Home
+only while it is awake. During planned sleep the Worker lets polls finish
 before asking the runtime for consent. Opening Home in the foreground
 can wake it as usual.
+
+## Rollback and browser checks
+
 To roll back, restore the previous Worker with the same bindings and
 namespace. A phone-only release will deny desktop access and retain its
 original Android fallback. Keep a reader compatible with stored backups.

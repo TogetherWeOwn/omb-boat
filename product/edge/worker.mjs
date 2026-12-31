@@ -191,7 +191,7 @@ async function desktopBackground(io,req,route) {
       const sending=method==="POST"
       const request=new Request(origin+path,{
         method, body:sending ? req.body : undefined, headers:{
-          origin,cookie,"accept-encoding":"gzip",...(sending ? {"content-type":"application/json"} : {}),
+          ...(req.headers.has("origin") ? {origin} : {}),cookie,"accept-encoding":"gzip",...(sending ? {"content-type":"application/json"} : {}),
         },
       })
       const response=await proxy(request,io.env,false,signal,sending ? req.headers.get("x-omb-computer-secret") : "")
@@ -204,13 +204,13 @@ async function desktopBackground(io,req,route) {
       return {response:new Response(response.body ? bytes : null,{status:response.status,headers}),bytes}
     }
 
-    // The stock saved-server checks also send an explicit Origin without
-    // the lending marker. Relay their identity reads without a wake.
+    // Relay saved-server checks and the inbox badge without changing the
+    // stock reply or letting these background reads wake Home.
     const plain=pathname===discoveryPath || route===Route.DesktopStatus
     const descriptor=plain ? null : await call(discoveryPath,"GET",readSignal,16384)
     const answer=await call(plain ? pathname : sessionPath,"GET",readSignal,65536)
     if (!live()) return denied()
-    if (pathname!==discoveryPath && answer.response.status===401) desktop_session(io,cookie,true)
+    if ((post || pathname===sessionPath) && answer.response.status===401) desktop_session(io,cookie,true)
     if (plain || !answer.response.ok) return answer.response
 
     if (descriptor.response.headers.get("x-omb-cloud-power")==="asleep") return descriptor.response
