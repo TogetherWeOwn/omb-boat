@@ -1,8 +1,9 @@
 # What the Boat pilot proved
 
 The December 31, 2026 pilot used a dedicated personal sandbox and synthetic
-data. The release is still held. A person had to pull the image again after a
-fresh-machine resume. The Cloudflare bookmark and alarm still need a live test.
+data. The corrected runtime restored owner access in 45 seconds after a
+fresh-machine resume. The release is still held. The Cloudflare bookmark,
+alarm and a replacement sandbox still need live tests.
 
 ## What ran
 
@@ -23,11 +24,14 @@ environment. Boat CLI 1.0.210 managed the machine. Times below are UTC.
 | 04:04:46 | Boat completed the stop with a verified snapshot. The CLI showed `stopped`, a completed stop operation and an available snapshot. | This stop used the CLI after signed consent. |
 | 04:06:30–04:07:06 | A fresh-machine resume reached provider readiness in 36 seconds. The Docker daemon was still starting. The first container lookup timed out and a second attempt failed to create the container. | The bind-mounted data survived. The image was absent. |
 | 04:08:43–04:09:50 | A manual pull of the pinned digest followed by runtime start restored signed owner access and the default bot. | This was an assisted recovery on the same sandbox ID. |
+| 04:16–04:17 | The third encrypted generation contained 535,532 bytes. The pilot checked the lease before stopping. Boat completed the snapshot and reported the sandbox as archived. | The CLI described this state as `stopped`. All three encrypted generations matched their recorded digests outside the VM before resume. |
+| 04:23:59–04:24:44 | A second fresh-machine resume reached provider readiness in 4 seconds. The runtime started without a manual pull. Signed pairing, redemption and the owner session returned 200. The owner read the default bot 45 seconds after dispatch. | [Runtime at be947b9](https://github.com/TogetherWeOwn/omb-boat/commit/be947b9a6a5f24cba3959b13679156817d8f2192). The CLI initiated the resume and runtime start on the same sandbox ID. |
+| 04:27 | All three generations verified after resume. The data directory retained owner 1001 and mode 0700. The previously issued port cookie still reached the runtime, which refused the request without its own credential with 401. | [Vault at cf79e5d](https://github.com/TogetherWeOwn/omb-boat/commit/cf79e5d86833752a494b41954a0e571dbff3a77a). The key was still on the same disk. |
 
 ## Checks for the next run
 
-1. Rehearse the same cold start without manual intervention. Measure time to
-   an authenticated Home, including Docker readiness, image fetch and app boot.
+1. Repeat the cold start through the permanent bookmark. Measure time from
+   the first visit through Docker readiness to an authenticated Home.
 2. Verify that two visits share one resume. Compare independent Boat wake
    periods with controller receipts. Keep a browser closed through another
    wake and prove a scheduled effect existed before the first application read.
