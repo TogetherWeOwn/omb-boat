@@ -137,15 +137,7 @@ impl Boat<'_> {
     }
 
     pub fn machine(&self) -> Result<Machine> {
-        let info = self.info()?;
-        match info["state"].as_str() {
-            Some("archived") => Ok(Machine::Off),
-            Some("ready" | "running" | "idle") => Ok(Machine::Ready),
-            Some("init" | "provisioning" | "provisioned" | "cloning" | "archiving") => {
-                Ok(Machine::Transition)
-            }
-            _ => Err("Boat returned an unavailable or unknown machine state"),
-        }
+        classify_machine(&self.info()?)
     }
 
     pub fn budget(&self, starts: u64, hours: f64) -> Result<()> {
@@ -204,6 +196,46 @@ impl Boat<'_> {
             &[("authorization", &authorization)],
             None,
         )
+    }
+}
+
+fn classify_machine(info: &serde_json::Value) -> Result<Machine> {
+    let stop = &info["stop"];
+    match info["state"].as_str() {
+        Some("stopped" | "archived") => {
+            if info["snapshotAvailable"] != true
+                || info.get("archiveAfter") != Some(&serde_json::Value::Null)
+                || !info["stoppedAt"]
+                    .as_str()
+                    .is_some_and(|at| timestamp(at).is_ok())
+                || stop["status"] != "completed"
+                || (!stop["forced"].is_null() && stop["forced"] != false)
+            {
+                return Err(
+                    "Boat stopped state did not confirm a completed normal stop with a snapshot",
+                );
+            }
+            Ok(Machine::Off)
+        }
+        Some("ready" | "running" | "idle") => {
+            if !info["stoppedAt"].is_null()
+                || !info["error"].is_null()
+                || (!info["health"].is_null() && info["health"] != "ok")
+            {
+                return Err("Boat readiness disagrees with the machine's stop or health fields");
+            }
+            match stop["status"].as_str() {
+                Some("pending" | "failing") => Ok(Machine::Transition),
+                Some("completed" | "failed" | "superseded") => Ok(Machine::Ready),
+                None if stop.is_null() => Ok(Machine::Ready),
+                _ => Err("Boat returned an unknown stop operation status"),
+            }
+        }
+        Some(
+            "init" | "provisioning" | "provisioned" | "starting" | "cloning" | "archiving"
+            | "stopping",
+        ) => Ok(Machine::Transition),
+        _ => Err("Boat returned an unavailable or unknown machine state"),
     }
 }
 
@@ -366,6 +398,101 @@ mod tests {
         serde_json::from_value::<Ledger>(raw)
             .unwrap()
             .observed(MACHINE, START, START + 90_000)
+    }
+
+    fn completed_stop() -> serde_json::Value {
+        json!({
+            "state": "stopped",
+            "stop": {"status": "completed"},
+            "snapshotAvailable": true,
+            "stoppedAt": "2026-01-01T00:00:20Z",
+            "team": null,
+            "access": "owner",
+            "archiveAfter": null
+        })
+    }
+
+    #[test]
+    fn recognizes_a_completed_stop_from_official_cli_1_0_210() {
+        let mut info = completed_stop();
+        for state in ["stopped", "archived"] {
+            info["state"] = json!(state);
+            assert_eq!(classify_machine(&info), Ok(Machine::Off));
+        }
+    }
+
+    #[test]
+    fn rejects_off_labels_that_disagree_with_stop_evidence() {
+        for (path, value) in [
+            ("/snapshotAvailable", json!(false)),
+            ("/stoppedAt", json!(null)),
+            ("/stoppedAt", json!("not a timestamp")),
+            ("/stop/status", json!("pending")),
+            ("/stop/status", json!("failing")),
+            ("/stop/status", json!("failed")),
+            ("/stop/status", json!("superseded")),
+            ("/stop", json!(null)),
+            ("/archiveAfter", json!("2026-01-01T00:01:00Z")),
+        ] {
+            let mut info = completed_stop();
+            *info.pointer_mut(path).unwrap() = value;
+            assert!(classify_machine(&info).is_err(), "{path}");
+        }
+        let mut info = completed_stop();
+        info["stop"]["forced"] = json!(true);
+        assert!(classify_machine(&info).is_err());
+    }
+
+    #[test]
+    fn waits_for_cli_and_api_transitions_and_refuses_unknown_states() {
+        for state in [
+            "init",
+            "provisioning",
+            "provisioned",
+            "starting",
+            "cloning",
+            "archiving",
+            "stopping",
+        ] {
+            assert_eq!(
+                classify_machine(&json!({"state": state})),
+                Ok(Machine::Transition)
+            );
+        }
+        for state in ["error", "cancelled", "unknown"] {
+            assert!(classify_machine(&json!({"state": state})).is_err());
+        }
+    }
+
+    #[test]
+    fn readiness_requires_a_usable_state_with_no_current_stop_or_health_conflict() {
+        let mut info = json!({
+            "state": "ready", "stoppedAt": null, "health": "ok",
+            "snapshotAvailable": false, "hydrated": false,
+            "stop": null, "error": null
+        });
+        for state in ["ready", "running", "idle"] {
+            info["state"] = json!(state);
+            assert_eq!(classify_machine(&info), Ok(Machine::Ready));
+        }
+        for status in ["completed", "superseded", "failed"] {
+            info["stop"] = json!({"status": status});
+            assert_eq!(classify_machine(&info), Ok(Machine::Ready));
+        }
+        for status in ["pending", "failing"] {
+            info["stop"] = json!({"status": status});
+            assert_eq!(classify_machine(&info), Ok(Machine::Transition));
+        }
+        for (field, value) in [
+            ("stoppedAt", json!("2026-01-01T00:00:20Z")),
+            ("health", json!("degraded")),
+            ("error", json!("unavailable")),
+            ("stop", json!({"status": "unknown"})),
+        ] {
+            let mut contradictory = info.clone();
+            contradictory[field] = value;
+            assert!(classify_machine(&contradictory).is_err(), "{field}");
+        }
     }
 
     #[test]

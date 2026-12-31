@@ -3,7 +3,8 @@
 Use `omb-acceptance` on the operator's Linux machine after independent review
 of the integrated release. Prepare a dedicated, disposable stock personal Home
 with one default bot, no routines, and no model or external messaging credentials.
-Start with the exact Boat sandbox archived and the edge active with no alarm.
+Start with the exact Boat sandbox stopped after a completed normal stop. The
+stopped sandbox must have a snapshot. Keep the edge active with no alarm.
 Reserve included Boat capacity for the drill and keep other clients off the
 bookmark. Use an operator clock synchronized to UTC. The deployed edge must
 enforce zero-cost admission on each real resume.

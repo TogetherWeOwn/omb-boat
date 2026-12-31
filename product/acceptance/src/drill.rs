@@ -173,7 +173,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
     io.budget(2, 1.0)?;
     let initial = app.status()?;
     if initial.wake_at.is_some() || io.machine()? != Machine::Off {
-        return Err("cold exercise requires an archived synthetic target with no pending alarm");
+        return Err("cold exercise requires a stopped synthetic target with no pending alarm");
     }
     let baseline_at = io.now()?;
     if !io.periods(baseline_at, baseline_at)?.is_empty() {
