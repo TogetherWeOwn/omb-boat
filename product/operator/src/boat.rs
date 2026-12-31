@@ -107,6 +107,10 @@ impl Sandbox {
                     matches!(stop.status.as_str(), "completed" | "failed" | "superseded")
                 }))
     }
+
+    pub fn stopped_with_receipt(&self) -> bool {
+        self.stop.is_some() && self.stopped()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -837,12 +841,34 @@ impl Boat {
 
     pub fn revoke_key(&self, id: &str, known_id: &str) -> Result<()> {
         self.check_holds(id)?;
+        ensure!(valid_key_id(known_id), "invalid stored Boat key ID");
         let reply = self.json(&["api-key", "revoke", known_id], "revoke Worker key")?;
         ensure!(
-            reply.is_object() && reply["error"].is_null() && reply["event"] != "error",
+            (reply["ok"] == true || reply["apiKeys"].is_array())
+                && reply["error"].is_null()
+                && reply["event"] != "error"
+                && reply.get("id").is_none_or(|id| id == known_id)
+                && reply.get("revoked").is_none_or(|revoked| revoked == true)
+                && reply.get("status").is_none_or(|status| status == 200)
+                && reply.get("apiKeys").is_none_or(|keys| {
+                    keys.as_array().is_some_and(|records| {
+                        records
+                            .iter()
+                            .all(|record| record["id"].as_str().is_some_and(|id| id != known_id))
+                    })
+                }),
             "invalid Boat key revocation reply"
         );
         Ok(())
+    }
+
+    pub fn verify_key_usage(&self, id: &str, name: &str, key: &Key) -> Result<()> {
+        self.check_holds(id)?;
+        ensure!(valid_key_id(&key.id), "invalid stored Boat key ID");
+        // Boat documents that owner access to exact-key usage survives revocation.
+        let record = self.json(&["api-key", "usage", &key.id], "read exact key usage")?;
+        matching_key(&record, name, id)?;
+        key.verify_record(&record)
     }
 }
 
@@ -911,6 +937,10 @@ fn scoped_key_id(id: &str) -> bool {
                 byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')
             }
         })
+}
+
+fn valid_key_id(id: &str) -> bool {
+    scoped_key_id(id) || (id.starts_with("sak_") && credential(id))
 }
 
 fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {

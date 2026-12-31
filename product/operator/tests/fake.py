@@ -348,7 +348,17 @@ def boat():
         action = args[1]
         log("key:" + action)
         if action == "list":
+            if state.get("failKeyInventory"):
+                die()
             reply(key_inventory(state))
+        elif action == "usage":
+            if state.get("restrictedKeyInventory"):
+                die()
+            key = next(k for k in state["keys"] if args[2] == k["metadata"]["id"])
+            if state.get("failKeyInventoryAfterUsage"):
+                state["failKeyInventory"] = True
+                save(state)
+            reply({"ok": True, **public_key_metadata(key["metadata"])})
         elif action == "create":
             if state.get("denyKeyCreate"):
                 die()
@@ -375,13 +385,22 @@ def boat():
                 die()
             reply({"ok": True, "apiKey": public_key_metadata(metadata), "secret": fixture_bearer(serial)})
         elif action == "revoke":
+            key = next(k for k in state["keys"] if args[2] == k["metadata"]["id"])
+            if state.get("denyRevokeAndHideId") == args[2]:
+                key["hiddenFromInventory"] = True
+                save(state)
+                die()
             if state.get("denyKeyRevoke"):
                 if state.get("hideInventoryAfterDeniedRevoke"):
                     state["restrictedKeyInventory"] = True
                     save(state)
                 die()
-            key = next(k for k in state["keys"] if args[2] == k["metadata"]["id"])
+            if state.get("ambiguousRevokeId") == args[2]:
+                reply({})
+                return
             key["revoked"] = True
+            if state.get("failKeyInventoryAfterRevokeId") == args[2]:
+                state["failKeyInventory"] = True
             save(state)
             if state.get("lostKeyRevokeReply"):
                 die()
@@ -442,7 +461,7 @@ def curl():
             and [machine] == matching["metadata"]["scope"]["sandboxes"]
         ):
             reply({"ok": True, "sandbox": {"id": machine}})
-        elif matching and matching["metadata"].get("expired"):
+        elif matching and not matching.get("revoked") and matching["metadata"].get("expired"):
             status = 403
             reply({"error": "api_key_expired"})
         else:

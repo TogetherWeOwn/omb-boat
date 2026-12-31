@@ -357,6 +357,8 @@ in place while resolving the gap.
    candidate as well as the current Worker key. If the owner must revoke
    separately, follow the current `key-retirement.json` for each exact key
    and retry fencing until the operator verifies retirement.
+   If a candidate's one-time secret was lost, preserve that retirement
+   record until Boat acknowledges revocation of the exact key ID.
 4. Run `op recover --runtime "$runtime_bin" --vault "$vault_bin"`. It
    verifies the independent pin, records the identity of root-only staging
    before restore, and publishes the verified data tree with the original

@@ -83,6 +83,16 @@ pub struct Renewal {
     pub phase: RenewalPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retiring_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_id: Option<String>,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeyRetirement {
+    name: String,
+    sandbox_id: String,
+    key_id: String,
 }
 
 impl Machine {
@@ -104,6 +114,9 @@ impl Machine {
                         .as_ref()
                         .is_none_or(|candidate| candidate.id != key.id)
                     && (renewal.phase != RenewalPhase::Committed || renewal.key.is_some())
+                    && renewal.revoked_id.as_ref().is_none_or(|id| {
+                        renewal.key.is_none() && renewal.retiring_id.as_ref() == Some(id)
+                    })
                     && renewal.retiring_id.as_ref().is_none_or(|id| {
                         id != &key.id
                             && (self.phase == Phase::Fencing
@@ -197,6 +210,7 @@ impl Operator {
                 key: None,
                 phase: RenewalPhase::Pending,
                 retiring_id: None,
+                revoked_id: None,
             });
             self.save()?;
         }
@@ -316,13 +330,7 @@ impl Operator {
         let WorkerKey::Issued { key: current, .. } = &self.machine().worker_key else {
             unreachable!()
         };
-        self.retire_key(
-            &inventory,
-            &self.machine().key_name(),
-            &current.id,
-            Some(current),
-            false,
-        )?;
+        self.retire_key(&inventory, &self.machine().key_name(), current, false)?;
         let renewal = self.state.machine.renewal.take().unwrap();
         self.state.machine.worker_key = WorkerKey::Issued {
             key: renewal.key.unwrap(),
@@ -388,7 +396,7 @@ impl Operator {
         Ok(true)
     }
 
-    pub fn check_fencing_key_inventory(&mut self) -> Result<()> {
+    pub fn check_fencing_key_inventory(&mut self, stopped_with_receipt: bool) -> Result<FenceKeys> {
         let machine = self.machine();
         let sandbox = machine.id()?;
         let inventory = self.boat.key_inventory(sandbox)?;
@@ -404,12 +412,34 @@ impl Operator {
             !inventory.has_worker_key(&base, None, &allowed),
             "another Worker key remains; reconcile with the Boat owner before fencing"
         );
-        if machine.fence_keys.is_none() {
-            ensure!(self.owner_key_visible(&inventory)?, KEY_VISIBILITY);
+        if let Some(checked) = machine.fence_keys {
+            return Ok(checked);
+        }
+        if self.owner_key_visible(&inventory)? {
+            self.state.machine.phase = Phase::Fencing;
             self.state.machine.fence_keys = Some(FenceKeys::InventoryConfirmed);
             self.save()?;
+            return Ok(FenceKeys::InventoryConfirmed);
         }
-        Ok(())
+        ensure!(
+            machine.phase == Phase::Fencing && machine.renewal.is_none() && stopped_with_receipt,
+            KEY_VISIBILITY
+        );
+        let WorkerKey::Issued { key, .. } = &machine.worker_key else {
+            unreachable!()
+        };
+        let saved = self
+            .saved_key_retirement()?
+            .context("missing previous fence retirement record")?;
+        ensure!(
+            saved == self.key_retirement(&current_name, &key.id)?,
+            "the previous fence retirement record does not match the journaled key and sandbox"
+        );
+        self.boat.verify_key_usage(sandbox, &current_name, key)?;
+        self.boat.verify_key_retired(sandbox, key, false)?;
+        // Commit this evidence with the fence so an interrupted upgrade
+        // must observe the old completed stop again on its next attempt.
+        Ok(FenceKeys::Retired)
     }
 
     pub fn retire_candidate(&mut self) -> Result<()> {
@@ -419,30 +449,99 @@ impl Operator {
         let sandbox = self.machine().id()?;
         let name = renewal.id.key_name(&self.machine().incarnation);
         let inventory = self.boat.key_inventory(sandbox)?;
+        let earlier = if renewal.key.is_none() && renewal.retiring_id.is_none() {
+            let saved = self
+                .saved_key_retirement()?
+                .filter(|saved| saved.name == name);
+            ensure!(
+                saved
+                    .as_ref()
+                    .is_none_or(|saved| saved.sandbox_id == sandbox),
+                "the previous candidate retirement record names a different sandbox"
+            );
+            saved
+        } else {
+            None
+        };
         let expected = renewal
             .key
             .as_ref()
             .map(|key| key.id.as_str())
-            .or(renewal.retiring_id.as_deref());
-        if let Some(record) = inventory.record(sandbox, &name, expected)?
-            && renewal.retiring_id.is_none()
+            .or(renewal.retiring_id.as_deref())
+            .or_else(|| earlier.as_ref().map(|saved| saved.key_id.as_str()));
+        let record = inventory.record(sandbox, &name, expected)?;
+        let retiring_id = record
+            .and_then(|record| record["id"].as_str())
+            .or_else(|| earlier.as_ref().map(|saved| saved.key_id.as_str()));
+        if renewal.retiring_id.is_none()
+            && let Some(id) = retiring_id
         {
             ensure!(self.owner_key_visible(&inventory)?, KEY_VISIBILITY);
-            if let Some(key) = &renewal.key {
+            if let (Some(key), Some(record)) = (&renewal.key, record) {
                 key.verify_record(record)?;
             }
-            self.state.machine.renewal.as_mut().unwrap().retiring_id =
-                record["id"].as_str().map(str::to_owned);
+            self.state.machine.renewal.as_mut().unwrap().retiring_id = Some(id.to_owned());
             self.save()?;
         }
         let renewal = self.machine().renewal.as_ref().unwrap();
-        if let Some(id) = &renewal.retiring_id {
-            self.retire_key(&inventory, &name, id, renewal.key.as_ref(), true)?;
-        } else if let Some(key) = &renewal.key {
-            self.retire_key(&inventory, &name, &key.id, Some(key), false)?;
+        if let Some(key) = &renewal.key {
+            self.retire_key(&inventory, &name, key, renewal.retiring_id.is_some())?;
+        } else if let Some(id) = &renewal.retiring_id {
+            let id = id.clone();
+            self.retire_unstaged_candidate(&inventory, &name, &id)?;
         } else {
             ensure!(self.owner_key_visible(&inventory)?, KEY_VISIBILITY);
         }
+        Ok(())
+    }
+
+    fn key_retirement(&self, name: &str, key_id: &str) -> Result<KeyRetirement> {
+        Ok(KeyRetirement {
+            name: name.to_owned(),
+            sandbox_id: self.machine().id()?.to_owned(),
+            key_id: key_id.to_owned(),
+        })
+    }
+
+    fn saved_key_retirement(&self) -> Result<Option<KeyRetirement>> {
+        let path = self.dir.join("key-retirement.json");
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => private::read(&path).map(Some),
+        }
+    }
+
+    fn record_key_retirement(&self, name: &str, key_id: &str) -> Result<()> {
+        private::write(
+            &self.dir.join("key-retirement.json"),
+            &self.key_retirement(name, key_id)?,
+        )
+    }
+
+    fn retire_unstaged_candidate(
+        &mut self,
+        inventory: &KeyInventory,
+        name: &str,
+        key_id: &str,
+    ) -> Result<()> {
+        let sandbox = self.machine().id()?.to_owned();
+        let renewal = self.machine().renewal.as_ref().unwrap();
+        if renewal.revoked_id.is_none() {
+            // The ID and scope were verified before journaling retiring_id. A
+            // fresh owner witness authorizes retrying only that exact ID.
+            ensure!(self.owner_key_visible(inventory)?, KEY_VISIBILITY);
+            self.record_key_retirement(name, key_id)?;
+            self.boat.revoke_key(&sandbox, key_id).context(
+                "revoke the exact key through the Boat owner using the private retirement record, then retry; the candidate retirement was not confirmed"
+            )?;
+            self.state.machine.renewal.as_mut().unwrap().revoked_id = Some(key_id.to_owned());
+            self.save()?;
+        }
+        let refreshed = self.boat.key_inventory(&sandbox)?;
+        ensure!(
+            refreshed.record(&sandbox, name, Some(key_id))?.is_none(),
+            "old Boat control key is still present; reconcile the candidate retirement with the Boat owner"
+        );
         Ok(())
     }
 
@@ -450,46 +549,32 @@ impl Operator {
         &self,
         inventory: &KeyInventory,
         name: &str,
-        key_id: &str,
-        key: Option<&Key>,
-        previously_confirmed: bool,
+        key: &Key,
+        identity_confirmed: bool,
     ) -> Result<()> {
         let sandbox = self.machine().id()?;
-        let record = inventory.record(sandbox, name, Some(key_id))?;
+        let record = inventory.record(sandbox, name, Some(&key.id))?;
         let visible = self.owner_key_visible(inventory)?;
         ensure!(
-            visible || (previously_confirmed && record.is_none() && key.is_some()),
+            visible || (identity_confirmed && record.is_none()),
             KEY_VISIBILITY
         );
-        private::write(
-            &self.dir.join("key-retirement.json"),
-            &json!({
-                "name": name,
-                "sandboxId": sandbox,
-                "keyId": key_id,
-            }),
-        )?;
-        let mut confirmed = visible;
-        if let Some(record) = record {
-            if let Some(key) = key {
-                key.verify_record(record)?;
-            }
-            let revoked = self.boat.revoke_key(sandbox, key_id);
+        self.record_key_retirement(name, &key.id)?;
+        let acknowledged = if let Some(record) = record {
+            key.verify_record(record)?;
+            let revoked = self.boat.revoke_key(sandbox, &key.id);
             let refreshed = self.boat.key_inventory(sandbox)?;
             ensure!(
-                refreshed.record(sandbox, name, Some(key_id))?.is_none(),
+                refreshed.record(sandbox, name, Some(&key.id))?.is_none(),
                 "old Boat control key is still present; revoke the exact key through the Boat owner using the private retirement record, then retry"
             );
-            confirmed = self.owner_key_visible(&refreshed)? || (revoked.is_ok() && key.is_some());
-        }
-        if let Some(key) = key {
-            // With no visible witness or successful revoke reply, expiry alone
-            // cannot reconcile the disappearance of a previously checked key.
-            self.boat.verify_key_retired(sandbox, key, confirmed)
-                .context("revoke the exact key through the Boat owner using the private retirement record, then retry")?;
+            revoked.is_ok()
         } else {
-            ensure!(confirmed, KEY_VISIBILITY);
-        }
-        Ok(())
+            false
+        };
+        // Seeing an expired secret rejected is useful only after Boat
+        // acknowledges revoking that exact key.
+        self.boat.verify_key_retired(sandbox, key, acknowledged)
+            .context("revoke the exact key through the Boat owner using the private retirement record, then retry")
     }
 }

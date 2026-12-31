@@ -1177,9 +1177,9 @@ impl Operator {
         if observed.as_ref().is_some_and(Sandbox::running) {
             self.boat.require_retention()?;
         }
-        self.state.machine.phase = Phase::Fencing;
-        self.save()?;
-        self.check_fencing_key_inventory()?;
+        let fence_keys = self.check_fencing_key_inventory(
+            observed.as_ref().is_some_and(Sandbox::stopped_with_receipt),
+        )?;
         if self.machine().renewal.is_some() {
             self.retire_candidate()?;
             self.state.machine.renewal = None;
@@ -1189,7 +1189,7 @@ impl Operator {
         let WorkerKey::Issued { key, .. } = &self.machine().worker_key else {
             unreachable!()
         };
-        if self.machine().fence_keys == Some(FenceKeys::Retired) {
+        if fence_keys == FenceKeys::Retired {
             self.boat.verify_key_retired(&retired_id, key, true)?;
         } else {
             let inventory = self.boat.key_inventory(&retired_id)?;
@@ -1197,7 +1197,7 @@ impl Operator {
                 !inventory.has_worker_key(&key_name(&incarnation), None, &[&current_name]),
                 "another Worker key remains; reconcile with the Boat owner before fencing"
             );
-            self.retire_key(&inventory, &current_name, &key.id, Some(key), true)?;
+            self.retire_key(&inventory, &current_name, key, true)?;
             self.state.machine.fence_keys = Some(FenceKeys::Retired);
             self.save()?;
         }
@@ -1224,6 +1224,7 @@ impl Operator {
         )?;
         self.state.fenced.push(retired);
         self.state.machine.phase = Phase::Fenced;
+        self.state.machine.fence_keys = Some(FenceKeys::Retired);
         self.save()
     }
 

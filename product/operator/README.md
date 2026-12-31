@@ -233,8 +233,16 @@ generation.
    key disappears after an interrupted revoke, the operator requires an
    authentication rejection. An empty inventory or an expiry response alone
    leaves retirement unresolved. A candidate whose secret was lost requires
-   inventory readback that still shows a verified key for this sandbox.
+   a successful revoke response for the exact ID. Keep the retirement record
+   if that response is unavailable. The operator can retry that exact ID
+   while it can verify a known key for this sandbox.
    [Boat key revocation](https://docs.boat.dev/api-keys/store-rotate-revoke#revoke-a-key)
+   An interrupted fence from an older operator can finish after a retained
+   stop completes when no renewal is pending. The operator matches the saved
+   retirement record against the owner's exact key usage readback and checks
+   that Boat rejects the recorded secret. This path resumes the journal
+   without sending another stop or revoke.
+   [Boat key usage](https://docs.boat.dev/api/reference/account/get-api-key-usage)
 5. If Boat confirms permanent writer loss, place its evidence reference in
    an owner-only JSON file with `machineId`, `providerReference`, and
    `writerPermanentlyUnavailable: true`. Pass `--loss-proof FILE` to
