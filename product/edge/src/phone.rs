@@ -17,10 +17,14 @@ pub fn bearer(header: &str) -> Option<&str> {
 }
 
 fn invitation(value: &str) -> Option<String> {
+    let value = value.trim();
     if let Some(key) = value.strip_prefix("omb_pair_") {
         return crate::auth::key_shape(key).then(|| value.to_owned());
     }
-    let code = value.replace(['-', ' '], "").to_ascii_uppercase();
+    // Stock normalizes separators in typed codes only. The original JSON
+    // still goes to Home, including the exact case of opaque credentials.
+    let mut code = value.to_uppercase();
+    code.retain(|c| c.is_ascii_alphanumeric());
     (code.len() == 12
         && code
             .bytes()
@@ -42,7 +46,7 @@ struct PairRequest {
 }
 
 impl PairRequest {
-    fn parse(path: &str, body: &str) -> Option<(String, Option<String>)> {
+    fn parse(io: &Io, path: &str, body: &str) -> Option<(String, Option<String>)> {
         let input: Self = serde_json::from_str(body).ok()?;
         if input.browser || input.cookie {
             return None;
@@ -51,6 +55,11 @@ impl PairRequest {
             "/api/pair" => (input.credential.or(input.code)?, input.pair_request_id),
             "/api/auth/pair" => (input.code?, input.attempt_id),
             _ => return None,
+        };
+        let secret = if secret.contains("://") {
+            io.pairing_link(secret.trim())?
+        } else {
+            secret
         };
         Some((
             invitation(&secret)?,
@@ -129,7 +138,9 @@ struct Capabilities {
 #[wasm_bindgen]
 pub fn phone_discovery(io: &Io) -> Result<Option<String>> {
     let registry = Registry::read(io)?;
-    if registry.invites.is_empty() || io.read("paused")?.is_some_and(|s| s != "no") {
+    if (registry.invites.is_empty() && registry.devices.is_empty())
+        || io.read("paused")?.is_some_and(|s| s != "no")
+    {
         return Ok(None);
     }
     let Some(discovery) = registry.discovery else {
@@ -218,7 +229,7 @@ pub fn phone_offer(io: &Io, response: &str, descriptor: &str) -> Result<()> {
     let mut r = Registry::read(io)?;
     // The unsigned stock descriptor contains extra optional fields. Never
     // send its server name, operating system or extension settings.
-    r.discovery = serde_json::from_str::<Discovery>(descriptor)
+    if let Some(discovery) = serde_json::from_str::<Discovery>(descriptor)
         .ok()
         .filter(|d| {
             identifier(&d.environment_id)
@@ -226,7 +237,10 @@ pub fn phone_offer(io: &Io, response: &str, descriptor: &str) -> Result<()> {
                 && d.capabilities.remote_sessions
                 && d.capabilities.cloud_home
                 && d.capabilities.self_update == "operator"
-        });
+        })
+    {
+        r.discovery = Some(discovery);
+    }
     let until = offer.expires_at.min(io.ms() + DAY);
     for value in [offer.code, offer.credential] {
         let code = invitation(&value).ok_or(JsValue::NULL)?;
@@ -245,7 +259,7 @@ pub fn phone_offer(io: &Io, response: &str, descriptor: &str) -> Result<()> {
 // concurrent cancellation, expiry or revocation must still win.
 #[wasm_bindgen]
 pub fn phone_pair(io: &Io, path: &str, body: &str, response: Option<String>) -> Result<bool> {
-    let Some((code, attempt)) = PairRequest::parse(path, body) else {
+    let Some((code, attempt)) = PairRequest::parse(io, path, body) else {
         return Ok(false);
     };
     let mut r = Registry::read(io)?;

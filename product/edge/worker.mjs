@@ -136,7 +136,10 @@ async function visit(io, req) {
     if (req.headers.has("content-encoding")) return denied()
     try { payload = utf8(await bounded(req.body,8192)) } catch { return denied() }
     if (!phone_pair(io,path,payload)) return invalidPair()
-    req = new Request(req.url,{method:"POST",body:payload,headers:{"content-type":"application/json"}})
+    const headers=new Headers({"content-type":"application/json"})
+    const agent=req.headers.get("user-agent")
+    if (agent) headers.set("user-agent",agent)
+    req = new Request(req.url,{method:"POST",body:payload,headers})
   } else if (device) {
     const tickets = url.searchParams.getAll("ticket")
     if (tickets.length && (tickets.length!==1 || path!=="/api/events" || req.method!=="GET")) return denied()
@@ -183,6 +186,13 @@ export class Home {
   }
 
   nonce() { return crypto.randomUUID().replaceAll("-","") }
+  pairing_link(value) {
+    // Parse the stock invite locally. Never fetch the URL.
+    const url=URL.parse(value)
+    if (!url || !["https:","openmausbot:"].includes(url.protocol)) return
+    return url.searchParams.get("token") ?? url.searchParams.get("code") ??
+      new URLSearchParams(url.hash.slice(1)).get("code")
+  }
   now() { return Date.now() }
   setting(name) { return this.env[name] ?? "" }
   read(key) { return this.storage.kv.get(key) }

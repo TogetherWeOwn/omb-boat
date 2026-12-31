@@ -59,8 +59,10 @@ Home checks the credential and permissions on each request. The browser
 sign-in, maintenance endpoints and signed Cloud requests remain separate.
 
 The public health probe names the app without contacting Boat. While an
-invitation is open, discovery can read a cached, reduced public descriptor
-including the environment ID and version. Neither probe wakes the machine.
+invitation or phone session is valid, a saved connection can check Home's
+identity using the cached public environment ID, version and basic
+capabilities. Neither probe wakes the machine. The descriptor omits the
+server name and operating system.
 Anonymous app data, browser sessions and unrecognized device tokens remain
 blocked. A stream ticket is short-lived and usable only once for events.
 The object keeps keyed fingerprints, IDs and deadlines in a bounded record.

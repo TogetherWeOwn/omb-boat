@@ -9,6 +9,8 @@ pub type Result<T> = std::result::Result<T, JsValue>;
 extern "C" {
     pub type Io;
     #[wasm_bindgen(method)]
+    pub fn pairing_link(this: &Io, value: &str) -> Option<String>;
+    #[wasm_bindgen(method)]
     pub fn storage_bytes(this: &Io) -> f64;
     #[wasm_bindgen(method, catch)]
     pub fn chunk(this: &Io, key: &str) -> Result<JsValue>;

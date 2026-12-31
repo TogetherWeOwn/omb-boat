@@ -1515,7 +1515,8 @@ async function phoneFixture(t) {
     if (path==="/api/pair"||path==="/api/auth/pair"){
       assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
       assert.equal(req.headers.get("authorization"),null)
-      assert.deepEqual(JSON.parse(body),path==="/api/pair"?byQr:byCode)
+      assert.deepEqual(JSON.parse(body),lab.expectedPair ?? (path==="/api/pair"?byQr:byCode))
+      lab.pairAgent=req.headers.get("user-agent")
       if(lab.onPair)await lab.onPair()
       if (lab.pairStatus)return Response.json({code:"pairing_code_wrong"},{status:lab.pairStatus})
       const details=path==="/api/pair"? {device:{id:"phone"},serverName:"Fixture"}:
@@ -1569,7 +1570,7 @@ test("phone QR, retry, fresh bearer after object restart, single-use events and 
     assert.equal((await reply.json()).token,phoneToken)
   }
   const paired=lab.calls.length
-  assert.equal((await lab.mobile(discovery)).status,403)
+  assert.equal((await lab.mobile(discovery)).status,200)
   assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode))).status,401)
   assert.equal((await lab.mobile("/api/pair",jsonPost({...byQr,pairRequestId:"new-attempt"}))).status,401)
   assert.equal((await lab.mobile("/",{headers:phoneHeaders})).status,401)
@@ -1590,9 +1591,51 @@ test("phone QR, retry, fresh bearer after object restart, single-use events and 
   assert.equal((await lab.mobile(stream)).status,403)
   assert.equal((await lab.owner("/api/auth/sessions/phone",{method:"DELETE",headers:{origin:bookmark}})).status,200)
   const removed=lab.calls.length
+  assert.equal((await lab.mobile(discovery)).status,403)
   assert.equal((await lab.mobile("/api/bots",{headers:phoneHeaders})).status,403)
   assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,401)
   assert.equal(lab.calls.length,removed)
+})
+
+test("saved phone can confirm the same Home while it sleeps until the grant expires",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  const identity=await (await lab.mobile(discovery)).json()
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode))).status,200)
+  lab.machine.state="archived"
+  await lab.restart(601000)
+  const before=lab.calls.length
+  const saved=await lab.mobile(discovery)
+  assert.equal(saved.status,200)
+  assert.deepEqual(await saved.json(),identity)
+  await lab.restart(3601000)
+  assert.equal((await lab.mobile(discovery)).status,403)
+  assert.equal(lab.calls.length,before)
+})
+
+test("link code accepts pasted separators and preserves the stock JSON",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  lab.expectedPair={...byCode,code:" 7kQ2\tm9Xd\u00a0H4tP "}
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(lab.expectedPair))).status,200)
+})
+
+test("phone accepts the stock HTTPS QR link and app link in the credential field",async t=>{
+  for (const credential of [bookmark+"/pair#code="+invitation.code,
+    "openmausbot://pair?address="+encodeURIComponent(bookmark)+"&token="+invitation.credential]) {
+    const lab=await phoneFixture(t)
+    await lab.open()
+    lab.expectedPair={...byQr,credential}
+    assert.equal((await lab.mobile("/api/pair",jsonPost(lab.expectedPair))).status,200)
+  }
+})
+
+test("Home can use the Android User-Agent to classify a typed-code device",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  const agent="OpenMausBot Android/1.0"
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode,{"user-agent":agent}))).status,200)
+  assert.equal(lab.pairAgent,agent)
 })
 
 test("phone link code reaches Home, rejected pair grants nothing, expired session stops visits",async t=>{
