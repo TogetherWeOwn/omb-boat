@@ -1,0 +1,247 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{http::Request, private};
+
+const MAX_ARTIFACT: u64 = 1024 * 1024 * 1024;
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Pin {
+    pub generation: u64,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+impl Pin {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.generation > 0
+                && self.bytes > 0
+                && self.bytes <= MAX_ARTIFACT
+                && private::hex_digest(&self.sha256),
+            "invalid backup receipt"
+        );
+        Ok(())
+    }
+}
+
+pub struct Edge<'a> {
+    pub origin: &'a str,
+    pub export_key: &'a str,
+}
+
+impl Edge<'_> {
+    pub fn control(&self, path: &str, body: &str, target: Option<&str>) -> Result<()> {
+        let auth = format!("Bearer {}", self.export_key);
+        let request = Request {
+            origin: self.origin,
+            path,
+            headers: &[("Authorization", &auth)],
+            body: Some(body),
+        };
+        let reply: Value = request.json()?;
+        ensure!(
+            reply["paused"] == target.is_none()
+                && target.is_none_or(|id| reply["boatMachineId"] == id),
+            "unexpected Worker maintenance reply"
+        );
+        Ok(())
+    }
+
+    pub fn head(&self) -> Result<Pin> {
+        let auth = format!("Bearer {}", self.export_key);
+        let request = Request {
+            origin: self.origin,
+            path: "/_omb/export/head",
+            headers: &[("Authorization", &auth)],
+            body: None,
+        };
+        let pin: Pin = request.json()?;
+        pin.validate()?;
+        Ok(pin)
+    }
+}
+
+pub struct Vault<'a> {
+    pub program: &'a Path,
+    pub root: &'a Path,
+}
+
+impl Vault<'_> {
+    pub fn key(&self) -> PathBuf {
+        self.root.join("vault.key")
+    }
+
+    pub fn archive(&self, generation: u64) -> PathBuf {
+        self.root
+            .join("archives")
+            .join(format!("{generation}.ombv"))
+    }
+
+    fn command(&self, action: &str) -> Command {
+        let mut command = Command::new(self.program);
+        command
+            .arg(action)
+            .arg("--key")
+            .arg(self.key())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    pub fn init(&self) -> Result<()> {
+        if !self.key().try_exists()? {
+            ensure!(
+                self.command("keygen").status()?.success(),
+                "Vault key generation failed"
+            );
+        }
+        let key = private::file(&self.key())?;
+        ensure!(key.metadata()?.len() > 0, "Vault key file is empty");
+        key.sync_all()?;
+        private::sync(self.root)?;
+        private::create_directory(&self.root.join("archives"))?;
+        private::create_directory(&self.root.join("pins"))
+    }
+
+    pub fn pin(&self) -> Result<Option<Pin>> {
+        let file = self.root.join("head.json");
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        let pin: Pin = private::read(&file)?;
+        pin.validate()?;
+        let accepted: Pin = private::read(
+            &self
+                .root
+                .join("pins")
+                .join(format!("{}.json", pin.generation)),
+        )?;
+        ensure!(
+            pin == accepted,
+            "backup head has no matching independent pin"
+        );
+        Ok(Some(pin))
+    }
+
+    fn verify_in(&self, dir: &Path, pin: &Pin) -> Result<()> {
+        private::file(&self.key())?;
+        let artifact = private::file(&dir.join(format!("{}.ombv", pin.generation)))?;
+        ensure!(
+            private::digest(artifact)? == (pin.bytes, pin.sha256.clone()),
+            "encrypted head payload does not match the independent pin"
+        );
+        ensure!(
+            self.command("verify")
+                .arg("--vault")
+                .arg(dir)
+                .args([
+                    "--generation",
+                    &pin.generation.to_string(),
+                    "--sha256",
+                    &pin.sha256
+                ])
+                .status()?
+                .success(),
+            "Vault could not authenticate, replay and verify the backup chain"
+        );
+        Ok(())
+    }
+
+    pub fn verify(&self, pin: &Pin) -> Result<()> {
+        self.verify_in(&self.root.join("archives"), pin)
+    }
+
+    pub fn export(&self, edge: &Edge<'_>) -> Result<Pin> {
+        let remote = edge.head()?;
+        let prior = self.pin()?;
+        let last = prior.as_ref().map_or(0, |pin| pin.generation);
+        ensure!(remote.generation >= last, "Worker export head regressed");
+        if remote.generation == last {
+            ensure!(
+                prior.as_ref() == Some(&remote),
+                "Worker changed a pinned generation"
+            );
+            self.verify(&remote)?;
+            return Ok(remote);
+        }
+
+        let staging = tempfile::tempdir_in(self.root)?;
+        let auth = format!("Bearer {}", edge.export_key);
+        for generation in 1..=remote.generation {
+            let staged = staging.path().join(format!("{generation}.ombv"));
+            if generation <= last {
+                let accepted = self.archive(generation);
+                private::file(&accepted)?;
+                fs::hard_link(accepted, &staged)?;
+                continue;
+            }
+
+            let path = format!("/_omb/export/{generation}");
+            let request = Request {
+                origin: edge.origin,
+                path: &path,
+                headers: &[("Authorization", &auth)],
+                body: None,
+            };
+            let max_bytes = if generation == remote.generation {
+                remote.bytes
+            } else {
+                MAX_ARTIFACT
+            };
+            let download = request.download(staging.path(), max_bytes)?;
+            private::publish(download, &staged, false)?;
+        }
+
+        self.verify_in(staging.path(), &remote)?;
+        let archives = self.root.join("archives");
+        for generation in last + 1..=remote.generation {
+            let staged = staging.path().join(format!("{generation}.ombv"));
+            let archive = self.archive(generation);
+            match fs::hard_link(&staged, &archive) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    ensure!(
+                        private::digest(private::file(&staged)?)?
+                            == private::digest(private::file(&archive)?)?,
+                        "previous export attempt left different ciphertext; preserve and reconcile it"
+                    );
+                }
+                Err(error) => return Err(error).context("publish verified archive"),
+            }
+        }
+        private::sync(&archives)?;
+
+        let history = self
+            .root
+            .join("pins")
+            .join(format!("{}.json", remote.generation));
+        if history.try_exists()? {
+            ensure!(
+                private::read::<Pin>(&history)? == remote,
+                "previous attempt pinned different ciphertext"
+            );
+        } else {
+            private::write(&history, &remote)?;
+        }
+        private::write(&self.root.join("head.json"), &remote)?;
+        Ok(remote)
+    }
+}
+
+pub fn binary(path: &Path) -> Result<PathBuf> {
+    let path = fs::canonicalize(path).context("locate trusted executable")?;
+    let metadata = fs::metadata(&path).context("open trusted executable")?;
+    ensure!(
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+        "expected a regular executable"
+    );
+    Ok(path)
+}

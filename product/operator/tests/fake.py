@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Boat, HTTPS and Vault subprocess fixtures for the native operator tests."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+from urllib.parse import urlparse
+
+ROOT = Path(os.environ["OMB_OPERATOR_FIXTURE"])
+STATE = ROOT / "provider.json"
+
+
+def load():
+    return json.loads(STATE.read_text())
+
+
+def save(state):
+    STATE.write_text(json.dumps(state))
+
+
+def log(event):
+    with (ROOT / "calls").open("a") as out:
+        print(event, file=out)
+
+
+def die():
+    sys.exit(1)
+
+
+def reply(value):
+    print(json.dumps(value))
+
+
+def sandbox_path(machine, remote):
+    assert remote.startswith("/home/user/omb")
+    return ROOT / machine / remote.removeprefix("/home/user/")
+
+
+def boat():
+    args = sys.argv[1:]
+    assert args[:3] == ["--org", "personal", "--no-update"]
+    args = args[3:]
+    state = load()
+    kind = args[0]
+    log("boat:" + kind)
+    if kind == "list":
+        assert "--all" in args
+        if state.get("failList"):
+            die()
+        labels = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--label")
+        assert labels.keys() == {"project", "task", "omb-incarnation"}
+        assert labels["task"] == "personal-home"
+        matches = [
+            m for m in state["machines"]
+            if not m.get("missing") and all(m["labels"][k] == v for k, v in labels.items())
+        ]
+        if state.get("duplicate") and matches:
+            matches.append(matches[0])
+        reply({"ok": True, "sandboxes": matches})
+    elif kind == "limits":
+        reply(state["limits"])
+    elif kind == "data-retention":
+        assert args[1] == "status"
+        reply({"ok": True, "enabled": state.get("deleteOnStop", False), "snapshotsOff": False})
+    elif kind == "new":
+        assert not any(m["state"] == "ready" for m in state["machines"])
+        assert {"--personal", "--no-env", "--fail-fast"} <= set(args)
+        assert args[args.index("--network") + 1] == "open"
+        assert args[args.index("--inbound") + 1] == "boat-only"
+        assert args[args.index("--ttl") + 1] == "1800"
+        if state.get("noCreate"):
+            die()
+        labels = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--label")
+        machine = f"bx_sample{len(state['machines']) + 1}"
+        state["machines"].append({
+            "id": machine, "state": "ready", "access": "owner", "type": "default", "snapshots": True,
+            "labels": labels,
+        })
+        (ROOT / machine).mkdir()
+        save(state)
+        if state.get("lostCreateReply"):
+            die()
+        reply({"event": "ready", "id": machine})
+    elif kind in {"resume", "stop"}:
+        machine = next(m for m in state["machines"] if m["id"] == args[1])
+        if kind == "resume":
+            assert "--no-env" in args and "--fail-fast" in args
+            if state.get("resumeUnresolved"):
+                die()
+            machine["state"] = "ready"
+        else:
+            assert "--force" not in args
+            machine["state"] = "stopped"
+        save(state)
+    elif kind == "network":
+        machine = next(m for m in state["machines"] if m["id"] == args[2])
+        if args[1] == "get":
+            reply({"ok": True, "network": {
+                "mode": "open", "inbound": "boat-only", "status": "enforced",
+                "inboundAllow": machine.get("inboundAllow", []),
+            }})
+        elif "--allow-from" in args:
+            assert not machine.get("inboundAllow")
+            source = args[args.index("--allow-from") + 1]
+            machine["inboundAllow"] = [source + "/32"]
+            save(state)
+            log("network:open")
+        else:
+            assert args[1] == "set" and args[3:5] == ["--inbound", "boat-only"]
+            if state.get("denyClose"):
+                die()
+            machine["inboundAllow"] = []
+            save(state)
+            log("network:close")
+    elif kind == "host":
+        assert args[2:5] == ["8787", "--private", "--localhost"]
+        reply({"ok": True, "port": 8787, "access": "private", "isProtected": True,
+               "localhost": True, "sandboxId": args[1],
+               "url": f"https://{args[1]}-8787.on.boat.dev/?_token=synthetic-port"})
+    elif kind in {"files", "scp"}:
+        if kind == "files":
+            assert args[1] == "put"
+            if state.get("denyFilePut"):
+                reply({"ok": False, "status": 403, "code": "inbound_closed"})
+                die()
+            machine, local, remote = args[2:5]
+        else:
+            _, local, destination, _ = args
+            machine, remote = destination.split(":", 1)
+            assert len(next(m for m in state["machines"] if m["id"] == machine)["inboundAllow"]) == 1
+            if state.get("denyScp"):
+                die()
+        target = sandbox_path(machine, remote)
+        assert (ROOT / machine / "omb").stat().st_mode & 0o777 == 0o700
+        shutil.copyfile(local, target)
+    elif kind == "api-key":
+        action = args[1]
+        log("key:" + action)
+        if action == "list":
+            reply({"ok": True, "apiKeys": [k["apiKey"] for k in state["keys"] if not k.get("revoked")]})
+        elif action == "create":
+            if state.get("denyKeyCreate"):
+                die()
+            name = args[2]
+            machine = args[args.index("--sandbox") + 1]
+            actions = args[args.index("--actions") + 1].split(",")
+            serial = len(state["keys"]) + 1
+            key = {"apiKey": {
+                "id": f"sak_fixture{serial}", "name": name, "keyPrefix": "boat_live",
+                "keyLastFour": f"{serial:04}", "expired": False,
+                "scope": {"sandboxes": [machine], "restriction": "limited", "environments": [],
+                          "actions": actions},
+            }, "secret": f"boat_live_synthetic_key_{serial:04}"}
+            state["keys"].append(key)
+            save(state)
+            reply({"ok": True, **key})
+        elif action == "revoke":
+            if state.get("denyKeyRevoke"):
+                die()
+            key = next(k for k in state["keys"] if args[2] == k["apiKey"]["id"])
+            key["revoked"] = True
+            save(state)
+        else:
+            die()
+    elif kind == "exec":
+        machine = args[1]
+        command, *params = args[args.index("--") + 1:]
+        remote = lambda path: sandbox_path(machine, path)
+        if command == "mkdir":
+            assert params[:3] == ["-p", "-m", "700"]
+            for path in params[3:]:
+                remote(path).mkdir(mode=0o700, exist_ok=True)
+        elif command == "chmod":
+            mode, *paths = params
+            for path in paths:
+                remote(path).chmod(int(mode, 8))
+        elif command == "sha256sum":
+            for check in remote(params[-1]).read_text().splitlines():
+                sha, path = check.split("  ")
+                assert hashlib.sha256(remote(path).read_bytes()).hexdigest() == sha
+        elif command == "sudo":
+            assert params == ["-n", "setcap", "cap_dac_read_search=ep", "/home/user/omb/bin/omb-vault"]
+        elif command.endswith("/omb-runtime"):
+            assert params == ["start"]
+            assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
+            assert remote("/home/user/omb/data").is_dir()
+            assert remote("/home/user/omb/home.env").stat().st_mode & 0o777 == 0o600
+            log("runtime:start:" + machine)
+            (ROOT / machine / "healthy").touch()
+        elif command.endswith("/omb-vault"):
+            assert params[0] == "restore"
+            assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
+            log("vault:restore:" + machine)
+            if state.get("failRestore"):
+                die()
+            vault_command([remote(p) if p.startswith("/home/user/") else p for p in params])
+        else:
+            die()
+    else:
+        die()
+
+
+def curl():
+    assert "--disable" in sys.argv and "--noproxy" in sys.argv and "--location" not in sys.argv
+    config = [line.split(" = ", 1) for line in sys.stdin.read().splitlines()]
+    headers = dict(json.loads(value).split(": ", 1) for name, value in config if name == "header")
+    url = urlparse(json.loads(dict(config)["url"]))
+    assert url.scheme == "https" and not url.query and not url.username
+    assert not any(value in sys.argv for value in headers.values())
+    state = load()
+    log("https:" + url.path)
+    status = 200
+    if url.path == "/api/health":
+        machine = url.hostname.removesuffix("-8787.on.boat.dev")
+        assert headers["Cookie"] == "_port_auth=synthetic-port"
+        assert headers["X-Omb-Runtime"] == sandbox_path(machine, "/home/user/omb/runtime.token").read_text()
+        assert (ROOT / machine / "healthy").exists()
+        reply({"app": "openmausbot"})
+    elif url.hostname == "boat.dev":
+        assert headers["X-Boat-Org"] == "personal"
+        machine = url.path.rsplit("/", 1)[-1]
+        valid = any(
+            headers["Authorization"] == "Bearer " + key["secret"]
+            and not key.get("revoked") and [machine] == key["apiKey"]["scope"]["sandboxes"]
+            for key in state["keys"]
+        )
+        if url.path == "/api/v1/api-keys":
+            keys = state["keys"] if state.get("broadImportedSecret") else []
+            reply({"ok": True, "apiKeys": [k["apiKey"] for k in keys]})
+        elif valid:
+            reply({"ok": True, "sandbox": {"id": machine}})
+        else:
+            status = 401
+            reply({"ok": False})
+    else:
+        assert url.hostname == "home.example.test" and "Origin" not in headers
+        assert headers["Authorization"] == "Bearer " + state["exportKey"]
+        if url.path == "/_omb/pause":
+            assert dict(config)["request"] == '"POST"'
+            if state.get("draining"):
+                status = 409
+                reply({"paused": False})
+            else:
+                state["paused"] = True
+                save(state)
+                reply({"paused": True})
+        elif url.path == "/_omb/activate":
+            body = json.loads(json.loads(dict(config)["data-binary"]))
+            if body["boatMachineId"] != state["workerMachine"]:
+                status = 409
+                reply({"paused": True})
+            else:
+                assert state["paused"]
+                assert all(m["state"] != "ready" for m in state["machines"] if m["id"] != body["boatMachineId"])
+                state["paused"] = False
+                save(state)
+                reply({"paused": False, "boatMachineId": body["boatMachineId"]})
+        elif url.path == "/_omb/export/head":
+            reply(state["head"])
+        elif url.path.startswith("/_omb/export/"):
+            generation = int(url.path.rsplit("/", 1)[-1])
+            sys.stdout.buffer.write((ROOT / f"worker-{generation}").read_bytes())
+        else:
+            die()
+    print(status, file=sys.stderr, end="")
+
+
+def vault_command(args):
+    action = args[0]
+    params = dict(zip(args[1::2], args[2::2]))
+    key = Path(params["--key"])
+    if action == "keygen":
+        with key.open("x") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write("synthetic-vault-key")
+        return
+    assert key.read_text() == "synthetic-vault-key"
+    chain = Path(params["--vault"])
+    previous = None
+    for generation in range(1, int(params["--generation"]) + 1):
+        content = (chain / f"{generation}.ombv").read_bytes()
+        record = json.loads(content)
+        assert record["generation"] == generation and record["parent"] == previous
+        previous = hashlib.sha256(content).hexdigest()
+    assert previous == params["--sha256"]
+    if action == "restore":
+        dest = Path(params["--destination"])
+        dest.mkdir(mode=0o700)
+        (dest / "marker").write_text(record["marker"])
+    else:
+        assert action == "verify"
+
+
+name = Path(sys.argv[0]).name
+if name == "boat":
+    boat()
+elif name == "curl":
+    curl()
+elif name == "vault":
+    log("vault:" + sys.argv[1])
+    vault_command(sys.argv[1:])
+else:
+    die()

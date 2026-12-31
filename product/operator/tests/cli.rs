@@ -1,0 +1,507 @@
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+struct Lab {
+    root: TempDir,
+    programs: PathBuf,
+    operator: PathBuf,
+    vault: PathBuf,
+    runtime: PathBuf,
+}
+
+fn private_json(path: &Path, value: &Value) {
+    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+impl Lab {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let programs = root.path().join("bin");
+        let operator = root.path().join("operator");
+        fs::create_dir(&programs).unwrap();
+        fs::create_dir(&operator).unwrap();
+        fs::set_permissions(&operator, fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = programs.join("fake.py");
+        fs::write(&fixture, include_bytes!("fake.py")).unwrap();
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+        for program in ["boat", "curl", "vault", "runtime"] {
+            symlink(&fixture, programs.join(program)).unwrap();
+        }
+        // Keep the installed executable basenames after canonicalization.
+        for program in ["vault", "runtime"] {
+            let path = programs.join(program);
+            fs::remove_file(&path).unwrap();
+            fs::copy(&fixture, path).unwrap();
+        }
+        private_json(
+            &root.path().join("config.json"),
+            &json!({
+                "publicOrigin": "https://home.example.test",
+                "cloudAdminUrl": "https://home.example.test",
+                "ownerEmail": "owner@example.test",
+            }),
+        );
+        let lab = Self {
+            root,
+            operator,
+            vault: programs.join("vault"),
+            runtime: programs.join("runtime"),
+            programs,
+        };
+        lab.set_provider(&json!({
+            "machines": [],
+            "keys": [],
+            "limits": {
+                "ok": true, "canStart": true, "nextStartDollars": 0,
+                "keepGoing": {"enabled": false, "mode": "fail"},
+                "subscriptionRemainingSeconds": 4000,
+                "planIncluded": {"vmHoursRemaining": 1.0},
+                "wallet": {"balanceDollars": 0},
+                "starts": {
+                    "minute": {"remaining": 1}, "hour": {"remaining": 1}, "day": {"remaining": 1}
+                },
+                "machineTypes": [{"type": "default", "available": true}],
+            },
+        }));
+        lab.ok(&[
+            "init",
+            "--config",
+            lab.root.path().join("config.json").to_str().unwrap(),
+            "--vault",
+            lab.vault(),
+        ]);
+        lab
+    }
+
+    fn vault(&self) -> &str {
+        self.vault.to_str().unwrap()
+    }
+
+    fn runtime(&self) -> &str {
+        self.runtime.to_str().unwrap()
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        let mut path = vec![self.programs.clone()];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        Command::new(env!("CARGO_BIN_EXE_omb-operator"))
+            .args(["--state-dir", self.operator.to_str().unwrap(), "--boat"])
+            .arg(self.programs.join("boat"))
+            .args(args)
+            .current_dir(self.root.path())
+            .env("HOME", self.root.path())
+            .env("OMB_OPERATOR_FIXTURE", self.root.path())
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> Output {
+        let output = self.cli(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn fails(&self, args: &[&str], message: &str) -> Output {
+        let output = self.cli(args);
+        assert!(!output.status.success(), "unexpected success: {args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn install_args(&self, action: &'static str) -> [&str; 5] {
+        [action, "--runtime", self.runtime(), "--vault", self.vault()]
+    }
+
+    fn provider(&self) -> Value {
+        read_json(&self.root.path().join("provider.json"))
+    }
+
+    fn set_provider(&self, value: &Value) {
+        private_json(&self.root.path().join("provider.json"), value);
+    }
+
+    fn provider_change(&self, change: impl FnOnce(&mut Value)) {
+        let mut value = self.provider();
+        change(&mut value);
+        self.set_provider(&value);
+    }
+
+    fn count(&self, event: &str) -> usize {
+        fs::read_to_string(self.root.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|call| *call == event)
+            .count()
+    }
+
+    fn settings(&self) -> Value {
+        read_json(&self.operator.join("state.json"))
+    }
+
+    fn bindings(&self) -> Value {
+        let machine = self.settings()["machine"]["incarnation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = self.operator.join(format!("bindings-{machine}.json"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        read_json(&path)
+    }
+
+    fn issue(&self) {
+        self.ok(&["bindings", "--approved-private-deployment", "--issue-key"]);
+        let bindings = self.bindings();
+        self.provider_change(|p| {
+            p["exportKey"] = bindings["EXPORT_KEY"].clone();
+            p["workerMachine"] = bindings["BOAT_MACHINE_ID"].clone();
+        });
+    }
+
+    fn snapshot(&self, generation: u64, parent: Option<&Value>, marker: &str) -> Value {
+        let bytes = serde_json::to_vec(&json!({
+            "generation": generation, "parent": parent.map(|p| &p["sha256"]), "marker": marker,
+        }))
+        .unwrap();
+        fs::write(
+            self.root.path().join(format!("worker-{generation}")),
+            &bytes,
+        )
+        .unwrap();
+        let head = json!({
+            "generation": generation, "bytes": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes))
+        });
+        self.provider_change(|p| p["head"] = head.clone());
+        head
+    }
+
+    fn start_fixture(&self) {
+        self.ok(&self.install_args("install"));
+        self.ok(&["start"]);
+        self.issue();
+    }
+}
+
+#[test]
+fn refused_limits_and_ambiguous_lookup_never_issue_create() {
+    let lab = Lab::new();
+    let install = lab.install_args("install");
+    lab.provider_change(|p| p["deleteOnStop"] = json!(true));
+    lab.fails(&install, "did not confirm disk retention");
+    lab.provider_change(|p| p["deleteOnStop"] = json!(false));
+    for (field, bad) in [
+        ("nextStartDollars", json!(1)),
+        ("subscriptionRemainingSeconds", json!(1799)),
+        ("keepGoing", json!({"enabled": true, "mode": "invoice"})),
+        ("starts", json!({"minute": {"remaining": 0}})),
+        ("wallet", json!({"balanceDollars": 1})),
+    ] {
+        let prior = lab.provider();
+        lab.provider_change(|p| p["limits"][field] = bad);
+        lab.fails(&install, "cannot confirm");
+        lab.set_provider(&prior);
+    }
+    lab.provider_change(|p| p["failList"] = json!(true));
+    lab.fails(&install, "Boat label lookup failed");
+    assert_eq!(lab.count("boat:new"), 0);
+
+    lab.provider_change(|p| {
+        p["failList"] = json!(false);
+        p["noCreate"] = json!(true);
+    });
+    lab.fails(&install, "outcome is unresolved");
+    lab.fails(&install, "outcome is unresolved");
+    assert_eq!(lab.count("boat:new"), 1);
+    assert_eq!(lab.count("boat:files"), 0);
+}
+
+#[test]
+fn lost_create_receipt_reuses_only_exact_labels_and_respects_holds() {
+    let lab = Lab::new();
+    lab.provider_change(|p| {
+        p["lostCreateReply"] = json!(true);
+        p["duplicate"] = json!(true);
+    });
+    let install = lab.install_args("install");
+    lab.fails(&install, "multiple sandboxes");
+    assert_eq!(lab.count("boat:files"), 0);
+    lab.provider_change(|p| p["duplicate"] = json!(false));
+    lab.ok(&install);
+    lab.ok(&install);
+    assert_eq!(lab.count("boat:new"), 1);
+    assert_eq!(lab.count("runtime:start:bx_sample1"), 0);
+
+    let keep = lab.root.path().join(".local/state/boat-clean");
+    fs::create_dir_all(&keep).unwrap();
+    fs::write(keep.join("keep"), "bx_sample1\n").unwrap();
+    lab.fails(&["start"], "sandbox is held");
+    assert_eq!(lab.count("runtime:start:bx_sample1"), 0);
+
+    fs::write(keep.join("keep"), "").unwrap();
+    lab.provider_change(|p| {
+        p["machines"][0]["state"] = json!("stopped");
+        p["resumeUnresolved"] = json!(true);
+    });
+    lab.fails(&["start"], "not ready");
+    lab.fails(&["start"], "resume outcome is unresolved");
+    assert_eq!(lab.count("boat:resume"), 1);
+    lab.provider_change(|p| p["machines"][0]["state"] = json!("ready"));
+    lab.ok(&["start"]);
+    assert_eq!(lab.count("runtime:start:bx_sample1"), 1);
+}
+
+#[test]
+fn boat_only_scp_exception_closes_on_failure_and_preserves_unrelated_entries() {
+    let lab = Lab::new();
+    let install = lab.install_args("install");
+    lab.provider_change(|p| p["denyFilePut"] = json!(true));
+    lab.fails(&install, "file upload is blocked");
+
+    let transfer = [
+        install.as_slice(),
+        &["--transfer-source-ipv4", "192.0.2.24"],
+    ]
+    .concat();
+    lab.provider_change(|p| p["denyScp"] = json!(true));
+    lab.fails(&transfer, "SCP failed");
+    assert_eq!(lab.provider()["machines"][0]["inboundAllow"], json!([]));
+    assert_eq!(lab.count("network:close"), 1);
+
+    lab.provider_change(|p| p["denyClose"] = json!(true));
+    lab.fails(&transfer, "closure of the temporary inbound exception");
+    assert_eq!(
+        lab.provider()["machines"][0]["inboundAllow"],
+        json!(["192.0.2.24/32"])
+    );
+    lab.fails(&["start"], "incomplete");
+    lab.provider_change(|p| {
+        p["denyClose"] = json!(false);
+        p["machines"][0]["inboundAllow"] = json!(["192.0.2.25/32"]);
+    });
+    lab.fails(&transfer, "contains unrelated entries");
+    assert_eq!(lab.count("network:close"), 1);
+
+    lab.provider_change(|p| {
+        p["machines"][0]["inboundAllow"] = json!(["192.0.2.24/32"]);
+        p["denyScp"] = json!(false);
+    });
+    lab.ok(&transfer);
+    lab.ok(&["start"]);
+    assert_eq!(lab.count("boat:new"), 1);
+    assert_eq!(lab.count("network:close"), 3);
+    assert_eq!(lab.provider()["machines"][0]["inboundAllow"], json!([]));
+}
+
+#[test]
+fn scoped_key_import_requires_owner_readback_and_live_single_machine_access() {
+    let lab = Lab::new();
+    lab.ok(&lab.install_args("install"));
+    lab.ok(&["start"]);
+    lab.fails(&["bindings"], "require approved");
+    lab.ok(&["bindings", "--approved-private-deployment"]);
+    let request = read_json(&lab.operator.join("key-request.json"));
+    lab.provider_change(|p| p["denyKeyCreate"] = json!(true));
+    lab.fails(
+        &["bindings", "--approved-private-deployment", "--issue-key"],
+        "requires a Boat owner sign-in",
+    );
+
+    let mut scoped = json!({
+        "apiKey": {
+            "name": request["name"], "id": "sak_fixture1", "keyPrefix": "boat_live",
+            "keyLastFour": "0001", "scope": {
+                "restriction": "limited", "sandboxes": [request["sandboxId"]],
+                "environments": [],
+                "actions": request["actions"].as_str().unwrap().split(',').collect::<Vec<_>>(),
+            },
+        },
+        "secret": "boat_live_synthetic_owner_0001",
+    });
+    let file = lab.root.path().join("owner-key.json");
+    private_json(&file, &scoped);
+    let args = [
+        "bindings",
+        "--approved-private-deployment",
+        "--key-file",
+        file.to_str().unwrap(),
+    ];
+    lab.fails(&args, "did not list");
+    lab.provider_change(|p| p["keys"] = json!([scoped.clone()]));
+    scoped["apiKey"]["scope"]["environments"] = json!(["unrelated"]);
+    private_json(&file, &scoped);
+    lab.fails(&args, "single-machine scope");
+    private_json(&file, &lab.provider()["keys"][0]);
+    lab.provider_change(|p| p["broadImportedSecret"] = json!(true));
+    lab.fails(&args, "account-level key records");
+    lab.provider_change(|p| p["broadImportedSecret"] = json!(false));
+    let result = lab.ok(&args);
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("boat_live"));
+    assert_eq!(lab.bindings()["BOAT_MACHINE_ID"], request["sandboxId"]);
+}
+
+#[test]
+fn export_checks_ciphertext_and_never_replaces_a_newer_pin() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let export = ["export", "--vault", lab.vault()];
+    let first = lab.snapshot(1, None, "one");
+    lab.ok(&export);
+    let second = lab.snapshot(2, Some(&first), "two");
+    fs::write(lab.root.path().join("worker-2"), "truncated").unwrap();
+    lab.fails(&export, "does not match the independent pin");
+    assert_eq!(read_json(&lab.operator.join("head.json")), first);
+
+    lab.snapshot(2, Some(&first), "two");
+    lab.ok(&export);
+    lab.ok(&export);
+    lab.provider_change(|p| p["head"] = first.clone());
+    lab.fails(&export, "regressed");
+    assert_eq!(read_json(&lab.operator.join("head.json")), second);
+    assert_eq!(read_json(&lab.operator.join("pins/1.json")), first);
+}
+
+#[test]
+fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let first_bindings = lab.bindings();
+    let first_pin = lab.snapshot(1, None, "captured-one");
+    let export = ["export", "--vault", lab.vault()];
+    lab.ok(&export);
+    let recover = lab.install_args("recover");
+    let fence = ["fence", "--vault", lab.vault()];
+    lab.fails(&recover, "fence the old writer");
+    lab.provider_change(|p| p["draining"] = json!(true));
+    lab.fails(&fence, "HTTP 409");
+    let second_pin = lab.snapshot(2, Some(&first_pin), "last-accepted-write");
+    lab.provider_change(|p| p["draining"] = json!(false));
+    lab.fails(&fence, "final head");
+    assert_eq!(lab.count("key:revoke"), 0);
+    lab.ok(&export);
+
+    lab.provider_change(|p| p["denyKeyRevoke"] = json!(true));
+    lab.fails(&fence, "through the Boat owner");
+    assert_eq!(lab.count("boat:stop"), 0);
+    lab.fails(&recover, "fence the old writer");
+    lab.provider_change(|p| p["keys"][0]["revoked"] = json!(true));
+    lab.ok(&fence);
+    lab.ok(&fence);
+    assert_eq!(lab.provider()["machines"][0]["state"], "stopped");
+    assert_eq!(lab.count("boat:stop"), 1);
+
+    lab.provider_change(|p| p["failRestore"] = json!(true));
+    lab.fails(&recover, "restore must acknowledge");
+    lab.fails(&["start"], "incomplete");
+    lab.provider_change(|p| {
+        p["failRestore"] = json!(false);
+        p["denyFilePut"] = json!(true);
+    });
+    let transfer = [
+        recover.as_slice(),
+        &["--transfer-source-ipv4", "192.0.2.24"],
+    ]
+    .concat();
+    lab.ok(&transfer);
+    lab.ok(&recover);
+    assert_eq!(lab.count("boat:new"), 2);
+    assert_eq!(lab.count("runtime:start:bx_sample2"), 0);
+    let replacement = lab.root.path().join("bx_sample2/omb");
+    assert_eq!(
+        fs::read_to_string(replacement.join("data/marker")).unwrap(),
+        "last-accepted-write"
+    );
+    assert_eq!(read_json(&lab.operator.join("head.json")), second_pin);
+    for generation in 1..=2 {
+        let path = replacement.join(format!("runtime-state/chain/{generation}.ombv"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read(path).unwrap(),
+            fs::read(lab.root.path().join(format!("worker-{generation}"))).unwrap(),
+        );
+    }
+
+    lab.ok(&["start"]);
+    lab.ok(&["bindings", "--approved-private-deployment", "--issue-key"]);
+    let second_bindings = lab.bindings();
+    for field in ["BOAT_MACHINE_ID", "BOAT_API_KEY", "RUNTIME_TOKEN"] {
+        assert_ne!(first_bindings[field], second_bindings[field]);
+    }
+    for field in [
+        "OMB_CLOUD_MACHINE_ID",
+        "OMB_CLOUD_BOOTSTRAP_SECRET",
+        "OWNER_KEY",
+        "EXPORT_KEY",
+    ] {
+        assert_eq!(first_bindings[field], second_bindings[field]);
+    }
+    let activate = ["activate", "--vault", lab.vault()];
+    lab.fails(&activate, "HTTP 409");
+    assert_eq!(lab.provider()["paused"], true);
+    lab.provider_change(|p| p["workerMachine"] = second_bindings["BOAT_MACHINE_ID"].clone());
+    lab.ok(&activate);
+    assert_eq!(lab.provider()["paused"], false);
+}
+
+#[test]
+fn missing_writer_requires_explicit_matching_permanent_loss_evidence() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "last-accepted-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.provider_change(|p| {
+        p["machines"][0]["state"] = json!("error");
+        p["machines"][0]["missing"] = json!(true);
+    });
+    let args = ["fence", "--vault", lab.vault()];
+    lab.fails(&args, "missing sandbox is insufficient");
+    assert_eq!(lab.count("key:revoke"), 0);
+
+    let proof_file = lab.root.path().join("loss.json");
+    let mut proof = json!({
+        "machineId": "bx_other", "providerReference": "synthetic-ticket",
+        "writerPermanentlyUnavailable": true,
+    });
+    private_json(&proof_file, &proof);
+    let args = [
+        "fence",
+        "--vault",
+        lab.vault(),
+        "--loss-proof",
+        proof_file.to_str().unwrap(),
+    ];
+    lab.fails(&args, "does not establish");
+    proof["machineId"] = json!("bx_sample1");
+    private_json(&proof_file, &proof);
+    lab.ok(&args);
+    assert_eq!(lab.count("boat:stop"), 0);
+    lab.ok(&lab.install_args("recover"));
+    assert_eq!(
+        fs::read_to_string(lab.root.path().join("bx_sample2/omb/data/marker")).unwrap(),
+        "last-accepted-write"
+    );
+}
