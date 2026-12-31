@@ -74,6 +74,15 @@ pub struct SessionCookie {
 }
 
 impl SessionCookie {
+    /// Validate one stock session Set-Cookie without granting owner access.
+    pub fn parse(header: &str) -> Result<Self, Error> {
+        parse_session_cookie(header)
+    }
+
+    pub fn request_cookie(&self) -> &str {
+        &self.cookie
+    }
+
     /// Forward this header to the browser on the authorized HTTPS origin.
     pub fn set_cookie(&self) -> &str {
         &self.set_cookie

@@ -16,6 +16,39 @@ pub fn bearer(header: &str) -> Option<&str> {
     crate::auth::key_shape(token).then_some(token)
 }
 
+/// Only one stock cookie may select a desktop grant. The full name and
+/// value are bound together. Unrelated cookies are never sent on this route.
+pub fn desktop_cookie(cookies: &str) -> Option<&str> {
+    let mut found = cookies
+        .split(';')
+        .map(str::trim)
+        .filter(|v| v.starts_with("omb_session_"));
+    let pair = found.next()?;
+    let (name, token) = pair.split_once('=')?;
+    (found.next().is_none()
+        && name.len() <= 32
+        && identifier(name)
+        && crate::auth::key_shape(token.strip_prefix("omb_sess_")?))
+    .then_some(pair)
+}
+
+#[wasm_bindgen]
+pub fn desktop_session(io: &Io, cookies: &str, revoke: bool) -> Result<Option<String>> {
+    let Some(pair) = desktop_cookie(cookies) else {
+        return Ok(None);
+    };
+    let mut r = Registry::read(io)?;
+    let Some(id) = find(&r.devices, &tag(io, "desktop", pair)) else {
+        return Ok(None);
+    };
+    if revoke {
+        let id = id.to_owned();
+        r.remove(&id);
+        r.save(io)?;
+    }
+    Ok(Some(pair.to_owned()))
+}
+
 fn invitation(value: &str) -> Option<String> {
     let value = value.trim();
     if let Some(key) = value.strip_prefix("omb_pair_") {
@@ -46,9 +79,9 @@ struct PairRequest {
 }
 
 impl PairRequest {
-    fn parse(io: &Io, path: &str, body: &str) -> Option<(String, Option<String>)> {
+    fn parse(io: &Io, path: &str, body: &str, desktop: bool) -> Option<(String, Option<String>)> {
         let input: Self = serde_json::from_str(body).ok()?;
-        if input.browser || input.cookie {
+        if input.browser || input.cookie != desktop || (desktop && path != "/api/auth/pair") {
             return None;
         }
         let (secret, retry) = match path {
@@ -84,7 +117,7 @@ struct Offer {
 }
 #[derive(Deserialize)]
 struct Paired {
-    token: String,
+    token: Option<String>,
     session: Option<Session>,
     device: Option<Session>,
 }
@@ -147,7 +180,8 @@ pub fn phone_discovery(io: &Io) -> Result<Option<String>> {
         return Ok(None);
     };
     let mut reply = serde_json::to_value(discovery).map_err(|_| JsValue::NULL)?;
-    reply["label"] = serde_json::json!("");
+    reply["label"] =
+        serde_json::json!(io.setting("BOOKMARK_ORIGIN").trim_start_matches("https://"));
     Ok(Some(reply.to_string()))
 }
 
@@ -258,13 +292,21 @@ pub fn phone_offer(io: &Io, response: &str, descriptor: &str) -> Result<()> {
 // On the response path re-read the registry after the network await. A
 // concurrent cancellation, expiry or revocation must still win.
 #[wasm_bindgen]
-pub fn phone_pair(io: &Io, path: &str, body: &str, response: Option<String>) -> Result<bool> {
-    let Some((code, attempt)) = PairRequest::parse(io, path, body) else {
+pub fn phone_pair(
+    io: &Io,
+    path: &str,
+    body: &str,
+    response: Option<String>,
+    cookie: Option<String>,
+) -> Result<bool> {
+    let desktop = cookie.is_some();
+    let Some((code, attempt)) = PairRequest::parse(io, path, body, desktop) else {
         return Ok(false);
     };
     let mut r = Registry::read(io)?;
     let invite = tag(io, "offer", &code);
-    let retry = attempt.map(|v| tag(io, "retry", &format!("{path}\n{code}\n{v}")));
+    let purpose = if desktop { "desktop-retry" } else { "retry" };
+    let retry = attempt.map(|v| tag(io, purpose, &format!("{path}\n{code}\n{v}")));
     let original = find(&r.invites, &invite).map(str::to_owned);
     let replay = retry.as_ref().and_then(|v| find(&r.retries, v));
     if original.is_none() && replay.is_none() {
@@ -280,12 +322,21 @@ pub fn phone_pair(io: &Io, path: &str, body: &str, response: Option<String>) -> 
         _ => None,
     }
     .ok_or(JsValue::NULL)?;
-    let secret = pair
-        .token
-        .strip_prefix("omb_sess_")
-        .filter(|s| crate::auth::key_shape(s))
-        .ok_or(JsValue::NULL)?;
-    let digest = tag(io, "device", secret);
+    let digest = match (cookie, pair.token) {
+        (Some(header), None) if device.expires_at.is_some() => {
+            let verified = omb_home::SessionCookie::parse(&header).map_err(|_| JsValue::NULL)?;
+            let pair = desktop_cookie(verified.request_cookie()).ok_or(JsValue::NULL)?;
+            tag(io, "desktop", pair)
+        }
+        (None, Some(token)) => {
+            let secret = token
+                .strip_prefix("omb_sess_")
+                .filter(|s| crate::auth::key_shape(s))
+                .ok_or(JsValue::NULL)?;
+            tag(io, "device", secret)
+        }
+        _ => return Ok(false),
+    };
     let until = device
         .expires_at
         .unwrap_or(io.ms() + 30 * DAY)
