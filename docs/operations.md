@@ -251,46 +251,68 @@ null and other origins are still refused.
 
 ### Add a custom bookmark
 
-Keep the deployed workers.dev address set in `PUBLIC_ORIGIN`, the runtime
-and the operator. Plan one exact custom hostname within an active
-Cloudflare zone you control. The hostname can appear in public certificate
-transparency logs. Keep its value out of Git and public release evidence.
+Keep the deployed workers.dev address in the operator's `publicOrigin` and
+the Worker's `PUBLIC_ORIGIN` for keys, status, exports, pause and activation.
+Plan one exact custom hostname within an active Cloudflare zone you control.
+The hostname can appear in public certificate transparency logs. Keep its
+value out of Git and public release evidence.
+
+- An alias-only bookmark sets `BOOKMARK_ORIGIN` on the Worker. The runtime
+  and stock Home still use workers.dev for app URLs. Existing installs can
+  keep this setup through redeployments and replacement.
+- An explicit app origin also sets the canonical URL that the runtime and
+  stock Home use for app URLs and callbacks. Set `appOrigin` at initialization
+  for a new Home, or use `recover --app-origin` when planning a fenced
+  replacement for an existing Home. Use the exact HTTPS origin of the same
+  Worker custom hostname. [Fence and restore](#fence-and-restore).
 
 1. In Cloudflare, select the existing Worker under **Workers & Pages**.
    Open **Settings → Domains & Routes → Add → Custom Domain** and enter
    the hostname without its scheme. Cloudflare creates the DNS record
    and certificate. Confirm the hostname is available before attaching
    it. Keep the existing workers.dev route and Durable Object namespace.
-2. Deploy approved alias-capable code to that same Worker with
-   `BOOKMARK_ORIGIN` and the 11 operator-provided secrets. Use the exact
-   HTTPS origin without a trailing slash. The synthetic example
-   `https://bookmark.example.com` shows the format. Use the protected
-   file procedure below for this deployment and later renewals.
+2. Deploy approved alias-capable code to that same Worker with the
+   operator-provided secrets and `BOOKMARK_ORIGIN`. The synthetic example
+   `https://bookmark.example.com` shows the format, with no trailing slash.
+   Use the protected file procedure below for this deployment and later
+   renewals.
 3. After DNS and TLS are active, verify anonymous access on the custom
    host. The owner form should load and app routes should return HTTP
    403. Open the custom bookmark directly and submit the real owner
    form to start a separate host-bound session. Check redirects, page
-   loads and read-only APIs on the custom host. Check the existing
-   workers.dev session and run operator status on workers.dev. An
-   authenticated request to the operator status route on the custom
-   hostname must return HTTP 403. Record results privately.
+   loads and read-only APIs on the custom host. For an explicit app origin,
+   start browser sign-in at the custom bookmark and verify the callback
+   there. On both hosts the Worker blocks browser callbacks marked
+   `Sec-Fetch-Site: cross-site`. Starting OAuth at the old address is
+   unsupported because the hosts have separate sessions and a redirect
+   from the old address to the custom app origin is blocked. If the
+   provider supports manual completion, use the original Home tab and
+   keep the full callback URL private. Check authenticated Worker status
+   on workers.dev. Confirm the same request on the custom hostname
+   returns HTTP 403. Record results privately.
 
 Use disposable data for app write checks and full browser drills,
 including WebSocket traffic.
 
 [Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
 
-Keep a mode-0600 JSON file `bookmark_file` with the single
-`BOOKMARK_ORIGIN` property. For every deployment, start with the latest
-operator-generated `bindings_file`, including the candidate file during
-renewal and the replacement file after a restore. In a private terminal,
-make a fresh mode-0600 `deploy_bindings` file for Wrangler.
+For every deployment, start with the current operator-generated
+`bindings_file`, including the candidate file during renewal and the
+replacement file after a restore. For an explicit app origin, use that
+file directly as the private `--secrets-file`. It contains the journaled
+`BOOKMARK_ORIGIN`.
+
+For an alias-only bookmark, keep a mode-0600 JSON file `bookmark_file`
+with the single `BOOKMARK_ORIGIN` property. In a private terminal, make a
+fresh mode-0600 `deploy_bindings` file for Wrangler. This command requires
+an operator file without a generated `BOOKMARK_ORIGIN`.
 
 ```sh
 (
   umask 077
   set -C
-  jq -se '.[0] + {BOOKMARK_ORIGIN: (.[1].BOOKMARK_ORIGIN | strings | select(length > 0))}' \
+  jq -se 'select(.[0] | has("BOOKMARK_ORIGIN") | not)
+    | .[0] + {BOOKMARK_ORIGIN: (.[1].BOOKMARK_ORIGIN | strings | select(length > 0))}' \
     "$bindings_file" "$bookmark_file" > "$deploy_bindings"
 )
 ```
@@ -301,13 +323,20 @@ intact and retain the current binding-file reference privately. Deploying
 with a secrets file preserves omitted secrets, so omission alone leaves
 an existing alias binding in place.
 
-To roll back only the custom bookmark, detach its Custom Domain from the
+To roll back an alias-only bookmark, detach its Custom Domain from the
 Worker and remove `BOOKMARK_ORIGIN` from the active Worker secrets and
 private deploy input. Keep the workers.dev route, current operator
 bindings, active sandbox and namespace. Verify the canonical bookmark
 and operator status after the change. If rolling back Worker code to a
 revision without alias support, use the [code rollback checks](#cancel-a-planned-pause-or-roll-back-code)
 and verify the custom hostname is no longer serving.
+
+After an explicit app-origin cutover, a Worker code rollback must use an
+alias-capable revision, the current machine's bindings, the same namespace,
+and the attached custom domain. Removing the alias at that point would break
+the configured app URL. If activation remains unresolved, follow the
+recovery reconciliation below and keep the retired writer fenced. Taking
+the app origin back to workers.dev requires a separate managed transition.
 
 ## Sleep, alarms and independent backups
 
@@ -445,12 +474,22 @@ in place while resolving the gap.
    data. It gets a different Boat ID, new private port and runtime token.
    After fencing, keep the old writer offline and retain its data and the
    accepted evidence.
+
+   To adopt a custom app origin on a Home without `appOrigin`, add
+   `--app-origin "$app_origin"` to the first recovery invocation for this
+   replacement. Use the reviewed exact origin on the same Worker. The
+   operator verifies the fence and pin, then records the origin and the
+   replacement together before installation. If installation fails, retry
+   with the same origin or omit the flag to reuse the recorded value. Supply
+   the flag before the replacement is planned. The operator refuses changes
+   to an origin it has already recorded.
+
 5. Run `op start` and use the same `bindings` workflow to issue and export
    the replacement's scoped key. Deploy those bindings to the **same paused
    Worker**. Run `op activate --vault "$vault_bin"`. Activation requires
    the latest acknowledged pause ID, exact pinned generation and SHA-256,
    and deployed replacement Boat ID. Confirm authenticated access at the
-   old bookmark and read back a known restored write. Complete the
+   selected bookmark and read back a known restored write. Complete the
    [post-replacement durability and scheduled wake checks](#post-replacement-durability-and-scheduled-wake).
    Record the last acknowledged write and the actual loss window.
 
@@ -470,7 +509,9 @@ is pending, it can replay the saved request. The Worker refuses a stale
 request after a newer pause or pin. An active Worker with a missing or
 different receipt leaves activation unresolved. While paused, status still
 identifies the recorded writer after replacement bindings are deployed.
-Committed activation switches the reported ID.
+During a confirmed pause, authenticated status also includes the current
+`pauseId`. A new pause replaces that value. Committed activation switches
+the reported writer and omits the top-level pause ID.
 
 ## Change credentials, update or roll back
 
@@ -482,9 +523,8 @@ and use the current machine's complete bindings when deploying compatible
 Worker code. Check compatibility with the newest stored archive format and
 operator state. A deployment keeps omitted Cloudflare secrets. Supply the
 intended values explicitly and retire superseded credentials at their issuer
-under the approved change. If a custom bookmark is active, preserve
-`BOOKMARK_ORIGIN` alongside the 11 operator secrets using the
-[private deployment file](#add-a-custom-bookmark).
+under the approved change. Preserve an active `BOOKMARK_ORIGIN` using the
+[private deployment procedure for the bookmark](#add-a-custom-bookmark).
 
 Rotating `OWNER_KEY` invalidates the edge login cookie. A changed
 `EXPORT_KEY` must match operator maintenance and export access. Treat the
@@ -495,6 +535,19 @@ key for old generations. Use `bindings` for initial key issuance and
 replacement preserves owner and export access and also supports runtime
 or Vault upgrades after checking archive compatibility. `install`
 refuses changed binary hashes for an existing incarnation.
+
+### Confirm a runtime switch on the original Boat
+
+Use the [operator runtime switch runbook](../product/operator/README.md#confirm-a-runtime-switch-on-the-same-boat)
+for a separately approved upgrade or rollback with the same Home identity
+and unchanged Vault. During the approved pause, confirm that authenticated
+status on the primary origin reports the exact pause ID recorded by the
+operator. Verify and pin the Worker's current backup before staging the
+runtime. After the manual switch, `op confirm-runtime` checks the same
+machine and pause, the verified pin, and the live executable and manifest
+digests before recording the new runtime hash. Repeat the exact command
+if its reply is lost. Verify readiness and identity before resuming the
+Worker with the same-machine procedure below.
 
 ### Same-machine key renewal
 
@@ -534,8 +587,8 @@ renewal or invoking fencing.
    protected creation response. If staging is interrupted, repeat
    with the same response.
 4. Deploy the candidate bindings through the approved private flow to
-   the same Worker and namespace. Preserve `BOOKMARK_ORIGIN` in the
-   private deploy file when a custom bookmark is active. Verify in
+   the same Worker and namespace. Preserve any active `BOOKMARK_ORIGIN`
+   using the [bookmark deployment procedure](#add-a-custom-bookmark). Verify in
    Cloudflare that the exact revision populated from the candidate file
    serves all bookmark traffic and handles alarms and cron. Test the
    private bookmark and Home readiness. Authenticated Worker status

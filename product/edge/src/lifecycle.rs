@@ -495,7 +495,8 @@ impl Controller {
 
     pub fn status(&self, io: &Io) -> Result<String> {
         let configured = io.setting("BOAT_MACHINE_ID");
-        let paused = paused(io)?;
+        let marker = pause_marker(io)?;
+        let paused = marker.is_some();
         let head = pin(io, "head")?;
         let machine = match io.read("machine")? {
             Some(bound) if paused || bound == configured => bound,
@@ -522,7 +523,7 @@ impl Controller {
             None
         };
         let last_status = counter(io, "lastResumeHttpStatus")?;
-        Ok(json!({
+        let mut status = json!({
             "boatMachineId":machine,
             "lastActivation":last_activation,
             "lastResumeHttpStatus":(last_status != 0).then_some(last_status),
@@ -531,8 +532,11 @@ impl Controller {
             "stopRequests":counter(io,"stopRequests")?,
             "paused":paused, "generation":head.map_or(0,|p|p.generation),
             "wakeAt":State::load(io)?.sleep_plan().and_then(|(_,at)|at)
-        })
-        .to_string())
+        });
+        if let Some(id) = marker.filter(|id| valid_pause_id(id)) {
+            status["pauseId"] = json!(id);
+        }
+        Ok(status.to_string())
     }
 }
 
@@ -552,7 +556,11 @@ fn increment(io: &Io, key: &str) -> Result<()> {
 }
 
 fn paused(io: &Io) -> Result<bool> {
-    Ok(io.read("paused")?.is_some_and(|v| v != "no"))
+    Ok(pause_marker(io)?.is_some())
+}
+
+fn pause_marker(io: &Io) -> Result<Option<String>> {
+    Ok(io.read("paused")?.filter(|marker| marker != "no"))
 }
 
 fn valid_pause_id(id: &str) -> bool {

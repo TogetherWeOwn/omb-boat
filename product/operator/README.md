@@ -38,16 +38,33 @@ concurrent usage when operating under a strict no-spend requirement.
 
 Create an empty directory with mode 0700. Put the configuration file alongside
 the directory, with mode 0600. Set both origins to exact HTTPS origins
-without a port or trailing slash. Supply your independent Worker origin and an
-operator-controlled Admin origin for the stock boot configuration.
+without a port or trailing slash. Supply your independent Worker's
+`workers.dev` origin and an operator-controlled Admin origin for stock Home.
 
 ```json
 {
-  "publicOrigin": "https://home.example.test",
-  "cloudAdminUrl": "https://home.example.test",
+  "publicOrigin": "https://home.example.workers.dev",
+  "cloudAdminUrl": "https://admin.example.test",
   "ownerEmail": "owner@example.test"
 }
 ```
+
+For a new Home, optionally set `"appOrigin": "https://bookmark.example.com"`
+to the reviewed custom domain on the same Worker. The value follows the
+[Worker's custom bookmark rules](../edge/README.md#custom-bookmark) and must be
+one exact HTTPS origin with a lowercase ASCII DNS hostname. Use an alias-capable
+Worker.
+
+The operator uses `appOrigin` for `runtime.json`'s `publicOrigin` and for
+`OMB_PUBLIC_URL` in stock Home's five-key `home.env`. Stock Home uses that
+origin for callbacks. Use the generated `BOOKMARK_ORIGIN` for Worker
+deployments during installation, key renewal, and recovery. Worker control
+requests, including pause and activation, use the operator's `publicOrigin`
+as `PUBLIC_ORIGIN`. Omit `appOrigin` to use the Worker origin for stock Home.
+
+Keep the operator journal for recovery. An existing Home can adopt an app
+origin when planning a fenced replacement with `recover --app-origin`. An
+opted-in journal requires an operator version that supports `appOrigin`.
 
 The commands below assume `operator_dir`, `config_file`, `boat_cli`,
 `runtime_bin`, and `vault_bin` contain absolute paths. Run them in a private
@@ -215,6 +232,62 @@ Each download is limited to 1 GiB. Generations already pinned stay available
 for verification. An accepted pin can only protect writes captured by that
 generation.
 
+## Confirm a runtime switch on the same Boat
+
+`op confirm-runtime` records a separately approved and independently
+reviewed runtime switch, including a rollback, on an existing Home. Use
+one operator for the maintenance window. Keep the original Boat, Worker
+bindings, durable namespace, Home data and identity, and installed Vault
+executable.
+
+The Worker must report its current `pauseId` in authenticated
+`GET /_omb/status` for the confirmed pause on the bound machine. Use a
+Worker revision that provides this field and check it before staging a
+binary. The operator requires the live ID to match the journaled pause
+both before and after the Boat readback.
+
+1. Retain trusted local copies of the previous and reviewed replacement
+   runtime binaries and the unchanged Vault binary. Use the official
+   Boat CLI in the personal owner context. Finish any pending operations
+   for that machine.
+2. Record the approved pause with `op pause`. If starting fresh after a
+   completed activation, use the deliberate `op pause --refresh`.
+   Run `op export --vault "$vault_bin"` while paused and keep the verified
+   nonzero pin and archives on independent storage. The pin covers writes
+   captured in that generation. Drain existing sessions and coordinate
+   any remaining writers before switching files.
+3. During the approved manual maintenance, stage the replacement as the
+   executable at `/home/user/omb/bin/omb-runtime`. Update
+   `/home/user/omb/binaries.sha256` to the canonical two-line
+   `sha256sum` format with the runtime first and the unchanged Vault
+   second. Use their installed absolute paths, two spaces after each
+   digest, and a newline after each entry. Finish the file changes and
+   close any separately approved transfer before verification. Keep the
+   files and pause stable until the command returns.
+4. From the control host, confirm the switch while the same Boat is running
+   and the same Worker pause is still current.
+
+   ```sh
+   op confirm-runtime --previous "$previous_runtime_bin" \
+     --runtime "$next_runtime_bin" --vault "$vault_bin" --confirm-switch
+   ```
+
+   The command re-verifies the backup pin, reads the installed files and
+   checksum manifest through Boat, and records the verified switch in the
+   private operator journal. Supervisor lifecycle, readiness and checking
+   the original peer identity are manual steps in the approved maintenance.
+   Verify readiness and identity before resuming the Worker with the
+   same-machine activation and reconciliation procedure below.
+5. If confirmation is interrupted, keep the same files and pause in
+   place and repeat the exact command. An already recorded switch still
+   requires current evidence. If any evidence changed, reconcile the
+   actual state before proceeding. Keep the upgraded operator for retry.
+   To roll back a recorded switch under an approved pause, restore the
+   prior executable and its manifest manually, then run the same command
+   with the two runtime arguments reversed. If the forward switch never
+   reached the journal, restore the executable and manifest that still
+   match the journal. Keep the journal intact throughout.
+
 ## Recover after disk loss or retire the primary
 
 1. Run `op pause`. If the Worker reports HTTP 409, let in-flight control
@@ -269,6 +342,14 @@ generation.
    checks the published device and inode before permitting startup.
    The original Home UUID and bootstrap secret remain bound to the restored
    data. The replacement gets a new VM, private port and runtime token.
+
+   To adopt an app origin for an existing Home, add `--app-origin "$app_origin"`
+   to the first recovery invocation that plans its replacement. Use the
+   reviewed custom origin on the same Worker. The operator records the
+   origin with the replacement after verifying the fence and pin. Retries
+   can omit the flag or repeat the recorded origin. For deployment and
+   rollback, follow the [custom bookmark runbook](../../docs/operations.md#add-a-custom-bookmark).
+
 7. Run `op start` and export replacement bindings using a new scoped key.
    Deploy them through the approved private flow to the same paused Worker.
    Then run `op activate --vault "$vault_bin"`. The Worker must confirm
@@ -341,6 +422,7 @@ cargo test --locked --workspace --manifest-path product/operator/Cargo.toml
 
 The process tests use fake Boat, curl, and Vault commands on Linux with
 Python 3. They exercise interrupted creation, holds, admission refusal,
-scoped key import, pin verification, writer fencing, clean restore, and cutover.
+scoped key import, pin verification, runtime-switch readback and replay,
+writer fencing, clean restore, and cutover.
 Live provider access, scoped owner credentials, and deployment approval are
 prerequisites for an integration run.

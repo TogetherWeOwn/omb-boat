@@ -3,6 +3,7 @@ mod boat;
 mod http;
 mod private;
 mod renewal;
+mod runtime_switch;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -17,7 +18,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use boat::{ACTIONS, Boat, Hosting, Key, Sandbox, StartReply};
 use clap::{Parser, Subcommand};
 use renewal::{Renewal, RenewalAction, RenewalId, RenewalPhase};
-use serde::{Deserialize, Serialize};
+use runtime_switch::RuntimeSwitch;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
@@ -34,6 +36,7 @@ const CHAIN: &str = "/home/user/omb/runtime-state/chain";
 const VAULT: &str = "/home/user/omb/bin/omb-vault";
 const VAULT_KEY: &str = "/home/user/omb/vault.key";
 const RUNTIME: &str = "/home/user/omb/bin/omb-runtime";
+const BINARIES_MANIFEST: &str = "/home/user/omb/binaries.sha256";
 const RUNTIME_TOKEN: &str = "/home/user/omb/runtime.token";
 const HOME_ENV: &str = "/home/user/omb/home.env";
 
@@ -69,6 +72,21 @@ enum Action {
         /// Permit SCP from one explicit control-host IPv4 during installation.
         #[arg(long)]
         transfer_source_ipv4: Option<Ipv4Addr>,
+    },
+    /// Record a manually switched runtime after verifying the current Home pause.
+    ConfirmRuntime {
+        /// Trusted copy of the previously recorded runtime executable.
+        #[arg(long)]
+        previous: PathBuf,
+        /// Trusted copy of the replacement runtime executable.
+        #[arg(long)]
+        runtime: PathBuf,
+        /// Trusted copy of the unchanged Vault executable.
+        #[arg(long)]
+        vault: PathBuf,
+        /// Confirm the separately approved manual switch.
+        #[arg(long, required = true)]
+        confirm_switch: bool,
     },
     /// Cold start the installed Home and verify app health through the private origin.
     Start,
@@ -115,6 +133,9 @@ enum Action {
         runtime: PathBuf,
         #[arg(long)]
         vault: PathBuf,
+        /// Adopt one exact HTTPS bookmark origin when planning a fenced replacement.
+        #[arg(long)]
+        app_origin: Option<String>,
         /// Permit SCP from one explicit control-host IPv4 during installation.
         #[arg(long)]
         transfer_source_ipv4: Option<Ipv4Addr>,
@@ -132,14 +153,29 @@ enum Action {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Settings {
     public_origin: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_app_origin",
+        skip_serializing_if = "Option::is_none"
+    )]
+    app_origin: Option<String>,
     cloud_admin_url: String,
     owner_email: String,
+}
+
+fn deserialize_app_origin<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl Settings {
     fn validate(&self) -> Result<()> {
         http::https_origin(&self.public_origin)?;
         http::https_origin(&self.cloud_admin_url)?;
+        if let Some(app_origin) = &self.app_origin {
+            self.validate_app_origin(app_origin)?;
+        }
         let (user, host) = self
             .owner_email
             .split_once('@')
@@ -153,6 +189,19 @@ impl Settings {
             "invalid owner email"
         );
         Ok(())
+    }
+
+    fn validate_app_origin(&self, origin: &str) -> Result<()> {
+        ensure!(
+            http::bookmark_origin(origin) && origin != self.public_origin,
+            "invalid appOrigin: expected a distinct exact HTTPS bookmark origin"
+        );
+        http::https_origin(origin).context("invalid appOrigin")?;
+        Ok(())
+    }
+
+    fn effective_app_origin(&self) -> &str {
+        self.app_origin.as_deref().unwrap_or(&self.public_origin)
     }
 }
 
@@ -231,6 +280,15 @@ struct Binaries {
     vault_sha256: String,
 }
 
+impl Binaries {
+    fn manifest(&self) -> String {
+        format!(
+            "{}  {RUNTIME}\n{}  {VAULT}\n",
+            self.runtime_sha256, self.vault_sha256
+        )
+    }
+}
+
 #[derive(Copy, Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct TreeIdentity {
     device: u64,
@@ -261,6 +319,8 @@ struct Machine {
     id: Option<String>,
     host: Option<Hosting>,
     binaries: Option<Binaries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_switch: Option<RuntimeSwitch>,
     restore: Option<Pin>,
     restore_parent: Option<TreeIdentity>,
     restored_tree: Option<TreeIdentity>,
@@ -287,6 +347,7 @@ impl Machine {
             id: None,
             host: None,
             binaries: None,
+            runtime_switch: None,
             restore,
             restore_parent: None,
             restored_tree: None,
@@ -631,15 +692,8 @@ impl Operator {
             self.stage_files(id, runtime, vault, &hosting)?;
         }
         self.boat.require_network(id)?;
-        self.boat.exec(
-            id,
-            &[
-                "sha256sum",
-                "--check",
-                "--strict",
-                "/home/user/omb/binaries.sha256",
-            ],
-        )?;
+        self.boat
+            .exec(id, &["sha256sum", "--check", "--strict", BINARIES_MANIFEST])?;
         self.boat.exec(id, &["chmod", "700", RUNTIME, VAULT])?;
         self.boat.exec(
             id,
@@ -664,17 +718,14 @@ impl Operator {
             .binaries
             .as_ref()
             .context("missing binary receipt")?;
-        let sums = format!(
-            "{}  {RUNTIME}\n{}  {VAULT}\n",
-            binaries.runtime_sha256, binaries.vault_sha256
-        );
-        self.upload_text(id, "/home/user/omb/binaries.sha256", sums.as_bytes())?;
+        self.upload_text(id, BINARIES_MANIFEST, binaries.manifest().as_bytes())?;
         let local = self.vault(vault);
         self.upload_private(id, &local.key(), VAULT_KEY)?;
         let home = &self.state.home;
         let settings = &self.state.settings;
+        let app_origin = settings.effective_app_origin();
         let config = json!({
-            "publicOrigin": settings.public_origin,
+            "publicOrigin": app_origin,
             "boatOrigin": hosting.origin,
             "dataDir": DATA,
             "stateDir": STATE,
@@ -690,8 +741,8 @@ impl Operator {
         )?;
         self.upload_text(id, RUNTIME_TOKEN, self.machine().runtime_token.as_bytes())?;
         let env = format!(
-            "OMB_CLOUD_ROLE=home\nOMB_CLOUD_MACHINE_ID={}\nOMB_CLOUD_ADMIN_URL={}\nOMB_CLOUD_BOOTSTRAP_SECRET={}\nOMB_PUBLIC_URL={}\n",
-            home.id, settings.cloud_admin_url, home.bootstrap, settings.public_origin,
+            "OMB_CLOUD_ROLE=home\nOMB_CLOUD_MACHINE_ID={}\nOMB_CLOUD_ADMIN_URL={}\nOMB_CLOUD_BOOTSTRAP_SECRET={}\nOMB_PUBLIC_URL={app_origin}\n",
+            home.id, settings.cloud_admin_url, home.bootstrap,
         );
         self.upload_text(id, HOME_ENV, env.as_bytes())?;
         if let Some(pin) = &self.machine().restore {
@@ -1027,24 +1078,29 @@ impl Operator {
 
     fn worker_bindings(&self, key: &Key) -> Result<Value> {
         let home = &self.state.home;
+        let settings = &self.state.settings;
         let host = self
             .machine()
             .host
             .as_ref()
             .context("private runtime port is missing")?;
-        Ok(json!({
-                "PUBLIC_ORIGIN": self.state.settings.public_origin,
-                "BOAT_ORIGIN": host.origin,
-                "BOAT_MACHINE_ID": self.machine().id()?,
-                "BOAT_API_KEY": key.secret,
-                "BOAT_PORT_AUTH": host.port_auth,
-                "RUNTIME_TOKEN": self.machine().runtime_token,
-                "OWNER_KEY": home.owner_key,
-                "EXPORT_KEY": home.export_key,
-                "OMB_CLOUD_MACHINE_ID": home.id,
-                "OMB_CLOUD_BOOTSTRAP_SECRET": home.bootstrap,
-                "OWNER_EMAIL": self.state.settings.owner_email,
-        }))
+        let mut bindings = json!({
+            "PUBLIC_ORIGIN": settings.public_origin,
+            "BOAT_ORIGIN": host.origin,
+            "BOAT_MACHINE_ID": self.machine().id()?,
+            "BOAT_API_KEY": key.secret,
+            "BOAT_PORT_AUTH": host.port_auth,
+            "RUNTIME_TOKEN": self.machine().runtime_token,
+            "OWNER_KEY": home.owner_key,
+            "EXPORT_KEY": home.export_key,
+            "OMB_CLOUD_MACHINE_ID": home.id,
+            "OMB_CLOUD_BOOTSTRAP_SECRET": home.bootstrap,
+            "OWNER_EMAIL": settings.owner_email,
+        });
+        if let Some(app_origin) = &settings.app_origin {
+            bindings["BOOKMARK_ORIGIN"] = json!(app_origin);
+        }
+        Ok(bindings)
     }
 
     fn pause(&mut self, refresh: bool) -> Result<()> {
@@ -1241,13 +1297,32 @@ impl Operator {
         self.save()
     }
 
-    fn recover(&mut self, runtime: &Path, vault: &Path, source: Option<Ipv4Addr>) -> Result<()> {
+    fn recover(
+        &mut self,
+        runtime: &Path,
+        vault: &Path,
+        source: Option<Ipv4Addr>,
+        app_origin: Option<String>,
+    ) -> Result<()> {
         self.check_fences()?;
         let replacing = self.machine().phase == Phase::Fenced;
         ensure!(
             replacing || self.machine().restore.is_some(),
             "fence the old writer before provisioning a replacement"
         );
+        if let Some(origin) = app_origin.as_deref() {
+            self.state.settings.validate_app_origin(origin)?;
+            match self.state.settings.app_origin.as_deref() {
+                Some(saved) => ensure!(
+                    origin == saved,
+                    "--app-origin does not match the journaled appOrigin"
+                ),
+                None => ensure!(
+                    replacing,
+                    "select --app-origin before a replacement is planned"
+                ),
+            }
+        }
         if !matches!(self.machine().phase, Phase::Installed | Phase::Ready) {
             self.state.maintenance.pause_id()?;
         }
@@ -1264,6 +1339,9 @@ impl Operator {
             );
             local.verify(&retired.pin)?;
             self.state.machine = Machine::new(Some(retired.pin.clone()))?;
+            if self.state.settings.app_origin.is_none() {
+                self.state.settings.app_origin = app_origin;
+            }
             self.save()?;
         }
         self.install(runtime, vault, source)
@@ -1473,6 +1551,16 @@ fn run(cli: Cli) -> Result<()> {
             operator.install(&binary(&runtime)?, &binary(&vault)?, transfer_source_ipv4)?;
             "Home installed. Run start to verify private app readiness."
         }
+        Action::ConfirmRuntime {
+            previous,
+            runtime,
+            vault,
+            confirm_switch,
+        } => {
+            ensure!(confirm_switch, "runtime switch requires --confirm-switch");
+            operator.confirm_runtime(&previous, &runtime, &vault)?;
+            "Runtime switch verified and recorded for the paused Home."
+        }
         Action::Start => {
             operator.start()?;
             "Private Home readiness verified."
@@ -1518,9 +1606,15 @@ fn run(cli: Cli) -> Result<()> {
         Action::Recover {
             runtime,
             vault,
+            app_origin,
             transfer_source_ipv4,
         } => {
-            operator.recover(&binary(&runtime)?, &binary(&vault)?, transfer_source_ipv4)?;
+            operator.recover(
+                &binary(&runtime)?,
+                &binary(&vault)?,
+                transfer_source_ipv4,
+                app_origin,
+            )?;
             "Pinned backup restored and verified on a clean replacement. Run start to check readiness."
         }
         Action::Activate { vault } => {

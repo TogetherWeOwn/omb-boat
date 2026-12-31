@@ -216,8 +216,7 @@ struct ExecReceipt {
     stdout_truncated: bool,
     stderr_truncated: bool,
     stdout: String,
-    #[serde(rename = "stderr")]
-    _stderr: String,
+    stderr: String,
 }
 
 fn start_reply(output: &Output) -> StartReply {
@@ -571,6 +570,19 @@ impl Boat {
             "Boat command reply exceeded its receipt limit"
         );
         Ok(receipt.stdout)
+    }
+
+    pub fn require_binary_digests(&self, id: &str, paths: &[&str], expected: &str) -> Result<()> {
+        let argv: Vec<_> = ["sha256sum", "--"]
+            .into_iter()
+            .chain(paths.iter().copied())
+            .collect();
+        let receipt = self.exec_receipt(id, &argv, "300")?;
+        ensure!(
+            receipt.stderr.is_empty() && receipt.stdout == expected,
+            "Boat did not confirm the exact live binary or manifest digest"
+        );
+        Ok(())
     }
 
     pub fn put(&self, id: &str, local: &Path, remote: &str) -> Result<()> {

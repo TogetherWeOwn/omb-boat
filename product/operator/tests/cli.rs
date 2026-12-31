@@ -1,11 +1,14 @@
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+
+const CONTROL_ORIGIN: &str = "https://home.example.workers.dev";
+const APP_ORIGIN: &str = "https://home.example.com";
 
 struct Lab {
     root: TempDir,
@@ -34,6 +37,18 @@ fn mark_stopped(machine: &mut Value) {
 
 impl Lab {
     fn new() -> Self {
+        let lab = Self::uninitialized();
+        lab.init(None, None);
+        lab
+    }
+
+    fn with_app_origin() -> Self {
+        let lab = Self::uninitialized();
+        lab.init(Some(json!(APP_ORIGIN)), None);
+        lab
+    }
+
+    fn uninitialized() -> Self {
         let root = tempfile::tempdir().unwrap();
         let programs = root.path().join("bin");
         let operator = root.path().join("operator");
@@ -52,14 +67,6 @@ impl Lab {
             fs::remove_file(&path).unwrap();
             fs::copy(&fixture, path).unwrap();
         }
-        private_json(
-            &root.path().join("config.json"),
-            &json!({
-                "publicOrigin": "https://home.example.test",
-                "cloudAdminUrl": "https://home.example.test",
-                "ownerEmail": "owner@example.test",
-            }),
-        );
         let lab = Self {
             root,
             operator,
@@ -86,14 +93,32 @@ impl Lab {
                 "machineTypes": [{"type": "default", "available": true}],
             },
         }));
-        lab.ok(&[
+        lab
+    }
+
+    fn init(&self, app_origin: Option<Value>, expected_error: Option<&str>) {
+        let path = self.root.path().join("config.json");
+        let mut settings = json!({
+            "publicOrigin": CONTROL_ORIGIN,
+            "cloudAdminUrl": "https://admin.example.test",
+            "ownerEmail": "owner@example.test",
+        });
+        if let Some(app_origin) = app_origin {
+            settings["appOrigin"] = app_origin;
+        }
+        private_json(&path, &settings);
+        let args = [
             "init",
             "--config",
-            lab.root.path().join("config.json").to_str().unwrap(),
+            path.to_str().unwrap(),
             "--vault",
-            lab.vault(),
-        ]);
-        lab
+            self.vault(),
+        ];
+        if let Some(error) = expected_error {
+            self.fails(&args, error);
+        } else {
+            self.ok(&args);
+        }
     }
 
     fn vault(&self) -> &str {
@@ -170,6 +195,33 @@ impl Lab {
         read_json(&self.operator.join("state.json"))
     }
 
+    fn assert_app_config(&self, machine: &str, app_origin: Option<&str>) {
+        let path = self.root.path().join(machine).join("omb");
+        let canonical = app_origin.unwrap_or(CONTROL_ORIGIN);
+        assert_eq!(
+            read_json(&path.join("runtime.json"))["publicOrigin"],
+            canonical
+        );
+        let env = fs::read_to_string(path.join("home.env")).unwrap();
+        assert_eq!(env.lines().count(), 5);
+        let vars: std::collections::BTreeMap<_, _> = env
+            .lines()
+            .map(|line| line.split_once('=').unwrap())
+            .collect();
+        assert_eq!(vars["OMB_PUBLIC_URL"], canonical);
+        assert_eq!(vars["OMB_CLOUD_ADMIN_URL"], "https://admin.example.test");
+        assert_eq!(
+            vars.keys().copied().collect::<Vec<_>>(),
+            [
+                "OMB_CLOUD_ADMIN_URL",
+                "OMB_CLOUD_BOOTSTRAP_SECRET",
+                "OMB_CLOUD_MACHINE_ID",
+                "OMB_CLOUD_ROLE",
+                "OMB_PUBLIC_URL",
+            ]
+        );
+    }
+
     fn bindings(&self) -> Value {
         let machine = self.settings()["machine"]["incarnation"]
             .as_str()
@@ -215,6 +267,55 @@ impl Lab {
         self.issue();
     }
 
+    fn pause_for_runtime_switch(&self) -> PathBuf {
+        self.start_fixture();
+        self.snapshot(1, None, "before-runtime-switch");
+        self.ok(&["pause"]);
+        self.ok(&["export", "--vault", self.vault()]);
+        self.provider_change(|p| p["reportCurrentPauseId"] = json!(true));
+        let next = self.programs.join("next-runtime");
+        let mut bytes = fs::read(&self.runtime).unwrap();
+        bytes.extend_from_slice(b"\n# Reviewed replacement fixture\n");
+        fs::write(&next, bytes).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o700)).unwrap();
+        next
+    }
+
+    fn live_installation(&self) -> PathBuf {
+        let state = self.settings();
+        self.root
+            .path()
+            .join(state["machine"]["id"].as_str().unwrap())
+            .join("omb")
+    }
+
+    fn stage_runtime(&self, runtime: &Path) {
+        let live = self.live_installation();
+        fs::copy(runtime, live.join("bin/omb-runtime")).unwrap();
+        fs::write(
+            live.join("binaries.sha256"),
+            format!(
+                "{:x}  /home/user/omb/bin/omb-runtime\n{:x}  /home/user/omb/bin/omb-vault\n",
+                Sha256::digest(fs::read(runtime).unwrap()),
+                Sha256::digest(fs::read(&self.vault).unwrap())
+            ),
+        )
+        .unwrap();
+    }
+
+    fn confirm_runtime_args<'a>(&'a self, previous: &'a Path, next: &'a Path) -> [&'a str; 8] {
+        [
+            "confirm-runtime",
+            "--previous",
+            previous.to_str().unwrap(),
+            "--runtime",
+            next.to_str().unwrap(),
+            "--vault",
+            self.vault(),
+            "--confirm-switch",
+        ]
+    }
+
     fn prepare_renewal(&self) -> Value {
         self.ok(&["renew-key", "prepare"]);
         let path = self.operator.join("renewal-request.json");
@@ -257,6 +358,353 @@ impl Lab {
         private_json(&path, &key);
         (path, key)
     }
+}
+
+#[test]
+fn confirm_runtime_records_same_machine_switch_replays_and_rolls_back() {
+    let lab = Lab::new();
+    let next = lab.pause_for_runtime_switch();
+    let before = lab.settings();
+    let args = lab.confirm_runtime_args(&lab.runtime, &next);
+    lab.fails(&args, "live binary or manifest digest");
+    lab.stage_runtime(&next);
+
+    // The operator can lose the success reply after the atomic journal update.
+    lab.ok(&args);
+    let recorded = lab.settings();
+    let state_path = lab.operator.join("state.json");
+    let recorded_inode = fs::metadata(&state_path).unwrap().ino();
+    let mut expected = before.clone();
+    expected["machine"]["binaries"]["runtime_sha256"] =
+        json!(format!("{:x}", Sha256::digest(fs::read(&next).unwrap())));
+    expected["machine"]["runtime_switch"] = recorded["machine"]["runtime_switch"].clone();
+    assert_eq!(recorded, expected);
+    assert_eq!(lab.count("runtime:confirm-read"), 2);
+    lab.ok(&args);
+    assert_eq!(lab.count("runtime:confirm-read"), 3);
+    assert_eq!(fs::metadata(&state_path).unwrap().ino(), recorded_inode);
+    assert_eq!(lab.settings(), recorded);
+
+    let pause = lab.provider();
+    lab.provider_change(|p| p["pauseId"] = json!("f".repeat(32)));
+    lab.fails(&args, "recorded pause");
+    lab.set_provider(&pause);
+    assert_eq!(lab.settings(), recorded);
+
+    lab.fails(
+        &lab.install_args("install"),
+        "trusted binaries changed within an installation",
+    );
+    lab.ok(&[
+        "install",
+        "--runtime",
+        next.to_str().unwrap(),
+        "--vault",
+        lab.vault(),
+    ]);
+
+    lab.stage_runtime(&lab.runtime);
+    lab.fails(&args, "live binary or manifest digest");
+    assert_eq!(lab.settings(), recorded);
+    let rollback = lab.confirm_runtime_args(&next, &lab.runtime);
+    lab.ok(&rollback);
+    lab.ok(&rollback);
+    lab.ok(&lab.install_args("install"));
+    let mut rolled_back = lab.settings();
+    assert!(
+        rolled_back["machine"]
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_switch")
+            .is_some()
+    );
+    assert_eq!(rolled_back, before);
+    assert_eq!(lab.count("runtime:start:bx_sample1"), 1);
+    for event in [
+        "boat:resume",
+        "boat:stop",
+        "boat:scp",
+        "worker:activated",
+        "network:open",
+    ] {
+        assert_eq!(lab.count(event), 0);
+    }
+    assert_eq!(lab.count("https:/_omb/pause"), 1);
+}
+
+#[test]
+fn confirmed_runtime_and_custom_app_origin_survive_fenced_recovery() {
+    let lab = Lab::with_app_origin();
+    let next = lab.pause_for_runtime_switch();
+    let initial = lab.bindings();
+    lab.stage_runtime(&next);
+    let confirm = lab.confirm_runtime_args(&lab.runtime, &next);
+    lab.ok(&confirm);
+    lab.ok(&confirm);
+    lab.assert_app_config("bx_sample1", Some(APP_ORIGIN));
+    assert_eq!(lab.bindings(), initial);
+
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    let recover = [
+        "recover",
+        "--runtime",
+        next.to_str().unwrap(),
+        "--vault",
+        lab.vault(),
+    ];
+    lab.ok(&recover);
+    lab.ok(&recover);
+    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
+    assert_eq!(lab.count("boat:new"), 2);
+    assert!(lab.settings()["machine"].get("runtime_switch").is_none());
+    lab.ok(&["start"]);
+    lab.issue();
+    let replacement = lab.bindings();
+    assert_ne!(replacement["BOAT_MACHINE_ID"], initial["BOAT_MACHINE_ID"]);
+    for key in ["PUBLIC_ORIGIN", "BOOKMARK_ORIGIN", "OMB_CLOUD_MACHINE_ID"] {
+        assert_eq!(replacement[key], initial[key]);
+    }
+    lab.provider_change(|p| p["workerMachine"] = replacement["BOAT_MACHINE_ID"].clone());
+    lab.ok(&["activate", "--vault", lab.vault()]);
+}
+
+#[test]
+fn confirm_runtime_rejects_unconfirmed_stale_or_conflicting_evidence() {
+    let lab = Lab::new();
+    let next = lab.pause_for_runtime_switch();
+    let before = lab.settings();
+    let args = lab.confirm_runtime_args(&lab.runtime, &next);
+    let baseline = lab.provider();
+    lab.stage_runtime(&next);
+    let state_path = lab.operator.join("state.json");
+    let state_bytes = fs::read(&state_path).unwrap();
+
+    lab.fails(&args[..7], "--confirm-switch");
+    lab.fails(
+        &[&args[..], &["--unexpected"]].concat(),
+        "unexpected argument",
+    );
+    lab.fails(
+        &lab.confirm_runtime_args(&lab.runtime, &lab.runtime),
+        "runtime binaries must differ",
+    );
+    let wrong_previous = lab.programs.join("wrong-previous");
+    fs::write(&wrong_previous, b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&wrong_previous, fs::Permissions::from_mode(0o700)).unwrap();
+    lab.fails(
+        &lab.confirm_runtime_args(&wrong_previous, &next),
+        "previous runtime does not match",
+    );
+    let mut wrong_vault = args;
+    wrong_vault[6] = args[4];
+    lab.fails(&wrong_vault, "Vault does not match");
+    assert_eq!(lab.count("runtime:confirm-read"), 0);
+
+    for (field, bad, error) in [
+        ("reportCurrentPauseId", json!(false), "current pause ID"),
+        ("paused", json!(false), "recorded pause"),
+        ("pauseId", json!("f".repeat(32)), "recorded pause"),
+        ("statusBoatMachineId", json!("bx_sample2"), "recorded pause"),
+        ("statusGeneration", json!(2), "backup generation"),
+        (
+            "head",
+            json!({"generation":0, "sha256":"0".repeat(64), "bytes":1}),
+            "invalid backup receipt",
+        ),
+        (
+            "head",
+            json!({"generation":1, "sha256":"1".repeat(64), "bytes":1}),
+            "verified pin",
+        ),
+        ("duplicate", json!(true), "multiple sandboxes"),
+    ] {
+        let mut provider = baseline.clone();
+        provider[field] = bad;
+        lab.set_provider(&provider);
+        lab.fails(&args, error);
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+    }
+    for (field, bad, error) in [
+        ("state", json!("stopped"), "currently running"),
+        ("id", json!("bx_sample2"), "changed the bound sandbox ID"),
+        ("access", json!("member"), "unexpected sandbox or owner"),
+        ("inboundAllow", json!(["192.0.2.18"]), "inbound isolation"),
+    ] {
+        let mut provider = baseline.clone();
+        provider["machines"][0][field] = bad;
+        lab.set_provider(&provider);
+        lab.fails(&args, error);
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+    }
+    lab.set_provider(&baseline);
+    for (field, bad, error) in [
+        (
+            "transfer",
+            json!("192.0.2.18"),
+            "pending machine operations",
+        ),
+        ("resume_pending", json!(true), "pending machine operations"),
+        ("activation", json!("pending"), "pending machine operations"),
+        (
+            "renewal",
+            json!({"id":"AAAAAAAAAAA", "key":null, "phase":"pending"}),
+            "pending machine operations",
+        ),
+        ("phase", json!("fencing"), "ready Home"),
+    ] {
+        let mut changed = before.clone();
+        changed["machine"][field] = bad;
+        if field == "renewal" {
+            changed["version"] = json!(2);
+        }
+        private_json(&state_path, &changed);
+        lab.fails(&args, error);
+        assert_eq!(lab.settings(), changed);
+    }
+    private_json(&state_path, &before);
+    let archive = lab.operator.join("archives/1.ombv");
+    fs::write(archive, "changed encrypted artifact").unwrap();
+    lab.fails(&args, "payload does not match");
+    assert_eq!(lab.settings(), before);
+    assert_eq!(lab.count("runtime:confirm-read"), 0);
+}
+
+#[test]
+fn confirm_runtime_retries_after_interrupted_or_delayed_readback() {
+    let lab = Lab::new();
+    let next = lab.pause_for_runtime_switch();
+    let before = lab.settings();
+    let good = lab.provider();
+    let args = lab.confirm_runtime_args(&lab.runtime, &next);
+    lab.stage_runtime(&next);
+    let live_vault = lab.live_installation().join("bin/omb-vault");
+    fs::write(&live_vault, "changed remote Vault").unwrap();
+    lab.fails(&args, "live binary or manifest digest");
+    fs::copy(&lab.vault, &live_vault).unwrap();
+
+    let manifest = lab.live_installation().join("binaries.sha256");
+    let expected_manifest = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{expected_manifest}\n")).unwrap();
+    lab.fails(&args, "live binary or manifest digest");
+    fs::write(&manifest, expected_manifest).unwrap();
+
+    for (receipt, error) in [
+        (json!({"status":1}), "Boat runtime command failed"),
+        (json!({"omit":["signal"]}), "invalid Boat exec receipt"),
+        (
+            json!({"fields":{"stdoutTruncated":true}}),
+            "truncated output",
+        ),
+        (
+            json!({"fields":{"stderrTruncated":true}}),
+            "truncated output",
+        ),
+        (
+            json!({"fields":{"stdout":"fixture diagnostic"}}),
+            "live binary or manifest digest",
+        ),
+        (
+            json!({"fields":{"stderr":"fixture diagnostic"}}),
+            "live binary or manifest digest",
+        ),
+    ] {
+        lab.provider_change(|p| p["execReceipts"] = json!({"sha256sum": receipt}));
+        let output = lab.fails(&args, error);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture diagnostic"));
+        assert_eq!(lab.settings(), before);
+    }
+
+    lab.set_provider(&good);
+    lab.provider_change(|p| p["replacePauseDuringRuntimeRead"] = json!(true));
+    lab.fails(&args, "recorded pause");
+    assert_eq!(lab.settings(), before);
+    lab.set_provider(&good);
+    lab.ok(&args);
+}
+
+#[test]
+fn app_origin_requires_one_exact_https_dns_origin() {
+    let lab = Lab::uninitialized();
+    for origin in [
+        "",
+        "http://home.example.com",
+        "https://Home.example.com",
+        "https://home.example.com/",
+        "https://home.example.com/app",
+        "https://home.example.com:443",
+        "https://home.example.com?key=value",
+        "https://home.example.com#app",
+        "https://home.example.com.",
+        "https://home.example.com\n",
+        "https://home.example.com,https://other.example.com",
+        "https://user@home.example.com",
+        "https://*.example.com",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://home",
+        "https://home.internal",
+        "https://home.invalid",
+        "https://home.test",
+        "https://home.boat.dev",
+        "https://home.workers.dev",
+        "https://home..example.com",
+        "https://-home.example.com",
+        "https://home-.example.com",
+        "https://home_alias.example.com",
+        "https://%68ome.example.com",
+        CONTROL_ORIGIN,
+    ] {
+        lab.init(Some(json!(origin)), Some("invalid appOrigin"));
+    }
+    let label = "a".repeat(63);
+    lab.init(
+        Some(json!(format!("https://{label}a.example.com"))),
+        Some("invalid appOrigin"),
+    );
+    lab.init(
+        Some(json!(format!(
+            "https://{label}.{label}.{label}.{}",
+            "b".repeat(62)
+        ))),
+        Some("invalid appOrigin"),
+    );
+    for value in [Value::Null, json!([APP_ORIGIN])] {
+        lab.init(Some(value), Some("invalid private JSON record"));
+    }
+    assert!(!lab.operator.join("state.json").exists());
+    assert_eq!(lab.count("boat:new"), 0);
+    lab.init(
+        Some(json!(format!(
+            "https://{label}.{label}.{label}.{}",
+            "b".repeat(61)
+        ))),
+        None,
+    );
+}
+
+#[test]
+fn journaled_app_origin_cannot_be_added_removed_or_replaced_by_init() {
+    let legacy = Lab::new();
+    let original = legacy.settings();
+    assert!(original["settings"].get("appOrigin").is_none());
+    legacy.init(None, None);
+    legacy.init(Some(json!(APP_ORIGIN)), Some("already belongs"));
+    assert_eq!(legacy.settings(), original);
+    legacy.start_fixture();
+    legacy.assert_app_config("bx_sample1", None);
+    let bindings = legacy.bindings();
+    assert_eq!(bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
+    assert!(bindings.get("BOOKMARK_ORIGIN").is_none());
+
+    let opted_in = Lab::with_app_origin();
+    let original = opted_in.settings();
+    opted_in.init(Some(json!(APP_ORIGIN)), None);
+    opted_in.init(None, Some("already belongs"));
+    opted_in.init(
+        Some(json!("https://other.example.com")),
+        Some("already belongs"),
+    );
+    assert_eq!(opted_in.settings(), original);
 }
 
 #[test]
@@ -313,18 +761,26 @@ fn renewal_reconciles_an_external_same_machine_rollback() {
 
 #[test]
 fn renewal_commit_republishes_lost_bindings_from_the_confirmed_journal() {
-    let lab = Lab::new();
+    let lab = Lab::with_app_origin();
     lab.start_fixture();
     let request = lab.prepare_renewal();
     let (path, key) = lab.issue_candidate(&request);
     lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
     let bindings_path = lab.operator.join(request["bindingsFile"].as_str().unwrap());
     let saved = read_json(&bindings_path);
+    assert_eq!(saved["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
+    assert_eq!(saved["BOOKMARK_ORIGIN"], APP_ORIGIN);
     let candidate = key["apiKey"]["id"].as_str().unwrap();
     let commit = ["renew-key", "commit", "--deployed-key-id", candidate];
 
     fs::remove_file(&bindings_path).unwrap();
     lab.fails(&commit, "open private file");
+    assert_eq!(lab.count("key:revoke"), 0);
+    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
+    let mut stale = saved.clone();
+    stale.as_object_mut().unwrap().remove("BOOKMARK_ORIGIN");
+    private_json(&bindings_path, &stale);
+    lab.fails(&commit, "candidate binding file does not match");
     assert_eq!(lab.count("key:revoke"), 0);
     lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
     lab.provider_change(|p| p["denyKeyRevoke"] = json!(true));
@@ -1444,10 +1900,13 @@ fn export_checks_ciphertext_and_never_replaces_a_newer_pin() {
 
 #[test]
 fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
-    let lab = Lab::new();
+    let lab = Lab::with_app_origin();
     lab.provider_change(|p| p["legacyKeyIds"] = json!(true));
     lab.start_fixture();
     let first_bindings = lab.bindings();
+    lab.assert_app_config("bx_sample1", Some(APP_ORIGIN));
+    assert_eq!(first_bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
+    assert_eq!(first_bindings["BOOKMARK_ORIGIN"], APP_ORIGIN);
     let first_pin = lab.snapshot(1, None, "captured-one");
     let export = ["export", "--vault", lab.vault()];
     lab.ok(&export);
@@ -1471,6 +1930,15 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     lab.ok(&fence);
     assert_eq!(lab.provider()["machines"][0]["state"], "stopped");
     assert_eq!(lab.count("boat:stop"), 1);
+    let fenced = lab.settings();
+    let conflicting = [
+        recover.as_slice(),
+        &["--app-origin", "https://other.example.com"],
+    ]
+    .concat();
+    lab.fails(&conflicting, "does not match the journaled appOrigin");
+    assert_eq!(lab.settings(), fenced);
+    assert_eq!(lab.count("boat:new"), 1);
 
     lab.provider_change(|p| p["failRestore"] = json!(true));
     lab.fails(&recover, "restore did not publish");
@@ -1498,6 +1966,7 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     assert_eq!(lab.count("boat:new"), 2);
     assert_eq!(lab.count("runtime:start:bx_sample2"), 0);
     let replacement = lab.root.path().join("bx_sample2/omb");
+    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
     assert_eq!(
         fs::read_to_string(replacement.join("data/marker")).unwrap(),
         "last-accepted-write"
@@ -1527,6 +1996,8 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
         "OMB_CLOUD_BOOTSTRAP_SECRET",
         "OWNER_KEY",
         "EXPORT_KEY",
+        "PUBLIC_ORIGIN",
+        "BOOKMARK_ORIGIN",
     ] {
         assert_eq!(first_bindings[field], second_bindings[field]);
     }
@@ -1555,6 +2026,87 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
         lab.prepare_renewal()["sandboxId"],
         second_bindings["BOAT_MACHINE_ID"]
     );
+}
+
+#[test]
+fn fenced_recovery_records_app_origin_before_install_and_reuses_it_on_retry() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let original = lab.settings();
+    let recover = lab.install_args("recover");
+    let opt_in = [recover.as_slice(), &["--app-origin", APP_ORIGIN]].concat();
+    lab.fails(&opt_in, "fence the old writer");
+    assert_eq!(lab.settings(), original);
+
+    let pin = lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    let fenced = lab.settings();
+    let invalid = [
+        recover.as_slice(),
+        &["--app-origin", "https://invalid.test"],
+    ]
+    .concat();
+    lab.fails(&invalid, "invalid appOrigin");
+    lab.provider_change(|p| p["hideStopReadback"] = json!(true));
+    lab.fails(&opt_in, "old writer fence is unconfirmed");
+    lab.provider_change(|p| p["hideStopReadback"] = json!(false));
+    let archive = lab.operator.join("archives/1.ombv");
+    let ciphertext = fs::read(&archive).unwrap();
+    fs::write(&archive, b"corrupted synthetic archive").unwrap();
+    lab.fails(
+        &opt_in,
+        "encrypted head payload does not match the independent pin",
+    );
+    fs::write(&archive, ciphertext).unwrap();
+    assert_eq!(lab.settings(), fenced);
+    assert_eq!(lab.count("boat:new"), 1);
+
+    lab.provider_change(|p| p["limits"]["canStart"] = json!(false));
+    lab.fails(&opt_in, "cannot confirm a zero-dollar personal start");
+    let planned = lab.settings();
+    assert_ne!(
+        planned["machine"]["incarnation"],
+        fenced["machine"]["incarnation"]
+    );
+    assert_eq!(planned["machine"]["phase"], "planned");
+    assert_eq!(planned["machine"]["restore"], pin);
+    let mut expected = fenced["settings"].clone();
+    expected["appOrigin"] = json!(APP_ORIGIN);
+    assert_eq!(planned["settings"], expected);
+    for field in ["home", "maintenance", "fenced"] {
+        assert_eq!(planned[field], fenced[field]);
+    }
+    assert_eq!(lab.count("boat:new"), 1);
+
+    let conflict = [
+        recover.as_slice(),
+        &["--app-origin", "https://other.example.com"],
+    ]
+    .concat();
+    lab.fails(&conflict, "does not match the journaled appOrigin");
+    assert_eq!(lab.settings(), planned);
+    lab.provider_change(|p| {
+        p["limits"]["canStart"] = json!(true);
+        p["failRestore"] = json!(true);
+    });
+    lab.fails(&opt_in, "restore did not publish");
+    lab.provider_change(|p| p["failRestore"] = json!(false));
+    lab.ok(&recover);
+    lab.ok(&opt_in);
+    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
+    assert_eq!(
+        lab.settings()["machine"]["incarnation"],
+        planned["machine"]["incarnation"]
+    );
+    assert_eq!(lab.count("boat:new"), 2);
+    lab.ok(&["start"]);
+    lab.ok(&["bindings", "--approved-private-deployment", "--issue-key"]);
+    let bindings = lab.bindings();
+    assert_eq!(bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
+    assert_eq!(bindings["BOOKMARK_ORIGIN"], APP_ORIGIN);
+    lab.provider_change(|p| p["workerMachine"] = bindings["BOAT_MACHINE_ID"].clone());
+    lab.ok(&["activate", "--vault", lab.vault()]);
 }
 
 #[test]
@@ -1595,7 +2147,19 @@ fn pending_conflicting_and_snapshotless_stops_never_authorize_replacement() {
         machine["dataExpiredAt"] = Value::Null;
     });
     lab.ok(&fence);
-    lab.ok(&lab.install_args("recover"));
+    let recover = lab.install_args("recover");
+    lab.provider_change(|p| p["limits"]["canStart"] = json!(false));
+    lab.fails(&recover, "cannot confirm a zero-dollar personal start");
+    let planned = lab.settings();
+    let late = [recover.as_slice(), &["--app-origin", APP_ORIGIN]].concat();
+    lab.fails(&late, "select --app-origin before a replacement is planned");
+    assert_eq!(lab.settings(), planned);
+    assert_eq!(lab.count("boat:new"), 1);
+    lab.provider_change(|p| p["limits"]["canStart"] = json!(true));
+    lab.ok(&recover);
+    lab.ok(&recover);
+    lab.assert_app_config("bx_sample2", None);
+    assert!(lab.settings()["settings"].get("appOrigin").is_none());
     assert_eq!(lab.count("boat:new"), 2);
     assert_eq!(lab.count("boat:stop"), 1);
 }
