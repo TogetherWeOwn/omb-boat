@@ -209,6 +209,25 @@ impl Lab {
 }
 
 #[test]
+fn cli_limits_needs_no_api_envelope_but_rejects_explicit_failures() {
+    let lab = Lab::new();
+    let install = lab.install_args("install");
+    for bad in [json!(false), Value::Null, json!("true")] {
+        lab.provider_change(|p| p["limits"]["ok"] = bad);
+        lab.fails(&install, "Boat limits refused");
+    }
+    lab.provider_change(|p| {
+        p["limits"].as_object_mut().unwrap().remove("ok");
+        p["limits"]["nextStartDollars"] = json!(0.03);
+    });
+    lab.fails(&install, "cannot confirm");
+    assert_eq!(lab.count("boat:new"), 0);
+    lab.provider_change(|p| p["limits"]["nextStartDollars"] = json!(0));
+    lab.ok(&install);
+    assert_eq!(lab.count("boat:new"), 1);
+}
+
+#[test]
 fn refused_limits_and_ambiguous_lookup_never_issue_create() {
     let lab = Lab::new();
     let install = lab.install_args("install");

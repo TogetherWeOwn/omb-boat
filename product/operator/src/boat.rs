@@ -184,8 +184,7 @@ impl Boat {
             .is_some_and(|machine| machine["available"] == true && machine["reason"].is_null())
             && defaults.next().is_none();
         ensure!(
-            limits["ok"] == true
-                && limits["canStart"] == true
+            limits["canStart"] == true
                 && ["teamId", "teamRole", "team", "nextSeat", "startWindowFull"]
                     .iter()
                     .all(|field| limits[*field].is_null())
