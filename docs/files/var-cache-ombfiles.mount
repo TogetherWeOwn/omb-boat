@@ -1,0 +1,12 @@
+[Unit]
+Description=Bounded local cache for OpenMausBot files
+
+[Mount]
+What=/var/lib/omb-files/cache.img
+Where=/var/cache/ombfiles
+Type=ext4
+Options=loop,nodev,nosuid,noexec,noatime
+TimeoutSec=30
+
+[Install]
+WantedBy=multi-user.target

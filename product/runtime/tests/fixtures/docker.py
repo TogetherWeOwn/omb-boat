@@ -68,6 +68,13 @@ elif action == "create":
     assert flag("--network") == "bridge"
     assert flag("--publish") == "127.0.0.1:8080:8080"
     assert flag("--mount") == f"type=bind,source={root / 'data'},target=/data"
+    files = (root / "files-enabled").exists()
+    assert args.count("--mount") == (2 if files else 1)
+    assert flag("--restart") == ("no" if files else "unless-stopped")
+    if files:
+        assert args[args.index("--mount", args.index("--mount") + 1) + 1] == (
+            "type=bind,source=/srv/omb-files,target=/mnt/omb-files"
+        )
     assert flag("--env-file") == str(root / "home.env")
     assert args[-1] == expected_image
     if cold:
@@ -81,6 +88,10 @@ elif action == "create":
         "env": Path(flag("--env-file")).read_text().splitlines(),
         "state": {"Running": False, "Paused": False, "Pid": 0, "StartedAt": "synthetic"},
     }
+    state["restart"] = flag("--restart")
+    if files:
+        state["mounts"].append({"Type": "bind", "Source": "/srv/omb-files",
+                                "Destination": "/mnt/omb-files", "RW": True})
     save()
     if cold:
         sys.exit(1)
@@ -94,7 +105,10 @@ elif action in ("start", "pause", "unpause"):
     current = state["state"]
     if action == "start":
         assert not current["Running"]
-        current.update(Running=True, Pid=42)
+        if (root / "cold-wake").exists():
+            current.update(Running=True, Pid=84, StartedAt="new-boot")
+        else:
+            current.update(Running=True, Pid=42)
     if action == "pause":
         assert current["Running"] and not current["Paused"]
         current["Paused"] = True

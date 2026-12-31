@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use omb_runtime::{DESTINATION, FILES, FilesMount, FilesStatus};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -18,7 +19,7 @@ const LABEL: &str = "org.togetherweown.omb-runtime=home-v1";
 const IMAGE: &str = "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767";
 const INSPECT: &str = concat!(
     r#"{"id":{{json .Id}},"image":{{json .Config.Image}},"label":{{json (index .Config.Labels "org.togetherweown.omb-runtime")}},"#,
-    r#""state":{{json .State}},"mounts":{{json .Mounts}},"ports":{{json .HostConfig.PortBindings}},"network":{{json .HostConfig.NetworkMode}},"env":{{json .Config.Env}}}"#
+    r#""restart":{{json .HostConfig.RestartPolicy.Name}},"state":{{json .State}},"mounts":{{json .Mounts}},"ports":{{json .HostConfig.PortBindings}},"network":{{json .HostConfig.NetworkMode}},"env":{{json .Config.Env}}}"#
 );
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const STARTUP_RETRY: Duration = Duration::from_secs(1);
@@ -78,6 +79,8 @@ struct Inspect {
     label: String,
     state: State,
     mounts: Vec<Mount>,
+    #[serde(default)]
+    restart: String,
     ports: serde_json::Value,
     network: String,
     env: Vec<String>,
@@ -94,7 +97,7 @@ struct Mount {
     writable: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 struct State {
     running: bool,
@@ -107,12 +110,78 @@ struct State {
 pub struct PauseStamp {
     pid: u32,
     started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files: Option<FilesMount>,
 }
 
 pub struct Container {
     docker: PathBuf,
     docker_config: PathBuf,
+    data_dir: PathBuf,
+    files: Option<FilesMount>,
     id: String,
+}
+
+impl Mount {
+    fn bind(&self, source: &Path, destination: &str) -> bool {
+        self.kind == "bind"
+            && self.source == source
+            && self.destination == destination
+            && self.writable
+    }
+}
+
+async fn host_files(
+    settings: &Settings,
+    docker: &Path,
+    deadline: Instant,
+) -> Result<Option<FilesMount>> {
+    if !settings.files_mount {
+        return Ok(None);
+    }
+    Ok(Some(files_status(docker, None, deadline).await?.mounts))
+}
+
+fn host_mounts(_docker: &Path) -> Result<FilesMount> {
+    #[cfg(test)]
+    return FilesMount::parse(&std::fs::read_to_string(
+        _docker.with_file_name("mountinfo"),
+    )?);
+    #[cfg(not(test))]
+    FilesMount::host()
+}
+
+async fn files_status(docker: &Path, pid: Option<u32>, deadline: Instant) -> Result<FilesStatus> {
+    #[cfg(not(test))]
+    let mut sudo = command("/usr/bin/sudo");
+    #[cfg(test)]
+    let mut sudo = command(docker.with_file_name("sudo"));
+    sudo.args(["-n", "/usr/local/libexec/omb-files-check"]);
+    if let Some(pid) = pid {
+        ensure!(pid != 0, "missing Home PID");
+        sudo.arg(pid.to_string());
+    }
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(2500));
+    ensure!(Instant::now() < deadline, "files check deadline elapsed");
+    let bytes = tokio::time::timeout_at(deadline, capture(&mut sudo, std::future::pending()))
+        .await
+        .context("files check timed out")??;
+    let status: FilesStatus = serde_json::from_slice(&bytes).context("invalid files check")?;
+    ensure!(
+        host_mounts(docker)? == status.mounts,
+        "Home files mount changed"
+    );
+    Ok(status)
+}
+
+fn validate_docker_config(docker_config: &Path) -> Result<()> {
+    ensure!(
+        std::fs::symlink_metadata(docker_config)?.is_dir()
+            && std::fs::read_dir(docker_config)?.next().is_none(),
+        "Docker CLI directory must be empty"
+    );
+
+    Ok(())
 }
 
 impl Container {
@@ -121,27 +190,24 @@ impl Container {
         docker: &Path,
         preserve_pause: bool,
         deadline: Instant,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<PauseStamp>)> {
         let docker_config = settings.state_dir.join("docker-cli");
         match private_dir(&docker_config) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error).context("could not initialize Docker CLI directory"),
         }
-        ensure!(
-            std::fs::symlink_metadata(&docker_config)?.is_dir()
-                && std::fs::read_dir(&docker_config)?.next().is_none(),
-            "Docker CLI directory must be empty"
-        );
+        validate_docker_config(&docker_config)?;
 
-        let id = retry_startup(deadline, || async {
+        let (id, files) = retry_startup(deadline, || async {
             if let Some(id) = find_managed(docker, &docker_config, deadline).await? {
-                return Ok(id);
+                return Ok((id, host_files(settings, docker, deadline).await?));
             }
             ensure_image(docker, &docker_config, deadline).await?;
+            let files = host_files(settings, docker, deadline).await?;
             let created = create_managed(settings, docker, &docker_config, deadline).await;
             if let Some(id) = find_managed(docker, &docker_config, deadline).await? {
-                return Ok(id);
+                return Ok((id, files));
             }
             created?;
             bail!("managed Home container was not visible after creation");
@@ -150,11 +216,29 @@ impl Container {
         let container = Self {
             docker: docker.to_owned(),
             docker_config,
+            data_dir: settings.data_dir.clone(),
+            files,
             id,
         };
         let observed = retry_startup(deadline, || container.inspect_until(deadline)).await?;
+        container.validate_home(&observed, settings)?;
+        if !preserve_pause && (!observed.state.running || observed.state.paused) {
+            retry_startup(deadline, || container.ensure_running(deadline)).await?;
+        }
+        let pause = if container.files.is_some() {
+            retry_startup(deadline, || {
+                container.verify_files_state(deadline, preserve_pause)
+            })
+            .await?
+        } else {
+            None
+        };
+        Ok((container, pause))
+    }
+
+    fn validate_home(&self, observed: &Inspect, settings: &Settings) -> Result<()> {
         ensure!(
-            observed.id == container.id
+            observed.id == self.id
                 && observed.image == IMAGE
                 && observed.label == "home-v1"
                 && observed.network == "bridge"
@@ -164,20 +248,16 @@ impl Container {
                     }),
             "managed container does not match the pinned Home configuration"
         );
-        ensure!(
-            observed.mounts.iter().any(|mount| {
-                mount.kind == "bind"
-                    && mount.source == settings.data_dir
-                    && mount.destination == "/data"
-                    && mount.writable
-            }) && observed
-                .mounts
-                .iter()
-                .filter(|mount| mount.kind == "bind")
-                .count()
-                == 1,
-            "managed container does not have the requested Home data mount"
-        );
+        if self.files.is_none() {
+            ensure!(
+                observed
+                    .mounts
+                    .iter()
+                    .any(|m| m.bind(&settings.data_dir, "/data"))
+                    && observed.mounts.iter().filter(|m| m.kind == "bind").count() == 1,
+                "managed container does not have the requested Home data mount"
+            );
+        }
         let bootstrap = std::fs::read_to_string(&settings.home_env_file)
             .context("could not read stock Home bootstrap file")?;
         ensure!(
@@ -186,10 +266,87 @@ impl Container {
                 .all(|setting| observed.env.iter().any(|value| value == setting)),
             "managed container does not match the stock Home bootstrap configuration"
         );
-        if !preserve_pause && (!observed.state.running || observed.state.paused) {
-            retry_startup(deadline, || container.ensure_running(deadline)).await?;
+        Ok(())
+    }
+
+    // A second start shares the supervisor lock, but its old readiness receipt
+    // cannot vouch for a bind after the files daemon has restarted.
+    pub async fn check_existing(
+        settings: &Settings,
+        docker: &Path,
+        preserve_pause: bool,
+        deadline: Instant,
+    ) -> Result<()> {
+        if settings.files_mount {
+            let docker_config = settings.state_dir.join("docker-cli");
+            validate_docker_config(&docker_config)?;
+            let id = find_managed(docker, &docker_config, deadline)
+                .await?
+                .context("Home absent")?;
+            let container = Self {
+                files: host_files(settings, docker, deadline).await?,
+                data_dir: settings.data_dir.clone(),
+                docker: docker.to_owned(),
+                docker_config,
+                id,
+            };
+            let observed = container.inspect_until(deadline).await?;
+            container.validate_home(&observed, settings)?;
+            container
+                .verify_files_state(deadline, preserve_pause)
+                .await?;
         }
-        Ok(container)
+        Ok(())
+    }
+
+    async fn verify_files_state(
+        &self,
+        deadline: Instant,
+        preserve_pause: bool,
+    ) -> Result<Option<PauseStamp>> {
+        let state = self.inspect_until(deadline).await?.state;
+        // A cold boot with restart=no has no process to inspect yet. Only a
+        // live freeze journal can hold admission closed while we serve thaw.
+        ensure!(
+            (state.running && (preserve_pause || !state.paused))
+                || (preserve_pause && !state.running && !state.paused && state.pid == 0),
+            "unexpected Home state"
+        );
+        self.check_files(&state, false, deadline).await?;
+        Ok(state.paused.then(|| self.pause_stamp(state)))
+    }
+
+    async fn check_files(&self, state: &State, sleep: bool, deadline: Instant) -> Result<()> {
+        if let Some(expected) = self.files {
+            let pid = (state.running || state.paused).then_some(state.pid);
+            let status = files_status(&self.docker, pid, deadline).await?;
+            ensure!(
+                status.mounts == expected && (!sleep || status.clean),
+                "Home files not ready"
+            );
+            ensure!(
+                self.inspect_until(deadline).await?.state == *state,
+                "Home changed during files check"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn current_files(&self) -> Result<()> {
+        if let Some(expected) = self.files {
+            ensure!(
+                host_mounts(&self.docker)? == expected,
+                "Home files mount changed"
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn sleep_ready(&self) -> Result<()> {
+        if self.files.is_some() {
+            self.before_pause().await?;
+        }
+        Ok(())
     }
 
     async fn ensure_running(&self, deadline: Instant) -> Result<()> {
@@ -201,6 +358,7 @@ impl Container {
         } else {
             return Ok(());
         };
+        self.check_files(&state, false, deadline).await?;
         let effect = self.effect_until(action, deadline).await;
         let state = self.inspect_until(deadline).await?.state;
         if state.running && !state.paused {
@@ -227,7 +385,25 @@ impl Container {
         )
         .await
         .context("could not inspect the managed Home container")?;
-        serde_json::from_slice(&output).context("invalid managed container status")
+        let observed: Inspect =
+            serde_json::from_slice(&output).context("invalid managed container status")?;
+        if self.files.is_some() {
+            ensure!(
+                observed.id == self.id
+                    && observed.restart == "no"
+                    && observed.mounts.len() == 2
+                    && observed
+                        .mounts
+                        .iter()
+                        .any(|m| m.bind(&self.data_dir, "/data"))
+                    && observed
+                        .mounts
+                        .iter()
+                        .any(|m| m.bind(Path::new(FILES), DESTINATION)),
+                "unexpected files-enabled Home configuration"
+            );
+        }
+        Ok(observed)
     }
 
     async fn effect(&self, action: &str) -> Result<()> {
@@ -245,16 +421,11 @@ impl Container {
         Ok(())
     }
 
-    pub async fn pause(&self) -> Result<PauseStamp> {
-        let state = self.inspect().await?.state;
-        ensure!(
-            state.running && !state.paused,
-            "Home was not running before pause"
-        );
-        let before = PauseStamp {
-            pid: state.pid,
-            started_at: state.started_at,
-        };
+    pub async fn before_pause(&self) -> Result<PauseStamp> {
+        self.stamp(false).await
+    }
+
+    pub async fn pause(&self, before: PauseStamp) -> Result<PauseStamp> {
         self.effect("pause").await?;
         let after = self.paused().await?;
         ensure!(before == after, "Home changed process during pause");
@@ -262,18 +433,42 @@ impl Container {
     }
 
     pub async fn paused(&self) -> Result<PauseStamp> {
+        self.stamp(true).await
+    }
+
+    async fn stamp(&self, paused: bool) -> Result<PauseStamp> {
         let state = self.inspect().await?.state;
         ensure!(
-            state.running && state.paused && state.pid != 0,
-            "Home writers are not confirmed paused"
+            state.running && state.paused == paused && state.pid != 0,
+            "Home writer state is unconfirmed"
         );
-        Ok(PauseStamp {
+        self.check_files(&state, true, Instant::now() + COMMAND_TIMEOUT)
+            .await?;
+        Ok(self.pause_stamp(state))
+    }
+
+    fn pause_stamp(&self, state: State) -> PauseStamp {
+        PauseStamp {
             pid: state.pid,
             started_at: state.started_at,
-        })
+            files: self.files,
+        }
+    }
+
+    async fn thaw_files(&self, deadline: Instant) -> Result<()> {
+        self.ensure_running(deadline).await?;
+        self.verify_files_state(deadline, false).await?;
+        Ok(())
+    }
+
+    pub async fn resume_after_expiry(&self, deadline: Instant) -> Result<()> {
+        retry_startup(deadline, || self.thaw_files(deadline)).await
     }
 
     pub async fn thaw(&self) -> Result<()> {
+        if self.files.is_some() {
+            return self.thaw_files(Instant::now() + COMMAND_TIMEOUT).await;
+        }
         if self.inspect().await?.state.paused {
             self.effect("unpause").await?;
         }
@@ -379,27 +574,38 @@ async fn create_managed(
         .context("data directory must be UTF-8")?;
     ensure!(!data.contains(','), "data path contains comma");
     let mount = format!("type=bind,source={data},target=/data");
+    let mut create = docker_command(docker, config);
+    create
+        .args([
+            "container",
+            "create",
+            "--pull",
+            "never",
+            "--name",
+            NAME,
+            "--label",
+            LABEL,
+            "--network",
+            "bridge",
+            "--publish",
+            "127.0.0.1:8080:8080",
+            "--mount",
+            &mount,
+            "--env-file",
+        ])
+        .arg(&settings.home_env_file);
+    if settings.files_mount {
+        create.args([
+            "--mount",
+            &format!("type=bind,source={FILES},target={DESTINATION}"),
+            "--restart",
+            "no",
+        ]);
+    } else {
+        create.args(["--restart", "unless-stopped"]);
+    }
     capture_until(
-        docker_command(docker, config)
-            .args([
-                "container",
-                "create",
-                "--pull",
-                "never",
-                "--name",
-                NAME,
-                "--label",
-                LABEL,
-                "--network",
-                "bridge",
-                "--publish",
-                "127.0.0.1:8080:8080",
-                "--mount",
-                &mount,
-                "--env-file",
-            ])
-            .arg(&settings.home_env_file)
-            .args(["--restart", "unless-stopped", IMAGE]),
+        create.arg(IMAGE),
         deadline.min(Instant::now() + COMMAND_TIMEOUT),
     )
     .await

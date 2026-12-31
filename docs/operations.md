@@ -1,5 +1,7 @@
 # Operate a personal OpenMausBot Home on Boat
 
+The [optional R2 files guide](files.md) covers separate file storage, its additional sleep checks and separate recovery requirements.
+
 **Hold deployment until the release checks pass.** This runbook covers
 a new, dedicated personal Home. Keep existing installs out of the exercise.
 Complete the [release checks](#release-checks) on a disposable Home and

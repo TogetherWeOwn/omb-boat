@@ -17,6 +17,8 @@ pub struct Settings {
     pub public_origin: String,
     pub boat_origin: String,
     pub data_dir: PathBuf,
+    #[serde(default)]
+    pub files_mount: bool,
     pub state_dir: PathBuf,
     pub runtime_token_file: PathBuf,
     pub home_env_file: PathBuf,
@@ -57,6 +59,14 @@ impl Config {
         let paths: Settings =
             serde_json::from_slice(&protected_file(path)?).context("invalid runtime config")?;
         for dir in [&paths.data_dir, &paths.state_dir] {
+            if paths.files_mount {
+                for mount in [omb_runtime::FILES, omb_runtime::CACHE] {
+                    ensure!(
+                        !dir.starts_with(mount) && !Path::new(mount).starts_with(dir),
+                        "files mounts must be separate"
+                    );
+                }
+            }
             let metadata = fs::symlink_metadata(dir).context("missing runtime directory")?;
             ensure!(
                 metadata.is_dir() && metadata.mode() & 0o077 == 0 && fs::canonicalize(dir)? == *dir,

@@ -155,7 +155,7 @@ impl Proxy {
                 && serde_json::from_slice::<serde_json::Value>(&bytes)
                     .is_ok_and(|value| value.get("ok").and_then(|ok| ok.as_bool()) == Some(true))
             {
-                self.maintenance.consent(gate, deadline).await;
+                self.maintenance.consent(gate, deadline).await?;
             }
             let mut response = Response::from_parts(parts, full(bytes));
             remove_hop_headers(response.headers_mut(), false).map_err(|_| BAD_GATEWAY)?;

@@ -146,14 +146,31 @@ async fn serve_until(
     let lock = private_open(&config.paths.state_dir.join("runtime.lock"), false)?;
     match lock.try_lock() {
         Ok(()) => (),
-        Err(std::fs::TryLockError::WouldBlock) => return ready(listen),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let preserve_pause =
+                config.paths.files_mount && Journal::load(&config.paths.state_dir)?.is_some();
+            Container::check_existing(&config.paths, docker, preserve_pause, deadline).await?;
+            return ready(listen);
+        }
         Err(error) => return Err(error).context("could not take supervisor lock"),
     }
     let listener = TcpListener::bind(listen)
         .await
         .context("could not bind private runtime port")?;
-    let recovery = Journal::load(&config.paths.state_dir)?;
-    let container = Container::start(&config.paths, docker, recovery.is_some(), deadline).await?;
+    let mut recovery = Journal::load(&config.paths.state_dir)?;
+    let (container, pause) =
+        Container::start(&config.paths, docker, recovery.is_some(), deadline).await?;
+    if config.paths.files_mount
+        && let Some(journal) = &mut recovery
+    {
+        journal.retain_matching_artifact(&config.paths.state_dir, pause.as_ref())?;
+        // Docker discovery and mount checks can outlast the original lease.
+        // An expired lease cannot justify announcing a stopped Home as ready.
+        if journal.expired() {
+            container.resume_after_expiry(deadline).await?;
+            recovery = None;
+        }
+    }
     let config = Arc::new(config);
     let maintenance = Arc::new(Maintenance::new(config.clone(), container, recovery)?);
     ready(listener.local_addr()?)?;
