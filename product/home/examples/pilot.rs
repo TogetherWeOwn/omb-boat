@@ -1,7 +1,7 @@
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_os = "linux"))]
 fn main() {}
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "linux")]
 mod native {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use omb_home::{
@@ -13,8 +13,9 @@ mod native {
     use serde_json::{Value, json};
     use std::{
         error::Error,
-        fs::{File, read_to_string},
-        io::Read,
+        fs::{DirBuilder, File, OpenOptions, read_to_string, write},
+        io::{Read, Write},
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
         path::Path,
         process::Command,
         thread::sleep,
@@ -95,16 +96,17 @@ mod native {
         fn ready(&self) -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(90);
             loop {
-                if self
-                    .send(&readiness())
-                    .is_ok_and(|reply| parse_readiness(reply.status, &reply.body).is_ok())
-                {
-                    return Ok(());
-                }
                 check(
                     Instant::now() + HTTP_TIMEOUT < deadline,
                     "Home readiness timed out",
                 )?;
+                let ready = self
+                    .send(&readiness())
+                    .is_ok_and(|reply| parse_readiness(reply.status, &reply.body).is_ok());
+                check(Instant::now() < deadline, "Home readiness timed out")?;
+                if ready {
+                    return Ok(());
+                }
                 sleep(Duration::from_secs(1));
             }
         }
@@ -130,7 +132,7 @@ mod native {
         fn browser_login(&self, owner: &BrowserOwner<'_>) -> Result<BrowserRedemption> {
             let unauthenticated = self.exchange("GET", "/api/auth/session", &[], None)?;
             check(
-                unauthenticated.status == 401,
+                unauthenticated.status == 403,
                 "anonymous session was not refused",
             )?;
             let nonce = nonce()?;
@@ -154,7 +156,7 @@ mod native {
                 "Home changed the session after redemption",
             )?;
             println!(
-                "Browser auth passed (anonymous 401, pairing 200, redemption 200, cookie session 200)"
+                "Browser auth passed (anonymous 403, pairing 200, redemption 200, cookie session 200)"
             );
             Ok(login)
         }
@@ -252,7 +254,13 @@ mod native {
             Err("Home did not consent to sleep before the pilot deadline".into())
         }
 
-        fn check_effect(&self, login: &BrowserRedemption, id: &str, due: u64) -> Result<()> {
+        fn check_effect(
+            &self,
+            login: &BrowserRedemption,
+            id: &str,
+            due: u64,
+            first_observation: u64,
+        ) -> Result<()> {
             let response = self.authenticated(login, "GET", "/api/routines", None, 200)?;
             let routine = response["routines"]
                 .as_array()
@@ -264,7 +272,9 @@ mod native {
                     && run["state"] == RECEIPT
                     && run["outcome"] == "quiet"
                     && run["runs"] == 1
-                    && run["at"].as_u64().is_some_and(|at| at >= due),
+                    && run["at"]
+                        .as_u64()
+                        .is_some_and(|at| (due..first_observation).contains(&at)),
                 "the routine did not persist exactly one quiet scheduled receipt",
             )?;
             println!(
@@ -278,10 +288,14 @@ mod native {
         if condition { Ok(()) } else { Err(error.into()) }
     }
 
-    fn nonce() -> Result<String> {
-        let mut bytes = [0; 18];
+    fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+        let mut bytes = [0; N];
         File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        Ok(URL_SAFE_NO_PAD.encode(bytes))
+        Ok(bytes)
+    }
+
+    fn nonce() -> Result<String> {
+        Ok(URL_SAFE_NO_PAD.encode(random_bytes::<18>()?))
     }
 
     fn now_ms() -> Result<u64> {
@@ -348,25 +362,83 @@ mod native {
         Ok(format!("{unit}.timer"))
     }
 
+    fn boot(state_dir: &Path) -> Result<(String, String)> {
+        command("sudo", &["-n", "true"])?;
+        command("docker", &["image", "inspect", CLOUD_HOME_IMAGE])?;
+        DirBuilder::new().mode(0o700).create(state_dir)?;
+        let suffix = random_bytes::<6>()?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let container = format!("omb-home-pilot-{suffix}");
+        let volume = format!("{container}-data");
+        let volumes = command(
+            "docker",
+            &[
+                "volume",
+                "ls",
+                "--quiet",
+                "--filter",
+                &format!("name=^{volume}$"),
+            ],
+        )?;
+        check(volumes.trim().is_empty(), "the pilot volume already exists")?;
+        write(state_dir.join("container"), &container)?;
+
+        let machine_id = read_to_string("/proc/sys/kernel/random/uuid")?;
+        let key = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
+        let boot_env = state_dir.join("boot.env");
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&boot_env)?;
+        writeln!(
+            file,
+            "OMB_CLOUD_ROLE=home\nOMB_CLOUD_MACHINE_ID={}\nOMB_CLOUD_BOOTSTRAP_SECRET={key}\nOMB_CLOUD_ADMIN_URL=https://admin.pilot.test\nOMB_PUBLIC_URL={ORIGIN}\nOMB_COMPOSIO_BROKER=off",
+            machine_id.trim()
+        )?;
+        file.sync_all()?;
+
+        command(
+            "docker",
+            &[
+                "volume",
+                "create",
+                "--label",
+                "org.togetherweown.omb-pilot=synthetic",
+                &volume,
+            ],
+        )?;
+        command(
+            "docker",
+            &[
+                "run",
+                "--detach",
+                "--name",
+                &container,
+                "--label",
+                "org.togetherweown.omb-pilot=synthetic",
+                "--env-file",
+                boot_env
+                    .to_str()
+                    .ok_or("state directory path must be Unicode")?,
+                "--mount",
+                &format!("type=volume,source={volume},target=/data"),
+                "--publish",
+                "127.0.0.1:8080:8080",
+                CLOUD_HOME_IMAGE,
+            ],
+        )?;
+        Ok((container, key))
+    }
+
     pub fn run() -> Result<()> {
         let mut args = std::env::args_os().skip(1);
-        let state_dir = args.next().ok_or("usage: pilot STATE_DIR")?;
-        check(args.next().is_none(), "usage: pilot STATE_DIR")?;
-        let state_dir = Path::new(&state_dir);
-        let container = read_to_string(state_dir.join("container"))?;
-        let container = container.trim();
-        check(
-            container
-                .strip_prefix("omb-home-pilot-")
-                .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())),
-            "invalid synthetic pilot container name",
-        )?;
-        verify_container(container)?;
-        let boot_env = read_to_string(state_dir.join("boot.env"))?;
-        let key = boot_env
-            .lines()
-            .find_map(|line| line.strip_prefix("OMB_CLOUD_BOOTSTRAP_SECRET="))
-            .ok_or("pilot boot.env is missing its bootstrap secret")?;
+        let state_dir = args.next().ok_or("usage: pilot NEW_STATE_DIR")?;
+        check(args.next().is_none(), "usage: pilot NEW_STATE_DIR")?;
+        let (container, key) = boot(Path::new(&state_dir))?;
+        verify_container(&container)?;
         let pilot = Pilot {
             agent: Agent::new_with_config(
                 Config::builder()
@@ -376,7 +448,7 @@ mod native {
                     .timeout_global(Some(HTTP_TIMEOUT))
                     .build(),
             ),
-            signer: Signer::new(key)?,
+            signer: Signer::new(&key)?,
             idle: IdleMinutes::new(1)?,
         };
         let owner = BrowserOwner::new(OWNER)?;
@@ -391,33 +463,34 @@ mod native {
         let login = pilot.browser_login(&owner)?;
         let (id, due) = pilot.schedule(&login)?;
         pilot.consent(due)?;
-        let timer = arm_timer(container, due)?;
+        let timer = arm_timer(&container, due)?;
         command("systemctl", &["is-active", "--quiet", &timer])?;
         let report = pilot.power()?;
         check(
             report.sleeping && report.next_due_at == Some(due),
             "sleep consent or deadline changed before stop",
         )?;
-        command("docker", &["stop", "--time", "30", container])?;
+        command("docker", &["stop", "--time", "30", &container])?;
         check(
             pilot.send(&readiness()).is_err(),
             "Home still responds after Docker stop",
         )?;
         println!("Home stopped with the sandbox-local wake timer armed");
 
-        let wait_until = due + 10_000;
+        let wait_until = due + 30_000;
         sleep(Duration::from_millis(wait_until.saturating_sub(now_ms()?)));
-        verify_container(container)?;
+        verify_container(&container)?;
+        let first_observation = now_ms()?;
         pilot.ready()?;
         check(
             pilot.power()?.booted_at > old_boot,
             "Home did not boot again after the timed wake",
         )?;
-        pilot.check_effect(&login, &id, due)
+        pilot.check_effect(&login, &id, due, first_observation)
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "linux")]
 fn main() {
     if let Err(error) = native::run() {
         eprintln!("{error}");
