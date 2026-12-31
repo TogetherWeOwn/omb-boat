@@ -87,10 +87,17 @@ key, so a provider that hides a pending resume past this window can still
 receive a second request. There is no automatic replacement.
 
 Read `GET /_omb/status` using `Authorization: Bearer EXPORT_KEY` without
-an Origin header to compare resume dispatches and accepted replies.
-This reads only the object's stored counters. A crash or transport failure
-can separate a dispatch from a provider receipt. Check Boat independently
-before inferring how many starts it billed.
+an Origin header. The private, uncached JSON includes `boatMachineId`,
+`paused`, `generation`, `wakeAt` (Unix milliseconds or null),
+`resumeRequests`, `resumeAccepted` and `stopRequests`. Reading it makes
+no Boat or app request, schedules no alarm and writes no state.
+Before the first authenticated visit the ID is the configured
+`BOAT_MACHINE_ID`. That visit records the binding. While paused, status
+continues to identify the recorded machine even after replacement
+bindings are deployed. Only a committed activation switches the ID.
+An unpaused mismatch fails closed. Counters span replacements. A crash
+or lost reply can separate a dispatch from a provider receipt. Check
+Boat independently before inferring how many starts it billed.
 
 A running machine needs a valid stock health response. A failed check
 allows only the fixed supervisor start command. After acceptance or an
@@ -179,10 +186,26 @@ private. Use the same Worker name and SQLite namespace after replacement.
    the independently held key and pin apart from the old disk.
 3. Verify and restore with `omb-vault`. Stage its accepted chain on the
    replacement. Keep the same Home identity and update the Boat bindings.
-4. POST `/_omb/activate` with a JSON object containing generation, sha256
-   and boatMachineId. Only the current stored pin and deployed sandbox
-   can activate. Activation schedules reconciliation. Check status and
-   signed Home power before reopening access.
+4. POST `/_omb/activate` with the operator's JSON fields `generation`,
+   `sha256` and `boatMachineId`. The current head and committed pin must
+   agree and the target must match the deployed bindings. Activation
+   confirms the reconciliation alarm and commits the binding, receipt
+   and unpause together. HTTP 200 returns `paused` false and the exact
+   `boatMachineId`. Verify status and signed Home power.
+
+If the reply is lost, repeat the same request. While the binding and pin
+are still current, an exact retry reads the receipt without scheduling
+another alarm or resetting lifecycle state. A newer pin, another pause
+or a retired machine invalidates that retry. A pause racing activation
+requires another successful pause before proceeding.
+
+For an intentional cancellation **before fencing**, retain the current
+bindings. Each successful pause returns `paused` true and a fresh
+`pauseId`. Include that value as `pauseId` when reactivating the same
+machine and an already activated pin. This distinguishes cancellation
+from a delayed retry of the previous activation. Normal replacement
+requests need only the three operator fields. Never reopen a fenced
+writer.
 
 For rollback, disable the public entry point and cron, preserve the
 namespace, and reconcile the VM and alarm before reverting the code.

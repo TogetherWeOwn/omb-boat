@@ -24,7 +24,7 @@ const limits = () => ({
   starts:{hour:{remaining:3},minute:{remaining:3},day:{remaining:3}},
 })
 
-async function fixture(t) {
+async function fixture(t,{metrics=false}={}) {
   const calls = []
   const machine = {
     id:bindings.BOAT_MACHINE_ID, team:null, subdomain:"fixture", type:"default", billingMultiplier:1,
@@ -57,7 +57,11 @@ async function fixture(t) {
           }
           async fetch(req) {
             const response=await super.fetch(req)
-            if (new URL(req.url).origin!=="https://status.invalid")return response
+            const origin=new URL(req.url).origin
+            if (origin==="https://activate.invalid" && ${!!lab.loseReply} && response.ok) {
+              return new Response(null,{status:503})
+            }
+            if (!${metrics} || origin!=="https://status.invalid")return response
             return Response.json({
               ...await response.json(),
               wasmBytes:initSync().memory.buffer.byteLength,
@@ -65,6 +69,19 @@ async function fixture(t) {
               committed:this.read("committed"),
               budget:this.read("archiveBudget"),
             })
+          }
+          async arm(at) {
+            if (${!!lab.noWrites})throw new Error("unexpected alarm change")
+            if (${!!lab.armGate})await fetch("https://gate.invalid/")
+            if (${!!lab.changeHead}) {
+              const head=JSON.parse(this.read("head"))
+              this.write("head",JSON.stringify({...head,generation:head.generation+1}))
+            }
+            return super.arm(at)
+          }
+          write(key,value) {
+            if (${!!lab.noWrites} || (${!!lab.failCommit} && key==="paused" && value==="no"))throw new Error("blocked write")
+            super.write(key,value)
           }
           storage_bytes(){return ${lab.usedBytes??"super.storage_bytes()"}}
           read(key){
@@ -88,6 +105,10 @@ async function fixture(t) {
     durableObjects:{HOME:{className:"Home",useSQLite:true}}, resourcePersistencePath:persist,
     outboundService:async req=>{
       const url = new URL(req.url)
+      if (url.origin==="https://gate.invalid" && lab.armGate) {
+        await lab.armGate()
+        return new Response(null,{status:204})
+      }
       const body = await req.text()
       calls.push({path:url.pathname, method:req.method, headers:req.headers, body})
       if (url.origin === "https://boat.dev") {
@@ -604,7 +625,7 @@ async function exported(lab,generation,expected) {
 
 for(const bytes of [pilotBytes-1,pilotBytes,pilotBytes+1,maxBytes-1,maxBytes]) {
   test("pilot and cap round-trip "+bytes+" encrypted bytes after restart",async t=>{
-    const lab=await fixture(t)
+    const lab=await fixture(t,{metrics:true})
     lab.data=Buffer.alloc(bytes,23)
     lab.data[bytes-1]=79
     if(bytes===pilotBytes)lab.stream=()=>fragmented(lab.data)
@@ -645,7 +666,7 @@ test("refuse before download on empty or excessive receipt, insufficient storage
 })
 
 test("short, trailing and corrupted pilot transfers reuse only uncommitted chunks",async t=>{
-  const lab=await fixture(t)
+  const lab=await fixture(t,{metrics:true})
   await lab.idle()
   lab.badAlarm=true
   await lab.restart()
@@ -776,4 +797,174 @@ test("a fresh deadline just outside the wake and stop budget permits sleep",asyn
   const state=await lab.status()
   assert.equal(state.wakeAt,lab.due-420000)
   assert.equal(state.stopRequests,1)
+})
+
+const replacement="bx_87654322"
+async function maintenance(t) {
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.badAlarm=true
+  await lab.restart()
+  await lab.tick()
+  const {generation,sha256}=await (await lab.admin("export/head")).json()
+  const auth={authorization:"Bearer "+bindings.EXPORT_KEY}
+  lab.pause=()=>lab.send("/_omb/pause",{method:"POST",headers:auth})
+  lab.activate=(changes={})=>lab.admin("activate",{generation,sha256,boatMachineId:lab.machine.id,...changes})
+  lab.replace=async()=>{
+    assert.equal((await lab.pause()).status,200)
+    lab.machine.id=replacement
+    await lab.restart()
+  }
+  return lab
+}
+
+test("status identifies the initial target before any visit without binding or waking",async t=>{
+  const lab=await fixture(t)
+  lab.noWrites=true
+  await lab.restart()
+  const response=await lab.admin("status")
+  assert.equal(response.status,200)
+  assert.equal(response.headers.get("cache-control"),"no-store")
+  assert.deepEqual(await response.json(),{
+    boatMachineId:bindings.BOAT_MACHINE_ID,paused:false,generation:0,wakeAt:null,
+    resumeRequests:0,resumeAccepted:0,stopRequests:0,
+  })
+  lab.noWrites=false
+  lab.machine.id=replacement
+  await lab.restart()
+  assert.equal((await lab.status()).boatMachineId,replacement)
+  await lab.login()
+  assert.equal((await lab.visit("/_omb/status")).status,403)
+  assert.equal(lab.calls.length,0)
+})
+
+test("status follows the committed binding across deployment and activation",async t=>{
+  const lab=await maintenance(t)
+  const before=await lab.status()
+  assert.equal(before.boatMachineId,bindings.BOAT_MACHINE_ID)
+  const n=lab.calls.length
+  await lab.replace()
+  assert.deepEqual(await lab.status(),{...before,paused:true})
+  const reply=await lab.activate()
+  assert.equal(reply.status,200)
+  assert.deepEqual(await reply.json(),{paused:false,boatMachineId:replacement})
+  assert.deepEqual(await lab.status(),{...before,boatMachineId:replacement})
+  assert.equal(lab.calls.length,n)
+})
+
+test("activation retries confirm the same success after a lost response and eviction without writes",async t=>{
+  const lab=await maintenance(t)
+  lab.loseReply=true
+  await lab.replace()
+  assert.equal((await lab.activate()).status,503)
+  assert.equal((await lab.status()).boatMachineId,replacement)
+  const n=lab.calls.length
+  lab.loseReply=false
+  lab.noWrites=true
+  await lab.restart()
+  for(let i=0;i<2;i++){
+    const response=await lab.activate()
+    assert.equal(response.status,200)
+    assert.deepEqual(await response.json(),{paused:false,boatMachineId:replacement})
+  }
+  assert.equal(lab.calls.length,n)
+})
+
+test("activation rejects an unrecorded success, wrong pin, wrong machine and superseded head",async t=>{
+  const lab=await maintenance(t)
+  assert.notEqual((await lab.activate()).status,200)
+  await lab.replace()
+  const wrong=[
+    {boatMachineId:bindings.BOAT_MACHINE_ID},
+    {generation:0},
+    {generation:2},
+    {sha256:"0".repeat(64)},
+    {bytes:1},
+    {unexpected:"value"},
+  ]
+  for(const body of wrong)assert.notEqual((await lab.activate(body)).status,200)
+  assert.equal((await lab.status()).paused,true)
+  assert.equal((await lab.activate()).status,200)
+  for(const body of wrong)assert.notEqual((await lab.activate(body)).status,200)
+  assert.equal((await lab.status()).paused,false)
+  await lab.tick()
+  assert.equal((await lab.status()).generation,2)
+  assert.notEqual((await lab.activate()).status,200)
+  const {generation,sha256}=await (await lab.admin("export/head")).json()
+  assert.notEqual((await lab.activate({generation,sha256})).status,200)
+  lab.machine.id=bindings.BOAT_MACHINE_ID
+  await lab.restart()
+  assert.notEqual((await lab.admin("status")).status,200)
+  assert.notEqual((await lab.activate({generation,sha256})).status,200)
+  assert.equal((await lab.pause()).status,200)
+  assert.notEqual((await lab.activate({generation,sha256})).status,200)
+  assert.equal((await lab.status()).boatMachineId,replacement)
+})
+
+test("a new pause blocks prior activation retries and allows an explicit same-machine rollback",async t=>{
+  const lab=await maintenance(t)
+  const original=await lab.status()
+  await lab.replace()
+  assert.equal((await lab.activate()).status,200)
+  const first=await (await lab.pause()).json()
+  assert.equal(first.paused,true)
+  assert.notEqual((await lab.activate()).status,200)
+  const second=await (await lab.pause()).json()
+  assert.notEqual((await lab.activate({pauseId:first.pauseId})).status,200)
+  assert.equal((await lab.status()).paused,true)
+  assert.equal((await lab.activate({pauseId:second.pauseId})).status,200)
+  assert.notEqual((await lab.activate()).status,200)
+  assert.equal((await lab.activate({pauseId:second.pauseId})).status,200)
+  assert.deepEqual(await lab.status(),{...original,boatMachineId:replacement})
+})
+
+test("a failed activation transaction leaves the original binding paused through restart",async t=>{
+  const lab=await maintenance(t)
+  lab.failCommit=true
+  await lab.replace()
+  assert.notEqual((await lab.activate()).status,200)
+  lab.failCommit=false
+  await lab.restart()
+  const status=await lab.status()
+  assert.equal(status.paused,true)
+  assert.equal(status.boatMachineId,bindings.BOAT_MACHINE_ID)
+  assert.equal((await lab.activate()).status,200)
+  assert.equal((await lab.status()).boatMachineId,replacement)
+})
+
+test("pause during activation cancels the pending cutover and rejects competing activations",{timeout:8000},async t=>{
+  const lab=await maintenance(t)
+  let enter,release
+  const arming=new Promise(resolve=>enter=resolve)
+  const gate=new Promise(resolve=>release=resolve)
+  lab.armGate=()=>{enter();return gate}
+  await lab.replace()
+  const pending=lab.activate()
+  await arming
+  try {
+    assert.equal((await lab.status()).boatMachineId,bindings.BOAT_MACHINE_ID)
+    assert.notEqual((await lab.activate()).status,200)
+    assert.equal((await lab.pause()).status,409)
+  } finally { release() }
+  assert.notEqual((await pending).status,200)
+  assert.equal((await lab.status()).paused,true)
+  assert.notEqual((await lab.activate()).status,200)
+  assert.equal((await lab.pause()).status,200)
+  assert.equal((await lab.activate()).status,200)
+})
+
+test("an alarm failure or a head changed during arming leaves maintenance closed",async t=>{
+  const lab=await maintenance(t)
+  lab.noWrites=true
+  await lab.replace()
+  assert.notEqual((await lab.activate()).status,200)
+  assert.equal((await lab.status()).paused,true)
+  lab.noWrites=false
+  lab.changeHead=true
+  await lab.restart()
+  assert.notEqual((await lab.activate()).status,200)
+  const state=await lab.status()
+  assert.equal(state.generation,2)
+  assert.equal(state.paused,true)
+  assert.equal(state.boatMachineId,bindings.BOAT_MACHINE_ID)
 })

@@ -125,6 +125,17 @@ export class Home {
       this.write("head",receipt)
     })
   }
+  commit_activation(previous, id, receipt, initialState) {
+    this.storage.transactionSync(()=>{
+      if (previous !== id) {
+        this.write("retired/"+previous,"yes")
+        this.write("state",initialState)
+        this.write("machine",id)
+      }
+      this.write("activation",receipt)
+      this.write("paused","no")
+    })
+  }
   alarm_time() { return this.storage.getAlarm() }
   sync() { return this.storage.sync() }
 
@@ -169,7 +180,10 @@ export class Home {
   async fetch(req) {
     const origin = new URL(req.url).origin
     const json = (body,status=200)=>new Response(body,{status,headers:{"content-type":"application/json","cache-control":"no-store"}})
-    if (origin === "https://pause.invalid") return json('{"paused":true}',this.controller.pause(this) ? 200 : 409)
+    if (origin === "https://pause.invalid") {
+      const pauseId = this.controller.pause(this)
+      return json(JSON.stringify({paused:true,pauseId}),pauseId ? 200 : 409)
+    }
     if (origin === "https://activate.invalid") return json(await this.controller.activate(this,await req.text()))
     if (origin === "https://export.invalid") {
       const target = new URL(req.url).pathname.slice(1)

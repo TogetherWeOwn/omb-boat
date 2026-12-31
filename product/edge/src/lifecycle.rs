@@ -325,6 +325,34 @@ async fn reconcile(io: &Io, visit: bool) -> Result<bool> {
     Ok(ready)
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Activation {
+    generation: u64,
+    sha256: String,
+    boat_machine_id: String,
+    bytes: Option<usize>,
+    pause_id: Option<String>,
+}
+
+impl Activation {
+    fn validate(&self, io: &Io) -> Result<()> {
+        let head = pin(io, "head")?.ok_or(JsValue::NULL)?;
+        if self.boat_machine_id != io.setting("BOAT_MACHINE_ID")
+            || io
+                .read(&format!("retired/{}", self.boat_machine_id))?
+                .is_some()
+            || head.generation != self.generation
+            || head.sha256 != self.sha256
+            || self.bytes.is_some_and(|bytes| bytes != head.bytes)
+            || io.read("head")? != io.read(&format!("pin/{}", self.generation))?
+        {
+            return Err(JsValue::NULL);
+        }
+        Ok(())
+    }
+}
+
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct Controller {
@@ -377,46 +405,85 @@ impl Controller {
         result
     }
 
-    pub fn pause(&self, io: &Io) -> Result<bool> {
-        io.write("paused", "yes")?;
+    pub fn pause(&self, io: &Io) -> Result<Option<String>> {
         self.ready_until.set(0);
-        Ok(!self.busy.get())
+        if self.busy.get() {
+            io.write("paused", "draining")?;
+            return Ok(None);
+        }
+        let pause_id = io.nonce();
+        io.write("paused", &pause_id)?;
+        Ok(Some(pause_id))
     }
 
     pub async fn activate(&self, io: &Io, body: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Activation {
-            generation: u64,
-            sha256: String,
-            boat_machine_id: String,
+        if !body.trim_start().starts_with('{') {
+            return Err(JsValue::NULL);
         }
         let request: Activation = serde_json::from_str(body).map_err(|_| JsValue::NULL)?;
-        let head = pin(io, "head")?.ok_or(JsValue::NULL)?;
-        let id = io.setting("BOAT_MACHINE_ID");
-        if !paused(io)?
-            || self.busy.get()
-            || request.boat_machine_id != id
-            || head.generation != request.generation
-            || head.sha256 != request.sha256
+        request.validate(io)?;
+        let id = &request.boat_machine_id;
+        let previous = io.read("machine")?.ok_or(JsValue::NULL)?;
+        let pause = io.read("paused")?.ok_or(JsValue::NULL)?;
+        if self.busy.get() || pause == "draining" {
+            return Err(JsValue::NULL);
+        }
+        let receipt = serde_json::to_string(&request).map_err(|_| JsValue::NULL)?;
+        let last = io.read("activation")?;
+        let reply = json!({"paused":false,"boatMachineId":id}).to_string();
+        if pause == "no" {
+            return if previous == *id && last.as_ref() == Some(&receipt) {
+                Ok(reply)
+            } else {
+                Err(JsValue::NULL)
+            };
+        }
+        if pause != "yes" && (pause.len() != 32 || !pause.bytes().all(|c| c.is_ascii_hexdigit())) {
+            return Err(JsValue::NULL);
+        }
+        if let Some(token) = &request.pause_id {
+            if *token != pause || pause == "yes" {
+                return Err(JsValue::NULL);
+            }
+        } else if previous == *id
+            && let Some(last) = &last
+        {
+            let prior: Activation = serde_json::from_str(last).map_err(|_| JsValue::NULL)?;
+            if prior.generation == request.generation {
+                return Err(JsValue::NULL);
+            }
+        }
+        self.busy.set(true);
+        let armed = io.arm((io.ms() + 1000) as f64).await;
+        self.busy.set(false);
+        armed?;
+        request.validate(io)?;
+        if io.read("paused")?.as_ref() != Some(&pause)
+            || io.read("machine")?.as_ref() != Some(&previous)
+            || io.read("activation")? != last
         {
             return Err(JsValue::NULL);
         }
-        io.arm((io.ms() + 1000) as f64).await?;
-        if io.read("machine")?.as_ref() != Some(&id) {
-            State::default().save(io)?;
-            io.write("machine", &id)?;
-        }
-        io.write("paused", "no")?;
-        Ok(json!({"paused":false,"boatMachineId":id}).to_string())
+        let initial = serde_json::to_string(&State::default()).map_err(|_| JsValue::NULL)?;
+        io.commit_activation(&previous, id, &receipt, &initial)?;
+        Ok(reply)
     }
 
     pub fn status(&self, io: &Io) -> Result<String> {
+        let configured = io.setting("BOAT_MACHINE_ID");
+        let paused = paused(io)?;
+        let head = pin(io, "head")?;
+        let machine = match io.read("machine")? {
+            Some(bound) if paused || bound == configured => bound,
+            None if head.is_none() => configured,
+            _ => return Err(JsValue::NULL),
+        };
         Ok(json!({
+            "boatMachineId":machine,
             "resumeRequests":counter(io,"resumeRequests")?,
             "resumeAccepted":counter(io,"resumeAccepted")?,
             "stopRequests":counter(io,"stopRequests")?,
-            "paused":paused(io)?, "generation":pin(io,"head")?.map_or(0,|p|p.generation),
+            "paused":paused, "generation":head.map_or(0,|p|p.generation),
             "wakeAt":State::load(io)?.sleep_plan().and_then(|(_,at)|at)
         })
         .to_string())

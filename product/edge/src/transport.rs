@@ -17,6 +17,14 @@ extern "C" {
     #[wasm_bindgen(method, catch)]
     pub fn publish(this: &Io, key: &str, receipt: &str, first: usize, end: usize) -> Result<()>;
     #[wasm_bindgen(method, catch)]
+    pub fn commit_activation(
+        this: &Io,
+        previous: &str,
+        id: &str,
+        receipt: &str,
+        initial_state: &str,
+    ) -> Result<()>;
+    #[wasm_bindgen(method, catch)]
     pub async fn download(
         this: &Io,
         url: &str,
