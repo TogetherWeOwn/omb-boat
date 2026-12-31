@@ -1049,6 +1049,101 @@ fn pending_conflicting_and_snapshotless_stops_never_authorize_replacement() {
 }
 
 #[test]
+fn recovery_requires_a_complete_successful_exec_receipt_and_matching_vault_digest() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    let recover = lab.install_args("recover");
+    let runtime = lab.root.path().join("bx_sample2/omb");
+    let staged_vault = runtime.join("restore-stage/omb-vault");
+    let trusted_vault = fs::read(&lab.vault).unwrap();
+    let raw_digest = format!(
+        "{:x}  /home/user/omb/restore-stage/omb-vault",
+        Sha256::digest(&trusted_vault)
+    );
+    lab.provider_change(|p| p["corruptStagedVault"] = json!(true));
+    lab.fails(&recover, "root-owned Vault executable does not match");
+    assert_ne!(fs::read(&staged_vault).unwrap(), trusted_vault);
+    lab.provider_change(|p| p["corruptStagedVault"] = json!(false));
+
+    let invalid = "invalid Boat exec receipt";
+    let failed = "Boat exec receipt did not confirm command success";
+    let truncated = "Boat exec receipt shows truncated output";
+    for (reply, message) in [
+        (json!({"raw": "{fixture diagnostic"}), invalid),
+        (json!({"raw": raw_digest}), invalid),
+        (json!({"omit": ["success"]}), invalid),
+        (json!({"omit": ["signal"]}), invalid),
+        (
+            json!({"fields": {"stdout": ["fixture diagnostic"]}}),
+            invalid,
+        ),
+        (json!({"fields": {"exitCode": null}}), invalid),
+        (json!({"fields": {"success": false}}), failed),
+        (json!({"fields": {"exitCode": 7}}), failed),
+        (json!({"fields": {"timedOut": true}}), failed),
+        (json!({"fields": {"launcherFailed": true}}), failed),
+        (json!({"fields": {"oomKilled": true}}), failed),
+        (json!({"fields": {"signal": "SIGTERM"}}), failed),
+        (json!({"fields": {"stdoutTruncated": true}}), truncated),
+        (json!({"fields": {"stderrTruncated": true}}), truncated),
+        (
+            json!({"fields": {"stdout": "a".repeat(1025)}}),
+            "Boat command reply exceeded its receipt limit",
+        ),
+        (json!({"status": 1}), "Boat runtime command failed"),
+    ] {
+        lab.provider_change(|p| p["execReceipts"] = json!({"sudo sha256sum": reply}));
+        let output = lab.fails(&recover, message);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture diagnostic"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture diagnostic"));
+        assert_eq!(fs::read(&staged_vault).unwrap(), trusted_vault);
+        assert!(lab.settings()["machine"]["restore_parent"].is_null());
+        assert!(!runtime.join("data").exists());
+    }
+    assert_eq!(lab.count("vault:restore:bx_sample2"), 0);
+    assert_eq!(lab.count("vault:publish:bx_sample2"), 0);
+    lab.fails(&["start"], "incomplete");
+
+    lab.provider_change(|p| {
+        p["execReceipts"] = json!({
+            "sudo sha256sum": {"fields": {"stderr": "a".repeat(1025)}}
+        });
+    });
+    lab.ok(&recover);
+    assert_eq!(lab.count("boat:new"), 2);
+    assert_eq!(lab.count("vault:restore:bx_sample2"), 1);
+    assert_eq!(lab.count("vault:publish:bx_sample2"), 1);
+}
+
+#[test]
+fn runtime_start_requires_a_successful_exec_receipt_and_accepts_output() {
+    let lab = Lab::new();
+    lab.ok(&lab.install_args("install"));
+    lab.provider_change(|p| {
+        p["execReceipts"] = json!({"omb-runtime": {"fields": {"success": false}}});
+    });
+    let output = lab.fails(
+        &["start"],
+        "Boat exec receipt did not confirm command success",
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("fixture runtime startup diagnostic")
+    );
+    assert_eq!(lab.settings()["machine"]["phase"], "installed");
+    assert_eq!(lab.count("https:/api/health"), 0);
+
+    lab.provider_change(|p| p["execReceipts"] = json!({}));
+    let output = lab.ok(&["start"]);
+    assert_eq!(output.stdout, b"Private Home readiness verified.\n");
+    assert!(output.stderr.is_empty());
+    assert_eq!(lab.settings()["machine"]["phase"], "ready");
+    assert_eq!(lab.count("https:/api/health"), 1);
+}
+
+#[test]
 fn lost_restore_reply_reconciles_the_verified_stage_before_publication() {
     let lab = Lab::new();
     lab.start_fixture();
@@ -1068,6 +1163,37 @@ fn lost_restore_reply_reconciles_the_verified_stage_before_publication() {
         p["lostRestoreReply"] = json!(false);
         p["hideRestoredTree"] = json!(false);
     });
+
+    let stage = runtime.join("restore-stage");
+    let original = runtime.join("original-stage");
+    fs::rename(&stage, &original).unwrap();
+    fs::create_dir(&stage).unwrap();
+    lab.fails(
+        &recover,
+        "staging directory changed since the pinned restore intent",
+    );
+    assert_eq!(lab.count("vault:restore:bx_sample2"), 1);
+    assert_eq!(lab.count("vault:publish:bx_sample2"), 0);
+    fs::rename(&stage, runtime.join("different-stage")).unwrap();
+    fs::rename(&original, &stage).unwrap();
+
+    lab.provider_change(|p| p["failPublish"] = json!(true));
+    lab.fails(&recover, "restore publication is unresolved");
+    let data = stage.join("data");
+    let verified = stage.join("verified-data");
+    fs::rename(&data, &verified).unwrap();
+    fs::create_dir(&data).unwrap();
+    lab.fails(
+        &recover,
+        "staged data identity differs from the verified restore",
+    );
+    assert!(!runtime.join("data").exists());
+    assert_eq!(lab.count("vault:publish:bx_sample2"), 0);
+    fs::rename(&data, stage.join("different-data")).unwrap();
+    fs::rename(&verified, &data).unwrap();
+    lab.provider_change(|p| p["failPublish"] = json!(false));
+
+    lab.ok(&recover);
     lab.ok(&recover);
     assert_eq!(lab.count("vault:restore:bx_sample2"), 1);
     assert_eq!(lab.count("vault:publish:bx_sample2"), 1);

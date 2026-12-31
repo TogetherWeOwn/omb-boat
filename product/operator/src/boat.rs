@@ -121,6 +121,24 @@ pub struct Key {
     pub secret: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecReceipt {
+    success: bool,
+    exit_code: i32,
+    timed_out: bool,
+    launcher_failed: bool,
+    oom_killed: bool,
+    // A completed command must report null or a signal explicitly.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    signal: Option<String>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    stdout: String,
+    #[serde(rename = "stderr")]
+    _stderr: String,
+}
+
 fn start_reply(output: &Output) -> StartReply {
     if output.status.success() {
         return StartReply::Reconcile;
@@ -429,34 +447,49 @@ impl Boat {
         self.run(&["stop", id, "--json"], "stop")
     }
 
-    fn exec_output(&self, id: &str, argv: &[&str], timeout_seconds: &str) -> Result<Output> {
+    fn exec_receipt(&self, id: &str, argv: &[&str], timeout_seconds: &str) -> Result<ExecReceipt> {
         self.check_holds(id)?;
-        let args = ["exec", id, "--timeout", timeout_seconds, "--"];
+        let args = ["exec", id, "--timeout", timeout_seconds, "--json", "--"];
         let reply = self.output(args.into_iter().chain(argv.iter().copied()))?;
         ensure!(
             reply.status.success(),
             "Boat runtime command failed; remote stage remains unconfirmed"
         );
-        Ok(reply)
+        let receipt: ExecReceipt = serde_json::from_slice(&reply.stdout)
+            .map_err(|_| anyhow!("invalid Boat exec receipt; remote stage remains unconfirmed"))?;
+        ensure!(
+            receipt.success
+                && receipt.exit_code == 0
+                && !receipt.timed_out
+                && !receipt.launcher_failed
+                && !receipt.oom_killed
+                && receipt.signal.is_none(),
+            "Boat exec receipt did not confirm command success; remote stage remains unconfirmed"
+        );
+        ensure!(
+            !receipt.stdout_truncated && !receipt.stderr_truncated,
+            "Boat exec receipt shows truncated output; remote stage remains unconfirmed"
+        );
+        Ok(receipt)
     }
 
     pub fn exec(&self, id: &str, argv: &[&str]) -> Result<()> {
-        self.exec_output(id, argv, "300")?;
+        self.exec_receipt(id, argv, "300")?;
         Ok(())
     }
 
     pub fn start_runtime(&self, id: &str, runtime: &str) -> Result<()> {
-        self.exec_output(id, &[runtime, "start"], "420")?;
+        self.exec_receipt(id, &[runtime, "start"], "420")?;
         Ok(())
     }
 
     pub fn exec_text(&self, id: &str, argv: &[&str]) -> Result<String> {
-        let reply = self.exec_output(id, argv, "300")?;
+        let receipt = self.exec_receipt(id, argv, "300")?;
         ensure!(
-            reply.stdout.len() <= 1024,
+            receipt.stdout.len() <= 1024,
             "Boat command reply exceeded its receipt limit"
         );
-        String::from_utf8(reply.stdout).map_err(|_| anyhow!("Boat command reply is not UTF-8"))
+        Ok(receipt.stdout)
     }
 
     pub fn put(&self, id: &str, local: &Path, remote: &str) -> Result<()> {
