@@ -60,7 +60,9 @@ export default {
         return cookie ? page(303, "", {location:"/", "set-cookie":cookie}) : denied()
       }
       if (route === Route.Prompt) {
-        return page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>')
+        // A no-referrer document sends Origin: null on a form POST.
+        // Keep the exact Origin check while withholding cross-origin referrers.
+        return page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>', {"referrer-policy":"same-origin"})
       }
       return await home(env).fetch(req)
     } catch { return unavailable() }
