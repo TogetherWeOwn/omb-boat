@@ -185,9 +185,13 @@ Before confirming a deployment, you can abort. If the candidate might be
 serving, restore the previous bindings through the private deployment flow and
 verify the active revision and bookmark first. Then run
 `op renew-key abort --current-deployment-confirmed`. The flag also applies when
-you have verified a staged candidate was never deployed. Without a staged
-candidate, `op renew-key abort` suffices after reconciling any outstanding create
-command. If the old key has expired and the candidate is serving, finish the
+you have verified a staged candidate was never deployed. For an unstaged key
+that Boat lists, use `op renew-key abort` to retire the exact ID. An unresolved
+create keeps the renewal pending even when the candidate is absent from inventory.
+If the owner independently confirms that creation was never attempted, run
+`op renew-key abort --confirm-create-never-attempted NAME` with the exact name
+from `renewal-request.json`. This also works while fencing is blocked on that
+request. If the old key has expired and the candidate is serving, finish the
 renewal. Once the journal records the commit, retry retirement or use normal
 fencing. A completed rotation requires the current key for a compatible Worker
 code rollback. Use the upgraded operator with a journal that has begun renewal.
@@ -223,7 +227,13 @@ generation.
    renewal candidate, and requests a normal Boat stop when the machine is still
    running. Re-run after Boat reports a terminal stop and an available snapshot.
    A pending, failed, or forced stop does not confirm the fence. Honor holds
-   and keep other control clients idle.
+   and keep other control clients idle. The operator journals a stop request
+   before sending it. If the reply is ambiguous, verify the exact sandbox in
+   Boat and wait for its stop status. The operator can send another retained
+   stop after Boat shows a different stop ID with a failed or superseded
+   status and the sandbox is running. If Boat confirms the journaled request
+   was never accepted, the owner can verify retention and holds, request a
+   normal stop for that exact sandbox through the Boat CLI, then retry `fence`.
 4. If the owner session must perform key revocation, read
    `key-retirement.json`. Revoke the exact key shown there with
    `boat --org personal --no-update api-key revoke ID` in the personal owner
@@ -237,11 +247,12 @@ generation.
    if that response is unavailable. The operator can retry that exact ID
    while it can verify a known key for this sandbox.
    [Boat key revocation](https://docs.boat.dev/api-keys/store-rotate-revoke#revoke-a-key)
-   An interrupted fence from an older operator can finish after a retained
-   stop completes when no renewal is pending. The operator matches the saved
-   retirement record against the owner's exact key usage readback and checks
-   that Boat rejects the recorded secret. This path resumes the journal
-   without sending another stop or revoke.
+   For an interrupted fence from an older operator with no renewal pending,
+   the operator matches the saved retirement record against the owner's exact
+   key usage readback and checks that Boat rejects the recorded secret. It can
+   then request a retained stop if the old writer is still running and Boat
+   shows no unresolved stop. It reuses existing proof when a retained stop has
+   already completed.
    [Boat key usage](https://docs.boat.dev/api/reference/account/get-api-key-usage)
 5. If Boat confirms permanent writer loss, place its evidence reference in
    an owner-only JSON file with `machineId`, `providerReference`, and

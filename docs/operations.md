@@ -352,6 +352,8 @@ in place while resolving the gap.
    `--loss-proof FILE` with mode-0600 JSON containing `machineId`,
    `providerReference` and `writerPermanentlyUnavailable: true`. A timeout
    or missing list entry alone gives no such proof.
+   After an ambiguous stop reply, check the exact sandbox's stop status in
+   Boat. The operator keeps that attempt pending until it can reconcile it.
    Use the personal owner CLI session for fencing after renewal.
    The operator retires any outstanding renewal
    candidate as well as the current Worker key. If the owner must revoke
@@ -477,8 +479,13 @@ Before commit, abort a staged candidate with
 `op renew-key abort --current-deployment-confirmed` only after verifying
 it never served or restoring the still-valid previous bindings and
 verifying that active revision and bookmark. For an unstaged candidate,
-reconcile any outstanding create and use `op renew-key abort`. If the
-old key has expired and the candidate is serving, finish the renewal.
+reconcile any outstanding create and use `op renew-key abort` once the
+exact key is visible. An empty inventory keeps an unresolved create pending.
+If the owner independently confirms creation was never attempted, run
+`op renew-key abort --confirm-create-never-attempted NAME` with the exact
+name from `renewal-request.json`. This confirmation also works while a
+fence is blocked on that request. If the old key has expired and the
+candidate is serving, finish the renewal.
 After confirmation is journaled, retry retirement or use normal fencing.
 Keep the upgraded operator once the journal has begun renewal. For
 Worker code rollback after a completed renewal, keep the current key

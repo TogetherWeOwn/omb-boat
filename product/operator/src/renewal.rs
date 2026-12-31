@@ -35,6 +35,13 @@ pub enum RenewalAction {
         /// Confirm the candidate was never deployed or the previous binding is active again.
         #[arg(long)]
         current_deployment_confirmed: bool,
+        /// Name the candidate only after independently confirming its create was never attempted.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with = "current_deployment_confirmed"
+        )]
+        confirm_create_never_attempted: Option<String>,
     },
 }
 
@@ -136,7 +143,15 @@ impl Machine {
 impl Operator {
     pub fn renew_key(&mut self, action: RenewalAction) -> Result<&'static str> {
         ensure!(
-            self.machine().phase == Phase::Ready,
+            self.machine().phase == Phase::Ready
+                || (self.machine().phase == Phase::Fencing
+                    && matches!(
+                        &action,
+                        RenewalAction::Abort {
+                            confirm_create_never_attempted: Some(_),
+                            ..
+                        }
+                    )),
             "renewal requires a ready Home journal"
         );
         ensure!(
@@ -160,8 +175,15 @@ impl Operator {
             }
             RenewalAction::Abort {
                 current_deployment_confirmed,
+                confirm_create_never_attempted,
             } => {
-                self.abort_renewal(current_deployment_confirmed)?;
+                if let Some(name) = confirm_create_never_attempted.as_deref() {
+                    self.retire_candidate(Some(name))?;
+                    self.state.machine.renewal = None;
+                    self.save()?;
+                } else {
+                    self.abort_renewal(current_deployment_confirmed)?;
+                }
                 Ok("No Worker key renewal is pending.")
             }
         }
@@ -340,7 +362,7 @@ impl Operator {
     }
 
     fn abort_renewal(&mut self, current_deployment_confirmed: bool) -> Result<()> {
-        let Some(renewal) = self.state.machine.renewal.as_mut() else {
+        let Some(renewal) = self.machine().renewal.as_ref() else {
             return Ok(());
         };
         ensure!(
@@ -353,9 +375,7 @@ impl Operator {
                 || current_deployment_confirmed,
             "confirm the candidate was never deployed or restore the previous bindings before aborting"
         );
-        renewal.phase = RenewalPhase::Aborting;
-        self.save()?;
-        self.retire_candidate()?;
+        self.retire_candidate(None)?;
         self.state.machine.renewal = None;
         self.save()
     }
@@ -396,7 +416,10 @@ impl Operator {
         Ok(true)
     }
 
-    pub fn check_fencing_key_inventory(&mut self, stopped_with_receipt: bool) -> Result<FenceKeys> {
+    pub fn check_fencing_key_inventory(
+        &mut self,
+        can_reconcile_legacy_stop: bool,
+    ) -> Result<FenceKeys> {
         let machine = self.machine();
         let sandbox = machine.id()?;
         let inventory = self.boat.key_inventory(sandbox)?;
@@ -422,7 +445,9 @@ impl Operator {
             return Ok(FenceKeys::InventoryConfirmed);
         }
         ensure!(
-            machine.phase == Phase::Fencing && machine.renewal.is_none() && stopped_with_receipt,
+            machine.phase == Phase::Fencing
+                && machine.renewal.is_none()
+                && can_reconcile_legacy_stop,
             KEY_VISIBILITY
         );
         let WorkerKey::Issued { key, .. } = &machine.worker_key else {
@@ -437,17 +462,33 @@ impl Operator {
         );
         self.boat.verify_key_usage(sandbox, &current_name, key)?;
         self.boat.verify_key_retired(sandbox, key, false)?;
-        // Commit this evidence with the fence so an interrupted upgrade
-        // must observe the old completed stop again on its next attempt.
+        // Persist this evidence with either a fresh stop dispatch or the
+        // completed fence. A readback error alone leaves the legacy journal intact.
         Ok(FenceKeys::Retired)
     }
 
-    pub fn retire_candidate(&mut self) -> Result<()> {
+    pub fn retire_candidate(&mut self, confirm_create_never_attempted: Option<&str>) -> Result<()> {
         let Some(renewal) = &self.machine().renewal else {
+            ensure!(
+                confirm_create_never_attempted.is_none(),
+                "no Worker key renewal is pending"
+            );
             return Ok(());
         };
         let sandbox = self.machine().id()?;
         let name = renewal.id.key_name(&self.machine().incarnation);
+        if let Some(confirmation) = confirm_create_never_attempted {
+            ensure!(
+                confirmation == name,
+                "confirm the exact journaled candidate name"
+            );
+            ensure!(
+                renewal.phase != RenewalPhase::Committed
+                    && renewal.key.is_none()
+                    && renewal.retiring_id.is_none(),
+                "candidate creation was recorded; retire the exact candidate key"
+            );
+        }
         let inventory = self.boat.key_inventory(sandbox)?;
         let earlier = if renewal.key.is_none() && renewal.retiring_id.is_none() {
             let saved = self
@@ -473,14 +514,37 @@ impl Operator {
         let retiring_id = record
             .and_then(|record| record["id"].as_str())
             .or_else(|| earlier.as_ref().map(|saved| saved.key_id.as_str()));
-        if renewal.retiring_id.is_none()
-            && let Some(id) = retiring_id
-        {
+        if confirm_create_never_attempted.is_some() {
+            ensure!(
+                retiring_id.is_none(),
+                "candidate creation was recorded; retire the exact candidate key"
+            );
+            ensure!(self.owner_key_visible(&inventory)?, KEY_VISIBILITY);
+            return Ok(());
+        }
+        if renewal.key.is_none() && renewal.retiring_id.is_none() && retiring_id.is_none() {
+            ensure!(self.owner_key_visible(&inventory)?, KEY_VISIBILITY);
+            return Err(anyhow!(
+                "candidate creation is unresolved; reconcile it with Boat before retrying. If the owner independently confirms create was never attempted, use renew-key abort --confirm-create-never-attempted with the exact journaled candidate name"
+            ));
+        }
+        let record_identity = renewal.retiring_id.is_none() && retiring_id.is_some();
+        if record_identity {
             ensure!(self.owner_key_visible(&inventory)?, KEY_VISIBILITY);
             if let (Some(key), Some(record)) = (&renewal.key, record) {
                 key.verify_record(record)?;
             }
-            self.state.machine.renewal.as_mut().unwrap().retiring_id = Some(id.to_owned());
+        }
+        let starting_abort =
+            self.machine().phase == Phase::Ready && renewal.phase != RenewalPhase::Aborting;
+        if record_identity || starting_abort {
+            let renewal = self.state.machine.renewal.as_mut().unwrap();
+            if record_identity {
+                renewal.retiring_id = retiring_id.map(str::to_owned);
+            }
+            if starting_abort {
+                renewal.phase = RenewalPhase::Aborting;
+            }
             self.save()?;
         }
         let renewal = self.machine().renewal.as_ref().unwrap();
@@ -489,8 +553,6 @@ impl Operator {
         } else if let Some(id) = &renewal.retiring_id {
             let id = id.clone();
             self.retire_unstaged_candidate(&inventory, &name, &id)?;
-        } else {
-            ensure!(self.owner_key_visible(&inventory)?, KEY_VISIBILITY);
         }
         Ok(())
     }

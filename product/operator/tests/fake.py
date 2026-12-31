@@ -248,6 +248,11 @@ def boat():
             m for m in state["machines"]
             if not m.get("missing") and all(m["labels"][k] == v for k, v in labels.items())
         ]
+        if state.get("hideStopReadback"):
+            matches = [
+                {**m, "state": "ready", "stop": None, "snapshotAvailable": False, "stoppedAt": None}
+                if m.get("stop") else m for m in matches
+            ]
         if state.get("duplicate") and matches:
             matches.append(matches[0])
         reply({"ok": True, "sandboxes": matches})
@@ -296,12 +301,20 @@ def boat():
             machine["stoppedAt"] = None
         else:
             assert "--force" not in args
+            if state.get("denyStop"):
+                die()
+            state["stopSerial"] = state.get("stopSerial", 0) + 1
             machine["state"] = "stopped"
-            machine["stop"] = {"status": "pending" if state.get("pendingStop") else "completed"}
+            machine["stop"] = {
+                "id": f"stop_{state['stopSerial']:016x}",
+                "status": "pending" if state.get("pendingStop") else "completed",
+            }
             machine["snapshotAvailable"] = not state.get("pendingStop")
             machine["stoppedAt"] = "2026-03-01T04:30:00Z"
             machine["archiveAfter"] = None
         save(state)
+        if kind == "stop" and state.get("lostStopReply"):
+            die()
     elif kind == "network":
         machine = next(m for m in state["machines"] if m["id"] == args[2])
         if args[1] == "get":

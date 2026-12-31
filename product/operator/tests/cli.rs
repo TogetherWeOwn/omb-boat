@@ -768,6 +768,16 @@ fn omitted_unstaged_candidate_requires_an_exact_acknowledgment_after_denial() {
             assert_eq!(lab.settings()["machine"]["renewal"]["retiring_id"], key_id);
             assert!(lab.settings()["machine"]["renewal"]["revoked_id"].is_null());
         }
+        lab.fails(
+            &[
+                "renew-key",
+                "abort",
+                "--confirm-create-never-attempted",
+                request["name"].as_str().unwrap(),
+            ],
+            "candidate creation was recorded",
+        );
+        assert_eq!(lab.settings()["machine"]["renewal"]["retiring_id"], key_id);
         lab.provider_change(|p| {
             p.as_object_mut().unwrap().remove("denyRevokeAndHideId");
             p["ambiguousRevokeId"] = key_id.clone();
@@ -800,6 +810,103 @@ fn omitted_unstaged_candidate_requires_an_exact_acknowledgment_after_denial() {
         } else {
             assert_eq!(lab.count("key:revoke"), 4);
             assert_eq!(lab.count("boat:stop"), 0);
+        }
+    }
+}
+
+#[test]
+fn omitted_candidate_without_a_known_id_blocks_abort_and_fence() {
+    for action in ["abort", "fence"] {
+        let lab = Lab::new();
+        lab.start_fixture();
+        let request = lab.prepare_renewal();
+        let name = request["name"].as_str().unwrap();
+        lab.provider_change(|p| p["lostKeyCreateReply"] = json!(true));
+        assert!(!lab.owner_create_key(&request).status.success());
+        lab.provider_change(|p| p["keys"][1]["hiddenFromInventory"] = json!(true));
+        lab.snapshot(1, None, "before-retirement");
+        lab.ok(&["export", "--vault", lab.vault()]);
+        let fence = ["fence", "--vault", lab.vault()];
+        let abort = ["renew-key", "abort"];
+        let args = if action == "fence" {
+            fence.as_slice()
+        } else {
+            abort.as_slice()
+        };
+        let recover = lab.install_args("recover");
+
+        for _ in 0..2 {
+            lab.fails(args, "candidate creation is unresolved");
+            let state = lab.settings();
+            assert!(state["machine"]["renewal"]["id"].is_string());
+            assert!(state["machine"]["renewal"]["retiring_id"].is_null());
+            assert_eq!(state["machine"]["renewal"]["phase"], "pending");
+        }
+        lab.fails(&recover, "fence the old writer");
+        assert_eq!(lab.count("key:revoke"), 0);
+        assert_eq!(lab.count("boat:stop"), 0);
+        assert_eq!(lab.count("boat:new"), 1);
+        assert!(lab.provider()["keys"][1]["revoked"].is_null());
+
+        lab.provider_change(|p| p["keys"][1]["hiddenFromInventory"] = json!(false));
+        lab.fails(
+            &[
+                "renew-key",
+                "abort",
+                "--confirm-create-never-attempted",
+                name,
+            ],
+            "candidate creation was recorded",
+        );
+        lab.ok(args);
+        assert!(lab.settings()["machine"]["renewal"].is_null());
+        assert_eq!(lab.provider()["keys"][1]["revoked"], true);
+    }
+}
+
+#[test]
+fn never_attempted_creation_requires_exact_owner_confirmation() {
+    for fencing in [false, true] {
+        let lab = Lab::new();
+        lab.start_fixture();
+        let request = lab.prepare_renewal();
+        let name = request["name"].as_str().unwrap();
+        lab.snapshot(1, None, "before-retirement");
+        lab.ok(&["export", "--vault", lab.vault()]);
+        let fence = ["fence", "--vault", lab.vault()];
+        if fencing {
+            lab.fails(&fence, "candidate creation is unresolved");
+        } else {
+            lab.fails(&["renew-key", "abort"], "candidate creation is unresolved");
+        }
+        let confirm = [
+            "renew-key",
+            "abort",
+            "--confirm-create-never-attempted",
+            name,
+        ];
+        lab.fails(
+            &[
+                "renew-key",
+                "abort",
+                "--confirm-create-never-attempted",
+                "other",
+            ],
+            "confirm the exact journaled candidate name",
+        );
+        lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
+        lab.fails(&confirm, "personal owner key visibility");
+        assert!(lab.settings()["machine"]["renewal"]["id"].is_string());
+        lab.provider_change(|p| p["restrictedKeyInventory"] = json!(false));
+        lab.ok(&confirm);
+        assert!(lab.settings()["machine"]["renewal"].is_null());
+        lab.fails(&confirm, "no Worker key renewal is pending");
+        assert_eq!(lab.count("key:create"), 1);
+        assert_eq!(lab.count("key:revoke"), 0);
+        assert_eq!(lab.count("boat:stop"), 0);
+        if fencing {
+            lab.ok(&fence);
+            assert_eq!(lab.count("boat:stop"), 1);
         }
     }
 }
@@ -879,6 +986,93 @@ fn legacy_interrupted_fence_requires_exact_owner_readback_and_a_completed_stop()
     lab.ok(&recover);
     lab.ok(&recover);
     assert_eq!(lab.count("boat:new"), 2);
+}
+
+#[test]
+fn legacy_key_retirement_allows_one_retained_stop_after_an_unaccepted_stop() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "retained");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["pause"]);
+    let mut legacy = lab.settings();
+    legacy["machine"]["phase"] = json!("fencing");
+    let key = lab.provider()["keys"][0]["metadata"].clone();
+    private_json(&lab.operator.join("state.json"), &legacy);
+    private_json(
+        &lab.operator.join("key-retirement.json"),
+        &json!({"keyId": key["id"], "name": key["name"], "sandboxId": legacy["machine"]["id"]}),
+    );
+    let fence = ["fence", "--vault", lab.vault()];
+    let recover = lab.install_args("recover");
+    lab.provider_change(|p| {
+        p["keys"][0]["hiddenFromInventory"] = json!(true);
+        p["machines"][0]["stop"] = json!({"status": "pending"});
+    });
+    lab.fails(&fence, "personal owner key visibility");
+    lab.provider_change(|p| p["machines"][0]["stop"] = Value::Null);
+    lab.fails(&fence, "did not reject authentication");
+    lab.provider_change(|p| {
+        p["keys"][0]["revoked"] = json!(true);
+        p["deleteOnStop"] = json!(true);
+    });
+    lab.fails(&fence, "retention");
+    assert_eq!(lab.count("boat:stop"), 0);
+    assert_eq!(lab.count("key:revoke"), 0);
+
+    lab.provider_change(|p| {
+        p["deleteOnStop"] = json!(false);
+        p["pendingStop"] = json!(true);
+        p["hideStopReadback"] = json!(true);
+        p["lostStopReply"] = json!(true);
+    });
+    for _ in 0..2 {
+        lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+        lab.fails(&recover, "fence the old writer");
+    }
+    assert_eq!(lab.count("boat:stop"), 1);
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(lab.count("boat:new"), 1);
+    lab.provider_change(|p| {
+        p["hideStopReadback"] = json!(false);
+        p["machines"][0]["stop"]["status"] = json!("completed");
+        p["machines"][0]["snapshotAvailable"] = json!(true);
+    });
+    lab.ok(&fence);
+    lab.ok(&fence);
+    lab.ok(&recover);
+    lab.ok(&recover);
+    assert_eq!(lab.count("boat:stop"), 1);
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(lab.count("boat:new"), 2);
+}
+
+#[test]
+fn fence_stop_retry_requires_a_new_terminal_receipt_after_an_ambiguous_dispatch() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "retained");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    let fence = ["fence", "--vault", lab.vault()];
+    lab.provider_change(|p| {
+        p["machines"][0]["stop"] = json!({"status": "failed", "id": "stop_aaaaaaaaaaaaaaaa"});
+        p["denyStop"] = json!(true);
+    });
+    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+    lab.provider_change(|p| p["denyStop"] = json!(false));
+    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+    lab.provider_change(|p| {
+        p["machines"][0]["stop"] = json!({"status": "pending", "id": "stop_bbbbbbbbbbbbbbbb"});
+    });
+    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+    assert_eq!(lab.count("boat:stop"), 1);
+    assert_eq!(lab.count("key:revoke"), 1);
+
+    lab.provider_change(|p| p["machines"][0]["stop"]["status"] = json!("failed"));
+    lab.ok(&fence);
+    lab.ok(&fence);
+    assert_eq!(lab.count("key:revoke"), 1);
+    assert_eq!(lab.count("boat:stop"), 2);
 }
 
 #[test]

@@ -46,10 +46,17 @@ pub enum StartReply {
 
 #[derive(Deserialize)]
 struct Stop {
+    id: Option<String>,
     status: String,
     #[serde(default)]
     forced: bool,
     error: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FenceStop {
+    previous_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +117,34 @@ impl Sandbox {
 
     pub fn stopped_with_receipt(&self) -> bool {
         self.stop.is_some() && self.stopped()
+    }
+
+    pub fn next_fence_stop(&self, requested: Option<&FenceStop>) -> Option<FenceStop> {
+        if !self.running() {
+            return None;
+        }
+        let previous_id = match &self.stop {
+            None if requested.is_none() => None,
+            Some(stop) => {
+                let id = stop.id.as_deref()?.strip_prefix("stop_")?;
+                if !matches!(id.len(), 16 | 32)
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                {
+                    return None;
+                }
+                if let Some(requested) = requested
+                    && (!matches!(stop.status.as_str(), "failed" | "superseded")
+                        || stop.id == requested.previous_id)
+                {
+                    return None;
+                }
+                stop.id.clone()
+            }
+            None => return None,
+        };
+        Some(FenceStop { previous_id })
     }
 }
 

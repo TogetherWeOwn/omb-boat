@@ -274,6 +274,8 @@ struct Machine {
     renewal: Option<Renewal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fence_keys: Option<FenceKeys>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fence_stop: Option<boat::FenceStop>,
 }
 
 impl Machine {
@@ -295,6 +297,7 @@ impl Machine {
             worker_key: WorkerKey::Unissued,
             renewal: None,
             fence_keys: None,
+            fence_stop: None,
         })
     }
 
@@ -1177,11 +1180,12 @@ impl Operator {
         if observed.as_ref().is_some_and(Sandbox::running) {
             self.boat.require_retention()?;
         }
-        let fence_keys = self.check_fencing_key_inventory(
-            observed.as_ref().is_some_and(Sandbox::stopped_with_receipt),
-        )?;
+        let fence_keys =
+            self.check_fencing_key_inventory(observed.as_ref().is_some_and(|sandbox| {
+                sandbox.stopped_with_receipt() || sandbox.next_fence_stop(None).is_some()
+            }))?;
         if self.machine().renewal.is_some() {
-            self.retire_candidate()?;
+            self.retire_candidate(None)?;
             self.state.machine.renewal = None;
             self.save()?;
         }
@@ -1209,7 +1213,15 @@ impl Operator {
             ),
             "another Worker key remains; reconcile with the Boat owner before fencing"
         );
-        if observed.as_ref().is_some_and(Sandbox::running) {
+        if loss_reference.is_none()
+            && let Some(stop) = self
+                .lookup(&incarnation, Some(&retired_id))?
+                .and_then(|sandbox| sandbox.next_fence_stop(self.machine().fence_stop.as_ref()))
+        {
+            self.boat.require_retention()?;
+            self.state.machine.fence_keys = Some(FenceKeys::Retired);
+            self.state.machine.fence_stop = Some(stop);
+            self.save()?;
             let _ = self.boat.stop(&retired_id);
         }
         let retired = Fence {
@@ -1225,6 +1237,7 @@ impl Operator {
         self.state.fenced.push(retired);
         self.state.machine.phase = Phase::Fenced;
         self.state.machine.fence_keys = Some(FenceKeys::Retired);
+        self.state.machine.fence_stop = None;
         self.save()
     }
 
@@ -1387,6 +1400,12 @@ fn run(cli: Cli) -> Result<()> {
                     && (state.machine.fence_keys != Some(FenceKeys::Retired)
                         || state.machine.renewal.is_none())),
             "inconsistent Worker key fencing journal"
+        );
+        ensure!(
+            state.machine.fence_stop.is_none()
+                || (state.machine.phase == Phase::Fencing
+                    && state.machine.fence_keys == Some(FenceKeys::Retired)),
+            "inconsistent Worker stop journal"
         );
         Some(state)
     } else {
