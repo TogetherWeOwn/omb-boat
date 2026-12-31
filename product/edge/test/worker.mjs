@@ -24,7 +24,7 @@ const limits = () => ({
 async function fixture(t) {
   const calls = []
   const machine = {
-    id:bindings.BOAT_MACHINE_ID, subdomain:"fixture", type:"default", billingMultiplier:1,
+    id:bindings.BOAT_MACHINE_ID, team:null, subdomain:"fixture", type:"default", billingMultiplier:1,
     state:"archived", snapshotAvailable:true, stoppedAt:new Date().toISOString(),
     archiveAfter:new Date(Date.now()+900000).toISOString(),
   }
@@ -185,6 +185,46 @@ async function fixture(t) {
     lab.visit=(path="/",opts={})=>lab.send(path,{...opts,headers:{cookie:cookie.split(";")[0]+"; app=active; _port_auth=untrusted",accept:"text/html",...opts.headers}})
   }
   return lab
+}
+
+for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TTL"]]) {
+  test(action+" requires a personal sandbox and personal limits", async t=>{
+    const lab=await fixture(t)
+    await lab.login()
+    const sandbox=lab.machine
+    sandbox.state=state
+    sandbox.archiveAfter=new Date(Date.now()+60000).toISOString()
+    const organization={id:"synthetic-team",name:"Example"}
+    const cases=[
+      [{team:organization},{}],
+      [{team:undefined},{}],
+      [{team:{}},{}],
+      [{team:"personal"},{}],
+      [{team:null,teamId:organization.id},{}],
+      [{team:null,visibility:"shared"},{}],
+      [{team:null,access:"use"},{}],
+      [{team:null},{teamId:organization.id}],
+      [{team:null},{team:organization}],
+    ]
+    for (const [ownership,wallet] of cases) {
+      Object.assign(sandbox,{teamId:undefined,visibility:null,access:"owner"},ownership)
+      lab.capacity={...limits(),...wallet}
+      const start=lab.calls.length
+      const response=await lab.visit("/app")
+      const received=lab.calls.slice(start)
+      assert.deepEqual(received.filter(c=>c.method!=="GET").map(c=>c.method+" "+c.path),[])
+      assert.equal(response.status,503)
+      assert.equal(received[0].path,"/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID)
+      assert.ok(received.every(c=>c.path.startsWith("/api/v1/")))
+    }
+    lab.capacity=limits()
+    const result=await lab.visit("/app")
+    const mutations=lab.calls.filter(c=>c.method!=="GET")
+    assert.equal(mutations.length,1)
+    assert.equal(mutations[0].method,state==="archived"?"POST":"PATCH")
+    assert.equal(mutations[0].path,"/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID+(state==="archived"?"/resume":""))
+    assert.equal(result.status,state==="archived"?503:200)
+  })
 }
 
 test("no control or app traffic before authentication or on invalid origins",async t=>{
