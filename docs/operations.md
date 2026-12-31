@@ -709,5 +709,6 @@ Repeat the release checks when changing code or the deployment environment.
 | PR #22 merged on main | `18f6788` | `product/edge/worker.mjs` |
 | PR #24 | `3cb054647d2aa211153c1ec36c10530a2f0c2aa7` | Key renewal and pause reconciliation required by this guide |
 | PR #26 merged on main | `27243ad0a1771928545dc3ec9762e8dd48f3f556` | Read official Boat execution receipts during restore |
+| PR #27 merged on main | `068ce03d549666b869a1c0e805dfc1979960a68b` | Verify inventory and preserve unfinished rotation and fencing work |
 | PR #28 merged on main | `3c79ae72160da79cab1b7d98634779aae0843847` | Suppress background reconciliation during a confirmed pause |
 | `origin/docs/operational-evidence` | `3f242e0` | Redacted `docs/boat-pilot.md` |

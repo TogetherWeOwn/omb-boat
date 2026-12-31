@@ -252,3 +252,31 @@ incomplete inventory cases found in two earlier reviews. They also
 exercised renewal, cancellation, restore, activation and rollback.
 The reviewer left live key renewal and manual reconciliation as separate
 operator checks.
+
+## Live renewal and release candidate
+
+The [product job](https://github.com/TogetherWeOwn/omb-boat/actions/runs/52926215088/job/163857840600)
+and [probe job](https://github.com/TogetherWeOwn/omb-boat/actions/runs/52926215078/job/163857840513)
+passed. The merged revision `068ce03d` matched the independently reviewed
+tree. Before the live renewal, the operator checked the sources of all
+six workspaces against that tree and verified the packaged executables,
+Worker JavaScript and Wasm against their recorded digests.
+
+| Time | Observation |
+| --- | --- |
+| 07:57:33 | The idle machine was off with a completed snapshot, the external generation 9 pin and an included capacity quote. |
+| 07:57:38 | The official Boat CLI issued a 30-day key restricted to the same replacement. The operator staged it. The other ten bindings were identical. |
+| 07:57:48.321 | Cloudflare recorded the new version. Readback matched the uploaded version and showed 100% of traffic assigned. |
+| 07:57:56.179 | One new Boat period began. The Worker confirmed one HTTP 200 resume. The owner check reached a stock session and read one bot in 7.221 seconds. |
+| 07:58:14.587 | The operator confirmed the serving version again and completed rotation. A separate inventory read showed the new key and no previous key. |
+| 07:58:17 | A fresh owner check after retirement read the bot in 974 ms. The generation and stop and resume counters were unchanged. |
+
+This was a planned rotation with both keys available during cutover.
+The interrupted, expired and missing-key paths were tested with fixtures.
+No live credential was deliberately lost. The old writer stayed fenced.
+
+The first release candidate is **v0.1.0**. Its runtime and Worker use
+the product code in `068ce03d`. The candidate keeps the upstream image
+and controller interfaces fixed. The private release record carries the
+final Git revision, operator state, deployment version and owner checks.
+The measurements here apply only to the disposable Home.

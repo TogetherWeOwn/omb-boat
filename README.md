@@ -19,6 +19,9 @@ The [live acceptance record](docs/live-acceptance.md) traces a single cold
 resume for two clients, a scheduled run without a visitor, and a clean
 replacement that recovered the run receipt at the same bookmark. Two
 browser tabs received WebSocket frames. Home refused sleep during activity.
+The [live rotation](docs/live-acceptance.md#live-renewal-and-release-candidate)
+kept the same bookmark, machine and backup history. The owner could sign
+in both before and after the operator retired the previous Boat key.
 The [initial pilot](docs/boat-pilot.md), [handoff](docs/t3-handoff.md) and
 [decision log](docs/progress.tsv) preserve earlier results. Check the exact
 revision, CI and independent release evidence before using a new build.
