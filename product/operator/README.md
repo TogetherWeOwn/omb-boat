@@ -1,0 +1,251 @@
+# Install and recover one personal Home on Boat
+
+Build `omb-operator`, `omb-runtime`, and `omb-vault` from trusted, compatible
+revisions for Linux. Use the independent Worker with its durable Home namespace.
+The operator runs on your control host. Install the two runtime binaries on a
+dedicated new Boat with the operator.
+
+## Prepare private operator storage
+
+Use a persistent filesystem independent of the Boat and the Worker. Keep the
+operator directory, its journal, accepted pins and archives, and a recoverable
+copy of the Vault key. Store a separate protected copy of the key, away from the
+archives. A recovery needs the most recent accepted pin and its full ancestry.
+Restoring an older copy of operator storage can lose knowledge of a newer pin.
+
+Use curl 8.4 or newer with its standard certificate store and the official Boat CLI. Set
+`--boat` to the approved absolute path to the CLI on the control host. With the
+option omitted the operator resolves `boat` from the process's trusted PATH.
+The CLI needs an existing personal sign-in with access to the sandbox operations
+and key list. An account owner can create and revoke scoped keys separately.
+Keep paid continuation disabled and normal disk retention and snapshots
+enabled. Immediately before a create or resume, the operator requires a
+fresh personal quote with a zero-dollar next start, available default
+capacity, and at least three included starts in each rolling window.
+It requires 35 minutes of included time and 35 minutes before the current
+period ends. The sandbox TTL is 30 minutes. A wallet balance can coexist
+with this included capacity.
+
+Boat documents an account setting that refuses extra starts. The CLI and
+API expose no per-request no-spend reservation. With wallet mode, a
+concurrent start can consume included starts after a zero-dollar quote.
+Other workloads can also consume included VM time after the quote. The
+operator checks headroom and reconciles ambiguous replies. It leaves
+account policy and wallet settings untouched. Use an account with controlled
+concurrent usage when operating under a strict no-spend requirement.
+[Boat extra starts](https://docs.boat.dev/limits#extra-starts)
+[Boat VM overage and wallet](https://docs.boat.dev/billing#wallet)
+
+Create an empty directory with mode 0700. Put the configuration file alongside
+the directory, with mode 0600. Set both origins to exact HTTPS origins
+without a port or trailing slash. Supply your independent Worker origin and an
+operator-controlled Admin origin for the stock boot configuration.
+
+```json
+{
+  "publicOrigin": "https://home.example.test",
+  "cloudAdminUrl": "https://home.example.test",
+  "ownerEmail": "owner@example.test"
+}
+```
+
+The commands below assume `operator_dir`, `config_file`, `boat_cli`,
+`runtime_bin`, and `vault_bin` contain absolute paths. Run them in a private
+terminal. The files created by the commands include secret material.
+
+```sh
+op() { omb-operator --state-dir "$operator_dir" --boat "$boat_cli" "$@"; }
+
+op init --config "$config_file" --vault "$vault_bin"
+op install --runtime "$runtime_bin" --vault "$vault_bin"
+op start
+```
+
+`init` generates the personal Home UUID and independent bootstrap, owner,
+export, runtime, and Vault credentials. `install` reserves unique labels
+before it creates a machine. The task label is `personal-home` so this
+persistent VM stays outside issue-based build sandbox cleanup. The VM gets
+no account environment secrets, open
+outbound networking, Boat-only inbound access, and token-gated HTTPS on
+localhost port 8787. It exchanges the token URL privately for Boat's issued
+port cookie. The operator installs both binaries under
+`/home/user/omb/bin`, verifies their uploaded hashes, and stages the private
+configuration under `/home/user/omb`. The sandbox needs the stock runtime's
+Docker prerequisites and passwordless `sudo -n setcap`. The trusted Vault
+binary receives `cap_dac_read_search` to read stock-owned data during backup.
+
+Some Boat deployments refuse `boat files put` with `inbound_closed`.
+For an approved transfer from the control host, add
+`--transfer-source-ipv4 YOUR_HOST_IPV4` to `install` or `recover`. Use the
+one IPv4 address that Boat sees for the control host's SSH connection. This
+option opens a single-host SSH exception for SCP and checks that Boat clears
+it before restore or startup. The operator preserves unrelated allowlist
+entries. If the process is interrupted or closure fails, retry the same
+installation to reconcile the recorded exception before proceeding.
+[Boat network policy and SCP](https://docs.boat.dev/cli-reference#boat-network)
+
+`start` allows up to seven minutes for Docker bootstrap and two more minutes
+for the stock app health response through the authenticated private port.
+Allow the Worker to manage normal wake, stop, and alarms once its key has
+been issued.
+[Stock health response](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L12412-L12415)
+
+## Export Worker bindings privately
+
+```sh
+op bindings --approved-private-deployment
+```
+
+Read `key-request.json` in the operator directory. Use its name, sandbox ID,
+actions, and expiry when you create the key. Run the following in a personal
+Boat owner session. Set `key_name`, `machine_id`, and `key_actions` from the
+protected request. Save the response directly to a new owner-only file.
+
+```sh
+(
+	umask 077
+	set -C
+	"$boat_cli" --org personal api-key create "$key_name" \
+		--sandbox "$machine_id" --actions "$key_actions" --ttl 30d --json \
+		> "$issued_key_file"
+)
+op bindings --approved-private-deployment --key-file "$issued_key_file"
+```
+
+If the operator CLI itself has a Boat owner sign-in, you can pass `--issue-key`
+in place of `--key-file`. When a creation reply is lost, inspect the exact
+key name with the owner. Revoke a confirmed orphan before issuing another key
+with that name. Import the new protected response. An account without permission
+to create the key can use the import procedure once the owner issues it.
+
+Keep the owner-created response protected until import and the live readback
+are complete. Import compares the key ID, metadata, scope and actions with
+Boat's live key list. It accepts both the scoped key UUID and legacy key ID
+format. It then uses the supplied secret to read the assigned machine and
+confirms the key cannot list account credentials. The
+binding file `bindings-<incarnation>.json` has mode 0600. Supply it only to
+the approved private Worker deployment. Keep the owner session and any
+account-wide credential on the control host. Track the scoped key's 30-day
+expiry before relying on unattended wake. This operator supports initial and
+replacement key issuance.
+
+## Export and verify backups
+
+```sh
+op export --vault "$vault_bin"
+```
+
+The operator downloads ciphertext from the Worker's authenticated export
+routes. It checks the returned head receipt, verifies the full ancestry and
+materialized contents with local Vault, and syncs verified artifacts before
+publishing the new local pin. Repeat before a planned replacement and on a
+schedule appropriate for your recovery window. Confirm that independent
+storage has enough room for both the accepted chain and the next export.
+Each download is limited to 1 GiB. Generations already pinned stay available
+for verification. An accepted pin can only protect writes captured by that
+generation.
+
+## Recover after disk loss or retire the primary
+
+1. Run `op pause`. If the Worker reports HTTP 409, let in-flight control
+   drain and repeat. A successful response records the Worker-issued pause ID
+   in the private operator journal. Keep the same Worker and its durable namespace.
+2. Run `op export --vault "$vault_bin"` against the paused Worker. The local
+   head must match its final committed generation and SHA-256 digest.
+3. Run `op fence --vault "$vault_bin"`. The operator confirms pause,
+   verifies the final pin, retires the exact old scoped key, and requests a
+   normal Boat stop when the machine is still running. Re-run after Boat
+   reports a terminal stop and an available snapshot. A pending, failed, or
+   forced stop does not confirm the fence. Honor holds and keep other control
+   clients idle.
+4. If the owner session must perform key revocation, read
+   `key-retirement.json`. Revoke that exact old key with
+   `boat api-key revoke ID` in the personal owner session or use the Boat
+   API Keys page. Repeat `fence`. The operator reads back the result and
+   requires Boat to reject the retired secret.
+5. If Boat confirms permanent writer loss, place its evidence reference in
+   an owner-only JSON file with `machineId`, `providerReference`, and
+   `writerPermanentlyUnavailable: true`. Pass `--loss-proof FILE` to
+   `fence`. A timeout, temporary error, or omitted sandbox from a lookup
+   cannot establish permanent loss on its own. A running or starting old
+   machine contradicts the loss claim.
+6. Run `op recover --runtime "$runtime_bin" --vault "$vault_bin"`.
+   Recovery verifies the pin off-Boat, copies its ciphertext ancestry to
+   the replacement, and verifies the root-owned staging executable against
+   the trusted binary digest. Vault restores with numeric UID and GID
+   preservation inside root-only staging. GNU `mv --no-copy --no-clobber`
+   publishes the verified directory on the same filesystem. The operator
+   checks the published device and inode before permitting startup.
+   The original Home UUID and bootstrap secret remain bound to the restored
+   data. The replacement gets a new VM, private port and runtime token.
+7. Run `op start` and export replacement bindings using a new scoped key.
+   Deploy them through the approved private flow to the same paused Worker.
+   Then run `op activate --vault "$vault_bin"`. The Worker must confirm
+   the recorded pause ID, exact pinned generation and digest, and deployed
+   replacement machine ID before accepting traffic and alarms. Verify the private bookmark and the
+   Worker's resumed wake schedule under the deployment approval.
+
+If you abort before revoking the old key, activate the original bindings
+through the Worker's authenticated maintenance endpoint with the original
+Boat ID, latest acknowledged pause ID, and final verified pin. Keep those values and the bearer credential
+in a protected request file. After fencing, leave the old VM offline. For a
+control code regression, restore the previous compatible Worker revision with
+the **current** machine bindings and durable state. If the replacement has
+served new writes, pause it and repeat export, verification, and fencing
+before restoring to another clean machine. The old VM's disk may be stale.
+
+## Reconcile a failed step
+
+Run `op status` for the local phase. Create and resume can succeed before a
+reply arrives. Re-run the same command after Boat reports the actual outcome.
+The operator reconciles exact labels and owner identity. It blocks a second
+request when the first outcome remains unresolved or the labels match multiple
+machines. When Boat returns a definite fail-fast `no_ready_machine` refusal
+and the sandbox lookup agrees, a later explicit invocation can try again with
+a fresh capacity quote. Preserve the journal and use Boat's provider records
+for unresolved outcomes. [Boat fail-fast results](https://docs.boat.dev/machines/fail-fast)
+
+A failed backup transfer leaves the prior pin in place. Retry the export with
+the same operator directory. The operator records the protected staging
+directory identity before dispatching restore. If Vault commits the verified
+tree and its reply is lost, the operator can reconcile that tree in the same
+staging directory. Startup stays blocked while the staging readback is
+unresolved. A lost publication reply can be reconciled by matching the final
+directory's device and inode. Keep every accepted archive and pin. Root-only
+staging retains its encrypted inputs and protected key.
+
+If a pause reply is lost and the Worker still reports paused, repeat
+`op pause` to obtain a fresh pause ID. If it reports active, the operator
+leaves the Worker active. Use `op pause --refresh` only when deliberately
+starting new maintenance. Journals that predate pause IDs require a new
+pause before recovery or activation. If a legacy activation is already
+recorded, use the deliberate refresh command.
+
+If the activation reply is lost, rerun `op activate` with the same operator
+directory. The operator reads the authenticated Worker's stored
+`lastActivation` receipt. It confirms activation when the Worker is active
+and the receipt matches the journaled Boat ID, pause ID, generation and
+digest. The Worker's current backup generation may have advanced. The
+readback confirms the saved activation without sending an older write.
+
+If the Worker still reports paused and the activation is pending, the
+operator submits the same request. The Worker refuses it if a newer pause
+or backup generation has superseded it. An active Worker with a missing or
+different receipt leaves activation unresolved. A deliberate refresh begins
+a new maintenance pause. If the backup head advanced, a separate maintenance
+activation requires the current binding, acknowledged pause ID and current
+verified pin.
+
+## Run the synthetic checks
+
+```sh
+cargo fmt --manifest-path product/operator/Cargo.toml --all -- --check
+cargo clippy --locked --manifest-path product/operator/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --workspace --manifest-path product/operator/Cargo.toml
+```
+
+The process tests use fake Boat, curl, and Vault commands on Linux with
+Python 3. They exercise interrupted creation, holds, admission refusal,
+scoped key import, pin verification, writer fencing, clean restore, and cutover.
+Live provider access, scoped owner credentials, and deployment approval are
+prerequisites for an integration run.
