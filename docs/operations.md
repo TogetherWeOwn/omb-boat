@@ -352,11 +352,15 @@ in place while resolving the gap.
    `--loss-proof FILE` with mode-0600 JSON containing `machineId`,
    `providerReference` and `writerPermanentlyUnavailable: true`. A timeout
    or missing list entry alone gives no such proof.
+   After an ambiguous stop reply, check the exact sandbox's stop status in
+   Boat. The operator keeps that attempt pending until it can reconcile it.
    Use the personal owner CLI session for fencing after renewal.
    The operator retires any outstanding renewal
    candidate as well as the current Worker key. If the owner must revoke
    separately, follow the current `key-retirement.json` for each exact key
    and retry fencing until the operator verifies retirement.
+   If a candidate's one-time secret was lost, preserve that retirement
+   record until Boat acknowledges revocation of the exact key ID.
 4. Run `op recover --runtime "$runtime_bin" --vault "$vault_bin"`. It
    verifies the independent pin, records the identity of root-only staging
    before restore, and publishes the verified data tree with the original
@@ -427,9 +431,13 @@ Home settings. Home may be running or asleep. Finish any paused
 maintenance first, including receipt reconciliation if you canceled
 a recorded pause. Use one operator and the official CLI's personal
 owner sign-in, with `BOAT_API_KEY`, `BOAT_API_URL` and `BOAT_ORG`
-overrides cleared for manual owner commands. The key inventory must
-show the CLI login's scope resources. Finish each create or deploy
-operation before starting another renewal or invoking fencing.
+overrides cleared for manual owner commands. The operator confirms
+inventory visibility by matching the exact ID, name and scope of the
+journaled key for the sandbox. A validated live candidate on that sandbox
+can establish visibility if the current key is missing. Boat CLI JSON can
+contain just `apiKeys`, and restricted credentials can receive an empty
+list. Finish each create or deploy operation before starting another
+renewal or invoking fencing.
 
 1. Run `op renew-key prepare`. Read the owner-only
    `renewal-request.json` for the unique key name, exact sandbox,
@@ -437,6 +445,7 @@ operation before starting another renewal or invoking fencing.
    pending returns the same request.
 2. Check the exact requested name with
    `boat --org personal --no-update api-key list --json`.
+   Check that the inventory also shows the known key for the same sandbox.
    Use the protected key-create command above with the requested
    values and a fresh `issued_key_file`. Create once. If the result is
    ambiguous, settle it with Boat first. If Boat confirms the
@@ -470,8 +479,13 @@ Before commit, abort a staged candidate with
 `op renew-key abort --current-deployment-confirmed` only after verifying
 it never served or restoring the still-valid previous bindings and
 verifying that active revision and bookmark. For an unstaged candidate,
-reconcile any outstanding create and use `op renew-key abort`. If the
-old key has expired and the candidate is serving, finish the renewal.
+reconcile any outstanding create and use `op renew-key abort` once the
+exact key is visible. An empty inventory keeps an unresolved create pending.
+If the owner independently confirms creation was never attempted, run
+`op renew-key abort --confirm-create-never-attempted NAME` with the exact
+name from `renewal-request.json`. This confirmation also works while a
+fence is blocked on that request. If the old key has expired and the
+candidate is serving, finish the renewal.
 After confirmation is journaled, retry retirement or use normal fencing.
 Keep the upgraded operator once the journal has begun renewal. For
 Worker code rollback after a completed renewal, keep the current key

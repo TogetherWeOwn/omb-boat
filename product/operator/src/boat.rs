@@ -46,10 +46,17 @@ pub enum StartReply {
 
 #[derive(Deserialize)]
 struct Stop {
+    id: Option<String>,
     status: String,
     #[serde(default)]
     forced: bool,
     error: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FenceStop {
+    previous_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +114,38 @@ impl Sandbox {
                     matches!(stop.status.as_str(), "completed" | "failed" | "superseded")
                 }))
     }
+
+    pub fn stopped_with_receipt(&self) -> bool {
+        self.stop.is_some() && self.stopped()
+    }
+
+    pub fn next_fence_stop(&self, requested: Option<&FenceStop>) -> Option<FenceStop> {
+        if !self.running() {
+            return None;
+        }
+        let previous_id = match &self.stop {
+            None if requested.is_none() => None,
+            Some(stop) => {
+                let id = stop.id.as_deref()?.strip_prefix("stop_")?;
+                if !matches!(id.len(), 16 | 32)
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                {
+                    return None;
+                }
+                if let Some(requested) = requested
+                    && (!matches!(stop.status.as_str(), "failed" | "superseded")
+                        || stop.id == requested.previous_id)
+                {
+                    return None;
+                }
+                stop.id.clone()
+            }
+            None => return None,
+        };
+        Some(FenceStop { previous_id })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -119,6 +158,48 @@ pub struct Hosting {
 pub struct Key {
     pub id: String,
     pub secret: String,
+}
+
+pub struct KeyInventory(Vec<Value>);
+
+impl KeyInventory {
+    pub fn record(
+        &self,
+        sandbox: &str,
+        name: &str,
+        known_id: Option<&str>,
+    ) -> Result<Option<&Value>> {
+        let mut matches = self
+            .0
+            .iter()
+            .filter(|key| key["name"] == name || known_id.is_some_and(|id| key["id"] == id));
+        let Some(record) = matches.next() else {
+            return Ok(None);
+        };
+        ensure!(
+            matches.next().is_none(),
+            "multiple keys match the Worker key name or ID"
+        );
+        let id = matching_key(record, name, sandbox)?;
+        ensure!(
+            known_id.is_none_or(|known| id == known),
+            "Boat returned a different Worker key ID"
+        );
+        ensure!(
+            self.0.iter().filter(|key| key["id"] == id).count() == 1,
+            "multiple keys match the Worker key ID"
+        );
+        Ok(Some(record))
+    }
+
+    pub fn has_worker_key(&self, base_name: &str, known_id: Option<&str>, except: &[&str]) -> bool {
+        let prefix = format!("{base_name}-");
+        self.0.iter().any(|key| {
+            let name = key["name"].as_str().unwrap_or_default();
+            known_id.is_some_and(|id| key["id"] == id)
+                || (!except.contains(&name) && (name == base_name || name.starts_with(&prefix)))
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -667,74 +748,55 @@ impl Boat {
         self.import_key(id, name, &reply)
     }
 
-    fn key_list(&self, id: &str, owner_session: bool) -> Result<Value> {
+    pub fn key_inventory(&self, id: &str) -> Result<KeyInventory> {
         self.check_holds(id)?;
         let reply = self.json(&["api-key", "list"], "list scoped keys")?;
-        // Restricted keys return an empty inventory. Boat exposes the selector
-        // resources only to dashboard and CLI login sessions.
+        // The official CLI can omit the API catalog. An empty inventory does
+        // not show whether the caller can see the account's keys.
+        ensure!(reply.is_object(), "invalid Boat key inventory");
+        let records = array(&reply, "apiKeys")?;
         ensure!(
-            !owner_session
-                || (reply["catalog"]["scopeResources"]["sandboxes"].is_array()
-                    && reply["catalog"]["scopeResources"]["environments"].is_array()),
-            "Boat did not confirm a personal CLI login session for the key inventory"
+            ["teamId", "teamRole", "team"]
+                .iter()
+                .all(|field| reply[*field].is_null())
+                && records.iter().all(|key| key["teamId"].is_null()),
+            "Boat key inventory contradicts the personal owner context"
         );
-        Ok(reply)
-    }
-
-    fn key_record(&self, id: &str, name: &str, owner_session: bool) -> Result<Option<Value>> {
-        let reply = self.key_list(id, owner_session)?;
-        let keys = array(&reply, "apiKeys")?;
-        let mut found = keys.iter().filter(|key| key["name"] == name);
-        let key = found.next().cloned();
-        if let Some(key) = &key {
-            matching_key(key, name, id)?;
-        }
         ensure!(
-            found.next().is_none(),
-            "multiple keys match the Worker key name"
+            records.iter().all(|key| {
+                key["id"].as_str().is_some_and(|id| !id.is_empty()) && key["name"].is_string()
+            }),
+            "Boat key inventory contains an incomplete record"
         );
-        Ok(key)
+        Ok(KeyInventory(records.clone()))
     }
 
-    pub fn worker_keys_absent(
-        &self,
-        id: &str,
-        base_name: &str,
-        owner_session: bool,
-    ) -> Result<bool> {
-        let reply = self.key_list(id, owner_session)?;
-        let prefix = format!("{base_name}-");
-        Ok(!array(&reply, "apiKeys")?.iter().any(|key| {
-            key["name"]
-                .as_str()
-                .is_some_and(|name| name == base_name || name.starts_with(&prefix))
-        }))
-    }
-
-    pub fn key_id(&self, id: &str, name: &str) -> Result<Option<String>> {
-        Ok(self
-            .key_record(id, name, false)?
-            .map(|key| key["id"].as_str().unwrap_or_default().to_owned()))
-    }
-
-    pub fn renewal_key_id(&self, id: &str, name: &str) -> Result<Option<String>> {
-        Ok(self
-            .key_record(id, name, true)?
-            .map(|key| key["id"].as_str().unwrap_or_default().to_owned()))
+    pub fn key_id(&self, id: &str, name: &str, known_id: Option<&str>) -> Result<Option<String>> {
+        let inventory = self.key_inventory(id)?;
+        Ok(inventory
+            .record(id, name, known_id)?
+            .and_then(|key| key["id"].as_str().map(str::to_owned)))
     }
 
     pub fn import_key(&self, id: &str, name: &str, reply: &Value) -> Result<Key> {
         let key = Key::from_reply(id, name, reply)?;
-        let record = self
-            .key_record(id, name, false)?
+        let inventory = self.key_inventory(id)?;
+        let record = inventory
+            .record(id, name, Some(&key.id))?
             .context("Boat did not list the scoped Worker key")?;
-        self.verify_key(id, &key, &record)?;
+        self.verify_key(id, &key, record)?;
         Ok(key)
     }
 
-    pub fn verify_renewal_key(&self, id: &str, name: &str, key: &Key) -> Result<()> {
-        let record = self
-            .key_record(id, name, true)?
+    pub fn verify_renewal_key(
+        &self,
+        id: &str,
+        inventory: &KeyInventory,
+        name: &str,
+        key: &Key,
+    ) -> Result<()> {
+        let record = inventory
+            .record(id, name, Some(&key.id))?
             .context("Boat did not list the renewal key")?;
         let timestamp = |value: &Value| {
             value
@@ -754,30 +816,16 @@ impl Boat {
                     .is_none_or(|value| timestamp(value) == Some(expires)),
             "Boat renewal key must be active and scoped to at most 30 days"
         );
-        self.verify_key(id, key, &record)
+        self.verify_key(id, key, record)
     }
 
     fn verify_key(&self, id: &str, key: &Key, record: &Value) -> Result<()> {
-        let secret = &key.secret;
+        key.verify_record(record)?;
         ensure!(
-            secret.starts_with("boat_") && credential(secret),
-            "invalid Worker key format"
-        );
-        let prefix = record["keyPrefix"]
-            .as_str()
-            .context("Boat key prefix is missing")?;
-        let last_four = record["keyLastFour"]
-            .as_str()
-            .context("Boat key suffix is missing")?;
-        ensure!(
-            record["id"] == key.id
-                && !prefix.is_empty()
-                && last_four.len() == 4
-                && secret.starts_with(prefix)
-                && secret.ends_with(last_four)
-                && record["expired"] != true,
+            record["expired"] != true,
             "private key does not match the live Boat key record"
         );
+        let secret = &key.secret;
         let (status, response) = self.key_probe(id, secret)?;
         ensure!(
             status == 200 && response["ok"] == true && response["sandbox"]["id"] == id,
@@ -814,38 +862,75 @@ impl Boat {
         .response()
     }
 
-    pub fn verify_key_retired(&self, id: &str, key: &Key) -> Result<()> {
+    pub fn verify_key_retired(&self, id: &str, key: &Key, allow_expired: bool) -> Result<()> {
         let (status, reply) = self.key_probe(id, &key.secret)?;
         let expired = reply["error"] == "api_key_expired"
             || (reply["code"] == "api_key_expired" && reply["error"]["code"] == "api_key_expired");
         ensure!(
             (status == 401 && reply["ok"] == false)
-                || (status == 403 && reply["ok"] != true && expired),
+                || (allow_expired && status == 403 && reply["ok"] != true && expired),
             "Boat did not reject authentication with the retired Worker key"
         );
         Ok(())
     }
 
-    pub fn revoke_key(&self, id: &str, name: &str, known_id: &str) -> Result<()> {
-        if let Some(key_id) = self.key_id(id, name)? {
-            ensure!(
-                key_id == known_id,
-                "Boat returned a different Worker key ID"
-            );
-            let _ = self.run(
-                &["api-key", "revoke", &key_id, "--json"],
-                "revoke Worker key",
-            );
-        }
+    pub fn revoke_key(&self, id: &str, known_id: &str) -> Result<()> {
+        self.check_holds(id)?;
+        ensure!(valid_key_id(known_id), "invalid stored Boat key ID");
+        let reply = self.json(&["api-key", "revoke", known_id], "revoke Worker key")?;
         ensure!(
-            self.key_id(id, name)?.is_none(),
-            "old Boat control key is still present"
+            (reply["ok"] == true || reply["apiKeys"].is_array())
+                && reply["error"].is_null()
+                && reply["event"] != "error"
+                && reply.get("id").is_none_or(|id| id == known_id)
+                && reply.get("revoked").is_none_or(|revoked| revoked == true)
+                && reply.get("status").is_none_or(|status| status == 200)
+                && reply.get("apiKeys").is_none_or(|keys| {
+                    keys.as_array().is_some_and(|records| {
+                        records
+                            .iter()
+                            .all(|record| record["id"].as_str().is_some_and(|id| id != known_id))
+                    })
+                }),
+            "invalid Boat key revocation reply"
         );
         Ok(())
+    }
+
+    pub fn verify_key_usage(&self, id: &str, name: &str, key: &Key) -> Result<()> {
+        self.check_holds(id)?;
+        ensure!(valid_key_id(&key.id), "invalid stored Boat key ID");
+        // Boat documents that owner access to exact-key usage survives revocation.
+        let record = self.json(&["api-key", "usage", &key.id], "read exact key usage")?;
+        matching_key(&record, name, id)?;
+        key.verify_record(&record)
     }
 }
 
 impl Key {
+    pub fn verify_record(&self, record: &Value) -> Result<()> {
+        let secret = &self.secret;
+        ensure!(
+            secret.starts_with("boat_") && credential(secret),
+            "invalid Worker key format"
+        );
+        let prefix = record["keyPrefix"]
+            .as_str()
+            .context("Boat key prefix is missing")?;
+        let last_four = record["keyLastFour"]
+            .as_str()
+            .context("Boat key suffix is missing")?;
+        ensure!(
+            record["id"] == self.id
+                && !prefix.is_empty()
+                && last_four.len() == 4
+                && secret.starts_with(prefix)
+                && secret.ends_with(last_four),
+            "private key does not match the live Boat key record"
+        );
+        Ok(())
+    }
+
     pub fn from_reply(id: &str, name: &str, reply: &Value) -> Result<Self> {
         ensure!(
             reply.get("ok").is_none_or(|ok| ok == true),
@@ -889,6 +974,10 @@ fn scoped_key_id(id: &str) -> bool {
         })
 }
 
+fn valid_key_id(id: &str) -> bool {
+    scoped_key_id(id) || (id.starts_with("sak_") && credential(id))
+}
+
 fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {
     let key_id = key["id"].as_str().context("Boat key is missing its ID")?;
     let actions = key["scope"]["actions"]
@@ -901,10 +990,9 @@ fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {
     ensure!(
         key["name"] == name
             && key["teamId"].is_null()
+            && key["sandboxId"].is_null()
             && ((key_id.starts_with("sak_") && credential(key_id))
-                || (scoped_key_id(key_id)
-                    && key["credentialLane"] == "scoped-v1"
-                    && key["sandboxId"].is_null()))
+                || (scoped_key_id(key_id) && key["credentialLane"] == "scoped-v1"))
             && key["scope"]["sandboxes"] == serde_json::json!([id])
             && key["scope"]["restriction"] == "limited"
             && key["scope"]["environments"]

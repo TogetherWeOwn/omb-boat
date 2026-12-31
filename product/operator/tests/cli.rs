@@ -225,26 +225,28 @@ impl Lab {
         read_json(&path)
     }
 
-    fn owner_create_key(&self, request: &Value) -> Output {
+    fn owner_boat(&self, args: &[&str]) -> Output {
         Command::new(self.programs.join("boat"))
-            .args([
-                "--org",
-                "personal",
-                "--no-update",
-                "api-key",
-                "create",
-                request["name"].as_str().unwrap(),
-                "--sandbox",
-                request["sandboxId"].as_str().unwrap(),
-                "--actions",
-                request["actions"].as_str().unwrap(),
-                "--ttl",
-                request["ttl"].as_str().unwrap(),
-                "--json",
-            ])
+            .args(["--org", "personal", "--no-update"])
+            .args(args)
             .env("OMB_OPERATOR_FIXTURE", self.root.path())
             .output()
             .unwrap()
+    }
+
+    fn owner_create_key(&self, request: &Value) -> Output {
+        self.owner_boat(&[
+            "api-key",
+            "create",
+            request["name"].as_str().unwrap(),
+            "--sandbox",
+            request["sandboxId"].as_str().unwrap(),
+            "--actions",
+            request["actions"].as_str().unwrap(),
+            "--ttl",
+            request["ttl"].as_str().unwrap(),
+            "--json",
+        ])
     }
 
     fn issue_candidate(&self, request: &Value) -> (PathBuf, Value) {
@@ -373,7 +375,7 @@ fn expired_worker_key_renews_on_the_same_home_and_fences_the_promoted_key() {
     assert_eq!(old_journal["version"], 1);
     lab.provider_change(|p| {
         mark_stopped(&mut p["machines"][0]);
-        p["keys"][0]["apiKey"]["expired"] = json!(true);
+        p["keys"][0]["metadata"]["expired"] = json!(true);
     });
     let request = lab.prepare_renewal();
     assert_eq!(request, lab.prepare_renewal());
@@ -485,7 +487,9 @@ fn renewal_rejects_mismatched_scope_and_expiry_and_retries_abort() {
     private_json(&path, &altered);
     lab.fails(&stage, "requested single-machine scope");
     private_json(&path, &key);
-    lab.provider_change(|p| p["keys"][1]["apiKey"]["scope"]["actions"][0] = json!("account.admin"));
+    lab.provider_change(|p| {
+        p["keys"][1]["metadata"]["scope"]["actions"][0] = json!("account.admin")
+    });
     lab.fails(&stage, "requested single-machine scope");
     for (expires, error) in [
         (Value::Null, "finite expiry"),
@@ -493,15 +497,15 @@ fn renewal_rejects_mismatched_scope_and_expiry_and_retries_abort() {
         (json!("2020-01-01T00:00:00Z"), "at most 30 days"),
     ] {
         lab.provider_change(|p| {
-            p["keys"][1]["apiKey"] = key["apiKey"].clone();
-            p["keys"][1]["apiKey"]["expiresAt"] = expires.clone();
-            p["keys"][1]["apiKey"]["scope"]["expiresAt"] = expires;
+            p["keys"][1]["metadata"] = key["apiKey"].clone();
+            p["keys"][1]["metadata"]["expiresAt"] = expires.clone();
+            p["keys"][1]["metadata"]["scope"]["expiresAt"] = expires;
         });
         lab.fails(&stage, error);
     }
-    lab.provider_change(|p| p["keys"][1]["apiKey"] = key["apiKey"].clone());
+    lab.provider_change(|p| p["keys"][1]["metadata"] = key["apiKey"].clone());
     lab.ok(&stage);
-    lab.provider_change(|p| p["keys"][1]["apiKey"]["expired"] = json!(true));
+    lab.provider_change(|p| p["keys"][1]["metadata"]["expired"] = json!(true));
     lab.fails(&commit, "does not match the live Boat key record");
     lab.fails(&["renew-key", "abort"], "restore the previous bindings");
     assert_eq!(lab.count("key:revoke"), 0);
@@ -518,6 +522,153 @@ fn renewal_rejects_mismatched_scope_and_expiry_and_retries_abort() {
     assert_eq!(lab.provider()["keys"][1]["revoked"], true);
     assert!(lab.provider()["keys"][0]["revoked"].is_null());
     assert_ne!(request["name"], lab.prepare_renewal()["name"]);
+}
+
+#[test]
+fn renewal_requires_the_exact_personal_key_in_the_catalog_free_inventory() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let initial = lab.settings();
+    let record = lab.provider()["keys"][0]["metadata"].clone();
+    let prepare = ["renew-key", "prepare"];
+    let request = lab.operator.join("renewal-request.json");
+    let visibility = "personal owner key visibility";
+
+    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
+    lab.fails(&prepare, visibility);
+    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(false));
+
+    let mut unrelated = record.clone();
+    unrelated["id"] = json!("00000000-0000-4000-8000-000000000099");
+    unrelated["name"] = json!("unrelated");
+    unrelated["scope"]["sandboxes"] = json!(["bx_other"]);
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": unrelated}]));
+    lab.fails(&prepare, visibility);
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}, {"metadata": record}]));
+    lab.fails(&prepare, "multiple keys match");
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}]));
+
+    for (scenario, error) in [
+        ("empty-with-catalog", visibility),
+        ("team", "contradicts the personal owner context"),
+        ("incomplete-page", "incomplete page"),
+    ] {
+        lab.provider_change(|p| p["keyInventoryScenario"] = json!(scenario));
+        lab.fails(&prepare, error);
+    }
+    lab.provider_change(|p| {
+        p.as_object_mut().unwrap().remove("keyInventoryScenario");
+    });
+
+    for (field, invalid, error) in [
+        ("id", unrelated["id"].clone(), "different Worker key ID"),
+        (
+            "name",
+            unrelated["name"].clone(),
+            "requested single-machine scope",
+        ),
+        (
+            "scope",
+            unrelated["scope"].clone(),
+            "requested single-machine scope",
+        ),
+        (
+            "sandboxId",
+            json!("bx_other"),
+            "requested single-machine scope",
+        ),
+        (
+            "teamId",
+            json!("team_fixture"),
+            "contradicts the personal owner context",
+        ),
+        (
+            "keyLastFour",
+            json!("aabb"),
+            "does not match the live Boat key record",
+        ),
+    ] {
+        let mut bad = record.clone();
+        bad[field] = invalid;
+        lab.provider_change(|p| p["keys"][0]["metadata"] = bad);
+        lab.fails(&prepare, error);
+    }
+
+    assert_eq!(lab.settings(), initial);
+    assert!(!request.exists());
+    assert_eq!(lab.count("key:revoke"), 0);
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}, {"metadata": unrelated}]));
+    lab.prepare_renewal();
+    assert!(request.exists());
+}
+
+#[test]
+fn owner_key_inventory_fixture_emits_only_public_metadata() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let public = lab.provider()["keys"][0]["metadata"].clone();
+    let marker = "synthetic private fixture field";
+    let mut extra = public.clone();
+    extra["secret"] = json!(marker);
+    extra["scope"]["secret"] = json!(marker);
+    extra["resources"]["secret"] = json!(marker);
+    let expected = json!({"apiKeys": [public]});
+    let list = ["api-key", "list", "--json"];
+
+    lab.provider_change(|p| p["keys"][0]["metadata"] = extra);
+    let output = lab.owner_boat(&list);
+    assert!(output.status.success());
+    assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap() == expected);
+
+    lab.provider_change(|p| p["keyInventoryScenario"] = json!({"apiKeys": [public]}));
+    let output = lab.owner_boat(&list);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
+    let id = public["id"].as_str().unwrap();
+    let output = lab.owner_boat(&["api-key", "revoke", id, "--json"]);
+    assert!(output.status.success());
+    assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap() == json!({"ok": true}));
+}
+
+#[test]
+fn staged_abort_requires_owner_visibility_and_rejection_of_the_candidate_secret() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let request = lab.prepare_renewal();
+    let (path, key) = lab.issue_candidate(&request);
+    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
+
+    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
+    lab.fails(
+        &["renew-key", "abort", "--current-deployment-confirmed"],
+        "personal owner key visibility",
+    );
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(
+        lab.settings()["machine"]["renewal"]["key"]["id"],
+        key["apiKey"]["id"]
+    );
+
+    let abort = ["renew-key", "abort"];
+    lab.provider_change(|p| {
+        p["restrictedKeyInventory"] = json!(false);
+        p["keys"][1]["hiddenFromInventory"] = json!(true);
+    });
+    lab.fails(&abort, "did not reject authentication");
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(lab.settings()["machine"]["renewal"]["phase"], "aborting");
+
+    lab.provider_change(|p| {
+        p["keys"][1]["hiddenFromInventory"] = json!(false);
+        p["keys"][0]["revoked"] = json!(true);
+        p["lostKeyRevokeReply"] = json!(true);
+    });
+    lab.ok(&abort);
+    lab.ok(&abort);
+    assert_eq!(lab.count("key:revoke"), 1);
+    assert_eq!(lab.provider()["keys"][1]["revoked"], true);
+    assert!(lab.settings()["machine"]["renewal"].is_null());
 }
 
 #[test]
@@ -543,7 +694,7 @@ fn fencing_reconciles_an_unimported_candidate_after_the_owner_loses_the_create_r
     lab.ok(&["export", "--vault", lab.vault()]);
     let fence = ["fence", "--vault", lab.vault()];
     lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
-    lab.fails(&fence, "personal CLI login session");
+    lab.fails(&fence, "personal owner key visibility");
     assert_eq!(lab.count("key:revoke"), 0);
     lab.provider_change(|p| {
         p["restrictedKeyInventory"] = json!(false);
@@ -555,7 +706,22 @@ fn fencing_reconciles_an_unimported_candidate_after_the_owner_loses_the_create_r
         request["name"]
     );
     assert_eq!(lab.count("boat:stop"), 0);
-    lab.provider_change(|p| p["denyKeyRevoke"] = json!(false));
+    let candidate = lab.provider()["keys"][1]["metadata"].clone();
+    lab.provider_change(|p| {
+        p["keys"][1]["metadata"]["id"] = json!("00000000-0000-4000-8000-000000000099");
+        p["denyKeyRevoke"] = json!(false);
+    });
+    lab.fails(&fence, "different Worker key ID");
+    assert_eq!(lab.count("key:revoke"), 1);
+    lab.provider_change(|p| {
+        p["keys"][1]["metadata"] = candidate;
+        p["lostKeyRevokeReply"] = json!(true);
+    });
+    lab.fails(&fence, "candidate retirement was not confirmed");
+    assert_eq!(lab.count("boat:stop"), 0);
+    assert!(lab.provider()["keys"][0]["revoked"].is_null());
+    assert_eq!(lab.provider()["keys"][1]["revoked"], true);
+    lab.provider_change(|p| p["lostKeyRevokeReply"] = json!(false));
     lab.ok(&fence);
     assert_eq!(lab.provider()["keys"][0]["revoked"], true);
     assert_eq!(lab.provider()["keys"][1]["revoked"], true);
@@ -563,6 +729,391 @@ fn fencing_reconciles_an_unimported_candidate_after_the_owner_loses_the_create_r
     lab.fails(&lab.install_args("recover"), "old Worker key reappeared");
     lab.provider_change(|p| p["keys"][1]["revoked"] = json!(true));
     lab.ok(&lab.install_args("recover"));
+}
+
+#[test]
+fn omitted_unstaged_candidate_requires_an_exact_acknowledgment_after_denial() {
+    for action in ["fence", "abort"] {
+        let lab = Lab::new();
+        lab.start_fixture();
+        let request = lab.prepare_renewal();
+        lab.provider_change(|p| p["lostKeyCreateReply"] = json!(true));
+        assert!(!lab.owner_create_key(&request).status.success());
+        let key_id = lab.provider()["keys"][1]["metadata"]["id"].clone();
+        lab.snapshot(1, None, "before-retirement");
+        lab.ok(&["export", "--vault", lab.vault()]);
+        let fence = ["fence", "--vault", lab.vault()];
+        let args = if action == "fence" {
+            fence.as_slice()
+        } else {
+            ["renew-key", "abort"].as_slice()
+        };
+        let recover = lab.install_args("recover");
+
+        if action == "abort" {
+            // A pre-upgrade abort can have an exact retirement record without
+            // a key secret or an ID stored in the renewal journal itself.
+            let mut state = lab.settings();
+            state["machine"]["renewal"]["phase"] = json!("aborting");
+            private_json(&lab.operator.join("state.json"), &state);
+            private_json(
+                &lab.operator.join("key-retirement.json"),
+                &json!({"keyId": key_id, "name": request["name"], "sandboxId": request["sandboxId"]}),
+            );
+            lab.provider_change(|p| p["keys"][1]["hiddenFromInventory"] = json!(true));
+        }
+        lab.provider_change(|p| p["denyRevokeAndHideId"] = key_id.clone());
+        for _ in 0..2 {
+            lab.fails(args, "candidate retirement was not confirmed");
+            assert_eq!(lab.settings()["machine"]["renewal"]["retiring_id"], key_id);
+            assert!(lab.settings()["machine"]["renewal"]["revoked_id"].is_null());
+        }
+        lab.fails(
+            &[
+                "renew-key",
+                "abort",
+                "--confirm-create-never-attempted",
+                request["name"].as_str().unwrap(),
+            ],
+            "candidate creation was recorded",
+        );
+        assert_eq!(lab.settings()["machine"]["renewal"]["retiring_id"], key_id);
+        lab.provider_change(|p| {
+            p.as_object_mut().unwrap().remove("denyRevokeAndHideId");
+            p["ambiguousRevokeId"] = key_id.clone();
+        });
+        lab.fails(args, "invalid Boat key revocation reply");
+        assert!(lab.provider()["keys"][1]["revoked"].is_null());
+        assert!(lab.provider()["keys"][0]["revoked"].is_null());
+        assert_eq!(lab.count("boat:stop"), 0);
+        lab.fails(&recover, "fence the old writer");
+        assert_eq!(lab.count("boat:new"), 1);
+
+        lab.provider_change(|p| {
+            p.as_object_mut().unwrap().remove("ambiguousRevokeId");
+            p["failKeyInventoryAfterRevokeId"] = key_id.clone();
+        });
+        lab.fails(args, "list scoped keys failed");
+        assert_eq!(lab.settings()["machine"]["renewal"]["revoked_id"], key_id);
+        assert_eq!(lab.count("key:revoke"), 4);
+        lab.provider_change(|p| p["failKeyInventory"] = json!(false));
+        lab.ok(args);
+        lab.ok(args);
+        assert!(lab.settings()["machine"]["renewal"].is_null());
+        assert_eq!(lab.provider()["keys"][1]["revoked"], true);
+        if action == "fence" {
+            assert_eq!(lab.count("key:revoke"), 5);
+            assert_eq!(lab.count("boat:stop"), 1);
+            lab.ok(&recover);
+            lab.ok(&recover);
+            assert_eq!(lab.count("boat:new"), 2);
+        } else {
+            assert_eq!(lab.count("key:revoke"), 4);
+            assert_eq!(lab.count("boat:stop"), 0);
+        }
+    }
+}
+
+#[test]
+fn omitted_candidate_without_a_known_id_blocks_abort_and_fence() {
+    for action in ["abort", "fence"] {
+        let lab = Lab::new();
+        lab.start_fixture();
+        let request = lab.prepare_renewal();
+        let name = request["name"].as_str().unwrap();
+        lab.provider_change(|p| p["lostKeyCreateReply"] = json!(true));
+        assert!(!lab.owner_create_key(&request).status.success());
+        lab.provider_change(|p| p["keys"][1]["hiddenFromInventory"] = json!(true));
+        lab.snapshot(1, None, "before-retirement");
+        lab.ok(&["export", "--vault", lab.vault()]);
+        let fence = ["fence", "--vault", lab.vault()];
+        let abort = ["renew-key", "abort"];
+        let args = if action == "fence" {
+            fence.as_slice()
+        } else {
+            abort.as_slice()
+        };
+        let recover = lab.install_args("recover");
+
+        for _ in 0..2 {
+            lab.fails(args, "candidate creation is unresolved");
+            let state = lab.settings();
+            assert!(state["machine"]["renewal"]["id"].is_string());
+            assert!(state["machine"]["renewal"]["retiring_id"].is_null());
+            assert_eq!(state["machine"]["renewal"]["phase"], "pending");
+        }
+        lab.fails(&recover, "fence the old writer");
+        assert_eq!(lab.count("key:revoke"), 0);
+        assert_eq!(lab.count("boat:stop"), 0);
+        assert_eq!(lab.count("boat:new"), 1);
+        assert!(lab.provider()["keys"][1]["revoked"].is_null());
+
+        lab.provider_change(|p| p["keys"][1]["hiddenFromInventory"] = json!(false));
+        lab.fails(
+            &[
+                "renew-key",
+                "abort",
+                "--confirm-create-never-attempted",
+                name,
+            ],
+            "candidate creation was recorded",
+        );
+        lab.ok(args);
+        assert!(lab.settings()["machine"]["renewal"].is_null());
+        assert_eq!(lab.provider()["keys"][1]["revoked"], true);
+    }
+}
+
+#[test]
+fn never_attempted_creation_requires_exact_owner_confirmation() {
+    for fencing in [false, true] {
+        let lab = Lab::new();
+        lab.start_fixture();
+        let request = lab.prepare_renewal();
+        let name = request["name"].as_str().unwrap();
+        lab.snapshot(1, None, "before-retirement");
+        lab.ok(&["export", "--vault", lab.vault()]);
+        let fence = ["fence", "--vault", lab.vault()];
+        if fencing {
+            lab.fails(&fence, "candidate creation is unresolved");
+        } else {
+            lab.fails(&["renew-key", "abort"], "candidate creation is unresolved");
+        }
+        let confirm = [
+            "renew-key",
+            "abort",
+            "--confirm-create-never-attempted",
+            name,
+        ];
+        lab.fails(
+            &[
+                "renew-key",
+                "abort",
+                "--confirm-create-never-attempted",
+                "other",
+            ],
+            "confirm the exact journaled candidate name",
+        );
+        lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
+        lab.fails(&confirm, "personal owner key visibility");
+        assert!(lab.settings()["machine"]["renewal"]["id"].is_string());
+        lab.provider_change(|p| p["restrictedKeyInventory"] = json!(false));
+        lab.ok(&confirm);
+        assert!(lab.settings()["machine"]["renewal"].is_null());
+        lab.fails(&confirm, "no Worker key renewal is pending");
+        assert_eq!(lab.count("key:create"), 1);
+        assert_eq!(lab.count("key:revoke"), 0);
+        assert_eq!(lab.count("boat:stop"), 0);
+        if fencing {
+            lab.ok(&fence);
+            assert_eq!(lab.count("boat:stop"), 1);
+        }
+    }
+}
+
+#[test]
+fn legacy_interrupted_fence_requires_exact_owner_readback_and_a_completed_stop() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "retained");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["pause"]);
+    let mut legacy = lab.settings();
+    let key = lab.provider()["keys"][0]["metadata"].clone();
+    let retirement = lab.operator.join("key-retirement.json");
+    let saved = json!({
+        "keyId": key["id"], "name": key["name"], "sandboxId": legacy["machine"]["id"],
+    });
+    private_json(&retirement, &saved);
+    let fence = ["fence", "--vault", lab.vault()];
+    let recover = lab.install_args("recover");
+    lab.provider_change(|p| {
+        mark_stopped(&mut p["machines"][0]);
+        p["keys"][0]["revoked"] = json!(true);
+    });
+    lab.fails(&fence, "personal owner key visibility");
+    assert_eq!(lab.settings()["machine"]["phase"], "ready");
+
+    legacy["machine"]["phase"] = json!("fencing");
+    private_json(&lab.operator.join("state.json"), &legacy);
+    lab.provider_change(|p| p["machines"][0]["stop"]["status"] = json!("pending"));
+    lab.fails(&fence, "personal owner key visibility");
+    assert_eq!(lab.count("key:usage"), 0);
+    lab.provider_change(|p| {
+        mark_stopped(&mut p["machines"][0]);
+        p["restrictedKeyInventory"] = json!(true);
+    });
+    lab.fails(&fence, "read exact key usage failed");
+    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(false));
+
+    let mut wrong = saved.clone();
+    wrong["sandboxId"] = json!("bx_other");
+    private_json(&retirement, &wrong);
+    lab.fails(&fence, "does not match the journaled key and sandbox");
+    private_json(&retirement, &saved);
+    lab.provider_change(|p| p["keys"][0]["metadata"]["scope"]["sandboxes"] = json!(["bx_other"]));
+    lab.fails(&fence, "requested single-machine scope");
+    lab.provider_change(|p| {
+        p["keys"][0]["metadata"] = key.clone();
+        p["keys"][0]["hiddenFromInventory"] = json!(true);
+        p["keys"][0]["revoked"] = json!(false);
+    });
+    lab.fails(&fence, "did not reject authentication");
+    lab.provider_change(|p| p["keys"][0]["metadata"]["expired"] = json!(true));
+    lab.fails(&fence, "did not reject authentication");
+    lab.fails(&recover, "fence the old writer");
+    assert_eq!(lab.count("boat:new"), 1);
+    lab.provider_change(|p| {
+        p["keys"][0]["revoked"] = json!(true);
+        p["failKeyInventoryAfterUsage"] = json!(true);
+    });
+    lab.fails(&fence, "list scoped keys failed");
+    assert!(lab.settings()["machine"]["fence_keys"].is_null());
+    lab.provider_change(|p| {
+        p["failKeyInventoryAfterUsage"] = json!(false);
+        p["failKeyInventory"] = json!(false);
+        p["machines"][0]["state"] = json!("running");
+    });
+    lab.fails(&fence, "personal owner key visibility");
+    assert_eq!(lab.count("boat:stop"), 0);
+    lab.provider_change(|p| mark_stopped(&mut p["machines"][0]));
+
+    lab.ok(&fence);
+    lab.ok(&fence);
+    assert_eq!(lab.settings()["machine"]["phase"], "fenced");
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(lab.count("boat:stop"), 0);
+    lab.ok(&recover);
+    lab.ok(&recover);
+    assert_eq!(lab.count("boat:new"), 2);
+}
+
+#[test]
+fn legacy_key_retirement_allows_one_retained_stop_after_an_unaccepted_stop() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "retained");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["pause"]);
+    let mut legacy = lab.settings();
+    legacy["machine"]["phase"] = json!("fencing");
+    let key = lab.provider()["keys"][0]["metadata"].clone();
+    private_json(&lab.operator.join("state.json"), &legacy);
+    private_json(
+        &lab.operator.join("key-retirement.json"),
+        &json!({"keyId": key["id"], "name": key["name"], "sandboxId": legacy["machine"]["id"]}),
+    );
+    let fence = ["fence", "--vault", lab.vault()];
+    let recover = lab.install_args("recover");
+    lab.provider_change(|p| {
+        p["keys"][0]["hiddenFromInventory"] = json!(true);
+        p["machines"][0]["stop"] = json!({"status": "pending"});
+    });
+    lab.fails(&fence, "personal owner key visibility");
+    lab.provider_change(|p| p["machines"][0]["stop"] = Value::Null);
+    lab.fails(&fence, "did not reject authentication");
+    lab.provider_change(|p| {
+        p["keys"][0]["revoked"] = json!(true);
+        p["deleteOnStop"] = json!(true);
+    });
+    lab.fails(&fence, "retention");
+    assert_eq!(lab.count("boat:stop"), 0);
+    assert_eq!(lab.count("key:revoke"), 0);
+
+    lab.provider_change(|p| {
+        p["deleteOnStop"] = json!(false);
+        p["pendingStop"] = json!(true);
+        p["hideStopReadback"] = json!(true);
+        p["lostStopReply"] = json!(true);
+    });
+    for _ in 0..2 {
+        lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+        lab.fails(&recover, "fence the old writer");
+    }
+    assert_eq!(lab.count("boat:stop"), 1);
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(lab.count("boat:new"), 1);
+    lab.provider_change(|p| {
+        p["hideStopReadback"] = json!(false);
+        p["machines"][0]["stop"]["status"] = json!("completed");
+        p["machines"][0]["snapshotAvailable"] = json!(true);
+    });
+    lab.ok(&fence);
+    lab.ok(&fence);
+    lab.ok(&recover);
+    lab.ok(&recover);
+    assert_eq!(lab.count("boat:stop"), 1);
+    assert_eq!(lab.count("key:revoke"), 0);
+    assert_eq!(lab.count("boat:new"), 2);
+}
+
+#[test]
+fn fence_stop_retry_requires_a_new_terminal_receipt_after_an_ambiguous_dispatch() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "retained");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    let fence = ["fence", "--vault", lab.vault()];
+    lab.provider_change(|p| {
+        p["machines"][0]["stop"] = json!({"status": "failed", "id": "stop_aaaaaaaaaaaaaaaa"});
+        p["denyStop"] = json!(true);
+    });
+    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+    lab.provider_change(|p| p["denyStop"] = json!(false));
+    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+    lab.provider_change(|p| {
+        p["machines"][0]["stop"] = json!({"status": "pending", "id": "stop_bbbbbbbbbbbbbbbb"});
+    });
+    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
+    assert_eq!(lab.count("boat:stop"), 1);
+    assert_eq!(lab.count("key:revoke"), 1);
+
+    lab.provider_change(|p| p["machines"][0]["stop"]["status"] = json!("failed"));
+    lab.ok(&fence);
+    lab.ok(&fence);
+    assert_eq!(lab.count("key:revoke"), 1);
+    assert_eq!(lab.count("boat:stop"), 2);
+}
+
+#[test]
+fn fencing_with_an_empty_readback_requires_independent_retirement_evidence() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    lab.snapshot(1, None, "before-fence");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    let fence = ["fence", "--vault", lab.vault()];
+    lab.provider_change(|p| {
+        p["keys"][0]["metadata"]["expired"] = json!(true);
+        p["denyKeyRevoke"] = json!(true);
+        p["hideInventoryAfterDeniedRevoke"] = json!(true);
+    });
+    lab.fails(&fence, "did not reject authentication");
+    lab.fails(&fence, "did not reject authentication");
+    assert_eq!(lab.count("key:revoke"), 1);
+    assert_eq!(lab.count("boat:stop"), 0);
+    assert_eq!(lab.settings()["machine"]["phase"], "fencing");
+
+    lab.provider_change(|p| {
+        p["keys"][0]["metadata"]["expired"] = json!(false);
+        p["restrictedKeyInventory"] = json!(false);
+        p["denyKeyRevoke"] = json!(false);
+        p["lostKeyRevokeReply"] = json!(true);
+        p["pendingStop"] = json!(true);
+    });
+    lab.fails(&fence, "stop or completed Boat snapshot is unconfirmed");
+    assert_eq!(lab.count("key:revoke"), 2);
+    assert_eq!(lab.count("boat:stop"), 1);
+    lab.provider_change(|p| {
+        mark_stopped(&mut p["machines"][0]);
+        p["restrictedKeyInventory"] = json!(true);
+        p["keys"][0]["revoked"] = json!(false);
+    });
+    lab.fails(&fence, "did not reject authentication");
+    lab.provider_change(|p| p["keys"][0]["revoked"] = json!(true));
+    lab.ok(&fence);
+    lab.ok(&fence);
+    assert_eq!(lab.count("key:revoke"), 2);
+    assert_eq!(lab.count("boat:stop"), 1);
 }
 
 #[test]
@@ -841,7 +1392,7 @@ fn scoped_key_import_requires_owner_readback_and_live_single_machine_access() {
                 "actions": request["actions"].as_str().unwrap().split(',').collect::<Vec<_>>(),
             },
         },
-        "secret": "boat_live_synthetic_owner_0001",
+        "secret": "boat_live_synthetic_key_0001",
     });
     let file = lab.root.path().join("owner-key.json");
     private_json(&file, &scoped);
@@ -852,15 +1403,16 @@ fn scoped_key_import_requires_owner_readback_and_live_single_machine_access() {
         file.to_str().unwrap(),
     ];
     lab.fails(&args, "did not list");
-    lab.provider_change(|p| p["keys"] = json!([scoped.clone()]));
+    lab.provider_change(|p| p["keys"] = json!([{"metadata": scoped["apiKey"]}]));
     scoped["apiKey"]["id"] = json!("12345678-9ABC-4DEF-8123-456789ABCDEF");
     private_json(&file, &scoped);
     lab.fails(&args, "single-machine scope");
-    scoped["apiKey"]["id"] = lab.provider()["keys"][0]["apiKey"]["id"].clone();
+    scoped["apiKey"]["id"] = lab.provider()["keys"][0]["metadata"]["id"].clone();
     scoped["apiKey"]["scope"]["environments"] = json!(["unrelated"]);
     private_json(&file, &scoped);
     lab.fails(&args, "single-machine scope");
-    private_json(&file, &lab.provider()["keys"][0]);
+    scoped["apiKey"] = lab.provider()["keys"][0]["metadata"].clone();
+    private_json(&file, &scoped);
     lab.provider_change(|p| p["broadImportedSecret"] = json!(true));
     lab.fails(&args, "account-level key records");
     lab.provider_change(|p| p["broadImportedSecret"] = json!(false));

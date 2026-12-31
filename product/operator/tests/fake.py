@@ -38,6 +38,50 @@ def reply(value):
     print(json.dumps(value))
 
 
+def fixture_bearer(serial):
+    return f"boat_live_synthetic_key_{serial:04}"
+
+
+def public_key_metadata(record):
+    public = {
+        field: record[field]
+        for field in (
+            "id", "name", "keyPrefix", "keyLastFour", "expired", "createdAt",
+            "expiresAt", "credentialLane", "teamId", "sandboxId",
+        )
+        if field in record
+    }
+    for section, fields in (
+        ("resources", ("total", "sandboxes", "agents")),
+        ("scope", ("sandboxes", "restriction", "environments", "actions", "expiresAt")),
+    ):
+        if section in record:
+            public[section] = {
+                field: record[section][field] for field in fields if field in record[section]
+            }
+    return public
+
+
+def key_inventory(state):
+    scenario = state.get("keyInventoryScenario", "personal")
+    if scenario not in ("personal", "empty-with-catalog", "team", "incomplete-page"):
+        die()
+    if state.get("restrictedKeyInventory"):
+        return {"apiKeys": []}
+    if scenario == "empty-with-catalog":
+        return {"apiKeys": [], "catalog": {"scopeResources": {"sandboxes": [], "environments": []}}}
+    inventory = {"apiKeys": [
+        public_key_metadata(key["metadata"])
+        for key in state["keys"]
+        if not key.get("revoked") and not key.get("hiddenFromInventory")
+    ]}
+    if scenario == "team":
+        inventory["teamId"] = "team_fixture"
+    elif scenario == "incomplete-page":
+        inventory["pageInfo"] = {"hasMore": True}
+    return inventory
+
+
 def sandbox_path(machine, remote):
     assert remote.startswith("/home/user/omb")
     return ROOT / machine / remote.removeprefix("/home/user/")
@@ -204,6 +248,11 @@ def boat():
             m for m in state["machines"]
             if not m.get("missing") and all(m["labels"][k] == v for k, v in labels.items())
         ]
+        if state.get("hideStopReadback"):
+            matches = [
+                {**m, "state": "ready", "stop": None, "snapshotAvailable": False, "stoppedAt": None}
+                if m.get("stop") else m for m in matches
+            ]
         if state.get("duplicate") and matches:
             matches.append(matches[0])
         reply({"ok": True, "sandboxes": matches})
@@ -252,12 +301,20 @@ def boat():
             machine["stoppedAt"] = None
         else:
             assert "--force" not in args
+            if state.get("denyStop"):
+                die()
+            state["stopSerial"] = state.get("stopSerial", 0) + 1
             machine["state"] = "stopped"
-            machine["stop"] = {"status": "pending" if state.get("pendingStop") else "completed"}
+            machine["stop"] = {
+                "id": f"stop_{state['stopSerial']:016x}",
+                "status": "pending" if state.get("pendingStop") else "completed",
+            }
             machine["snapshotAvailable"] = not state.get("pendingStop")
             machine["stoppedAt"] = "2026-03-01T04:30:00Z"
             machine["archiveAfter"] = None
         save(state)
+        if kind == "stop" and state.get("lostStopReply"):
+            die()
     elif kind == "network":
         machine = next(m for m in state["machines"] if m["id"] == args[2])
         if args[1] == "get":
@@ -304,11 +361,17 @@ def boat():
         action = args[1]
         log("key:" + action)
         if action == "list":
+            if state.get("failKeyInventory"):
+                die()
+            reply(key_inventory(state))
+        elif action == "usage":
             if state.get("restrictedKeyInventory"):
-                reply({"ok": True, "apiKeys": [], "catalog": {}})
-            else:
-                reply({"ok": True, "apiKeys": [k["apiKey"] for k in state["keys"] if not k.get("revoked")],
-                       "catalog": {"scopeResources": {"sandboxes": [], "environments": []}}})
+                die()
+            key = next(k for k in state["keys"] if args[2] == k["metadata"]["id"])
+            if state.get("failKeyInventoryAfterUsage"):
+                state["failKeyInventory"] = True
+                save(state)
+            reply({"ok": True, **public_key_metadata(key["metadata"])})
         elif action == "create":
             if state.get("denyKeyCreate"):
                 die()
@@ -320,27 +383,41 @@ def boat():
             assert args[args.index("--ttl") + 1] == "30d"
             created = datetime.now(timezone.utc)
             expires = (created + timedelta(days=30)).isoformat()
-            key = {"apiKey": {
+            metadata = {
                 "id": key_id, "name": name, "keyPrefix": "boat_live",
                 "keyLastFour": f"{serial:04}", "expired": False,
                 "createdAt": created.isoformat(), "expiresAt": expires,
                 "credentialLane": "scoped-v1", "teamId": None, "sandboxId": None,
+                "resources": {"total": 0, "sandboxes": 0, "agents": 0},
                 "scope": {"sandboxes": [machine], "restriction": "limited", "environments": [],
                           "actions": actions, "expiresAt": expires},
-            }, "secret": f"boat_live_synthetic_key_{serial:04}"}
-            state["keys"].append(key)
+            }
+            state["keys"].append({"metadata": metadata})
             save(state)
             if state.get("lostKeyCreateReply"):
                 die()
-            reply({"ok": True, **key})
+            reply({"ok": True, "apiKey": public_key_metadata(metadata), "secret": fixture_bearer(serial)})
         elif action == "revoke":
-            if state.get("denyKeyRevoke"):
+            key = next(k for k in state["keys"] if args[2] == k["metadata"]["id"])
+            if state.get("denyRevokeAndHideId") == args[2]:
+                key["hiddenFromInventory"] = True
+                save(state)
                 die()
-            key = next(k for k in state["keys"] if args[2] == k["apiKey"]["id"])
+            if state.get("denyKeyRevoke"):
+                if state.get("hideInventoryAfterDeniedRevoke"):
+                    state["restrictedKeyInventory"] = True
+                    save(state)
+                die()
+            if state.get("ambiguousRevokeId") == args[2]:
+                reply({})
+                return
             key["revoked"] = True
+            if state.get("failKeyInventoryAfterRevokeId") == args[2]:
+                state["failKeyInventory"] = True
             save(state)
             if state.get("lostKeyRevokeReply"):
                 die()
+            reply({"ok": True})
         else:
             die()
     elif kind == "exec":
@@ -385,19 +462,19 @@ def curl():
     elif url.hostname == "boat.dev":
         assert headers["X-Boat-Org"] == "personal"
         machine = url.path.rsplit("/", 1)[-1]
-        valid = any(
-            headers["Authorization"] == "Bearer " + key["secret"]
-            and not key.get("revoked") and not key["apiKey"].get("expired")
-            and [machine] == key["apiKey"]["scope"]["sandboxes"]
-            for key in state["keys"]
-        )
+        matching = next((
+            key for serial, key in enumerate(state["keys"], start=1)
+            if headers["Authorization"] == "Bearer " + fixture_bearer(serial)
+        ), None)
         if url.path == "/api/v1/api-keys":
             keys = state["keys"] if state.get("broadImportedSecret") else []
-            reply({"ok": True, "apiKeys": [k["apiKey"] for k in keys]})
-        elif valid:
+            reply({"ok": True, "apiKeys": [public_key_metadata(k["metadata"]) for k in keys]})
+        elif (
+            matching and not matching.get("revoked") and not matching["metadata"].get("expired")
+            and [machine] == matching["metadata"]["scope"]["sandboxes"]
+        ):
             reply({"ok": True, "sandbox": {"id": machine}})
-        elif any(headers["Authorization"] == "Bearer " + key["secret"]
-                 and key["apiKey"].get("expired") for key in state["keys"]):
+        elif matching and not matching.get("revoked") and matching["metadata"].get("expired"):
             status = 403
             reply({"error": "api_key_expired"})
         else:

@@ -246,6 +246,13 @@ enum Activation {
     Confirmed,
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum FenceKeys {
+    InventoryConfirmed,
+    Retired,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Machine {
     incarnation: String,
@@ -265,6 +272,10 @@ struct Machine {
     worker_key: WorkerKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renewal: Option<Renewal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fence_keys: Option<FenceKeys>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fence_stop: Option<boat::FenceStop>,
 }
 
 impl Machine {
@@ -285,6 +296,8 @@ impl Machine {
             transfer: None,
             worker_key: WorkerKey::Unissued,
             renewal: None,
+            fence_keys: None,
+            fence_stop: None,
         })
     }
 
@@ -384,14 +397,22 @@ impl Operator {
     }
 
     fn retired_is_fenced(&self, retired: &Fence) -> Result<()> {
+        // The committed fence carries the retirement proof. A later inventory
+        // can expose a reappearing key even when no known live witness remains.
         ensure!(
-            self.boat.worker_keys_absent(
-                &retired.id,
+            !self.boat.key_inventory(&retired.id)?.has_worker_key(
                 &key_name(&retired.incarnation),
-                self.state.version == 2
-            )?,
+                Some(&retired.key_id),
+                &[],
+            ),
             "old Worker key reappeared"
         );
+        if self.machine().phase == Phase::Fenced
+            && self.machine().id()? == retired.id
+            && let WorkerKey::Issued { key, .. } = &self.machine().worker_key
+        {
+            self.boat.verify_key_retired(&retired.id, key, true)?;
+        }
         let sandbox = self.lookup(&retired.incarnation, Some(&retired.id))?;
         let offline = match sandbox {
             Some(sandbox) => {
@@ -950,8 +971,11 @@ impl Operator {
                 matches!(self.machine().worker_key, WorkerKey::Unissued),
                 "a key was already issued or attempted; reconcile or import the owner-created response"
             );
+            // Before the first issue there is no known key to confirm inventory
+            // visibility. A visible collision blocks creating a duplicate and
+            // Boat must still authorize creation and list the exact new key.
             ensure!(
-                self.boat.key_id(&machine.id, &name)?.is_none(),
+                self.boat.key_id(&machine.id, &name, None)?.is_none(),
                 "Worker key name already exists"
             );
             self.state.machine.worker_key = WorkerKey::Issuing;
@@ -982,7 +1006,9 @@ impl Operator {
             ));
         };
         ensure!(
-            self.boat.key_id(&machine.id, &name)?.as_ref() == Some(&key.id),
+            self.boat
+                .key_id(&machine.id, &name, Some(&key.id))?
+                .is_some(),
             "Boat did not confirm the stored Worker key"
         );
         private::write(
@@ -1154,22 +1180,48 @@ impl Operator {
         if observed.as_ref().is_some_and(Sandbox::running) {
             self.boat.require_retention()?;
         }
-        self.state.machine.phase = Phase::Fencing;
-        self.save()?;
-        self.retire_candidate()?;
+        let fence_keys =
+            self.check_fencing_key_inventory(observed.as_ref().is_some_and(|sandbox| {
+                sandbox.stopped_with_receipt() || sandbox.next_fence_stop(None).is_some()
+            }))?;
+        if self.machine().renewal.is_some() {
+            self.retire_candidate(None)?;
+            self.state.machine.renewal = None;
+            self.save()?;
+        }
+        let current_name = self.machine().key_name();
         let WorkerKey::Issued { key, .. } = &self.machine().worker_key else {
-            unreachable!();
+            unreachable!()
         };
-        self.retire_key(&self.machine().key_name(), &key.id, Some(key))?;
+        if fence_keys == FenceKeys::Retired {
+            self.boat.verify_key_retired(&retired_id, key, true)?;
+        } else {
+            let inventory = self.boat.key_inventory(&retired_id)?;
+            ensure!(
+                !inventory.has_worker_key(&key_name(&incarnation), None, &[&current_name]),
+                "another Worker key remains; reconcile with the Boat owner before fencing"
+            );
+            self.retire_key(&inventory, &current_name, key, true)?;
+            self.state.machine.fence_keys = Some(FenceKeys::Retired);
+            self.save()?;
+        }
         ensure!(
-            self.boat.worker_keys_absent(
-                &retired_id,
+            !self.boat.key_inventory(&retired_id)?.has_worker_key(
                 &key_name(&incarnation),
-                self.state.version == 2
-            )?,
+                Some(&key_id),
+                &[],
+            ),
             "another Worker key remains; reconcile with the Boat owner before fencing"
         );
-        if observed.as_ref().is_some_and(Sandbox::running) {
+        if loss_reference.is_none()
+            && let Some(stop) = self
+                .lookup(&incarnation, Some(&retired_id))?
+                .and_then(|sandbox| sandbox.next_fence_stop(self.machine().fence_stop.as_ref()))
+        {
+            self.boat.require_retention()?;
+            self.state.machine.fence_keys = Some(FenceKeys::Retired);
+            self.state.machine.fence_stop = Some(stop);
+            self.save()?;
             let _ = self.boat.stop(&retired_id);
         }
         let retired = Fence {
@@ -1184,7 +1236,8 @@ impl Operator {
         )?;
         self.state.fenced.push(retired);
         self.state.machine.phase = Phase::Fenced;
-        self.state.machine.renewal = None;
+        self.state.machine.fence_keys = Some(FenceKeys::Retired);
+        self.state.machine.fence_stop = None;
         self.save()
     }
 
@@ -1243,7 +1296,9 @@ impl Operator {
                 ));
             };
             ensure!(
-                self.boat.key_id(&id, &self.machine().key_name())?.as_ref() == Some(&key.id),
+                self.boat
+                    .key_id(&id, &self.machine().key_name(), Some(&key.id))?
+                    .is_some(),
                 "replacement Worker key is unavailable"
             );
             ensure!(
@@ -1338,6 +1393,20 @@ fn run(cli: Cli) -> Result<()> {
             "unsupported operator journal version"
         );
         state.machine.validate_renewal(state.version)?;
+        ensure!(
+            state.machine.fence_keys.is_none()
+                || (matches!(state.machine.phase, Phase::Fencing | Phase::Fenced)
+                    && matches!(state.machine.worker_key, WorkerKey::Issued { .. })
+                    && (state.machine.fence_keys != Some(FenceKeys::Retired)
+                        || state.machine.renewal.is_none())),
+            "inconsistent Worker key fencing journal"
+        );
+        ensure!(
+            state.machine.fence_stop.is_none()
+                || (state.machine.phase == Phase::Fencing
+                    && state.machine.fence_keys == Some(FenceKeys::Retired)),
+            "inconsistent Worker stop journal"
+        );
         Some(state)
     } else {
         None
