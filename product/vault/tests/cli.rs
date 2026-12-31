@@ -399,10 +399,105 @@ fn capture_refuses_unsafe_inputs_and_preserves_a_good_generation_after_write_fai
 }
 
 #[test]
+fn sqlite_documents_linked_into_a_stock_box_survive_incremental_restore() {
+    let lab = Lab::new();
+    let writer = lab.writer();
+    write_message(&lab.home, &writer, 1, b"first");
+    let first = lab.receive(&run(lab.snapshot(1).arg("--quiesced")), &lab.vault);
+    let attachments = lab.home.join(".openmausbot/attachments");
+    let box_uploads = lab.home.join(".openmausbot/box-uploads/bot/thread");
+    fs::create_dir_all(&box_uploads).unwrap();
+    let uploaded_name = "00000000-0000-4000-8000-000000000001.bin";
+    let uploaded = attachments.join(uploaded_name);
+    let upload_db = Connection::open(&uploaded).unwrap();
+    upload_db
+        .execute_batch(
+            "CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('uploaded');",
+        )
+        .unwrap();
+    drop(upload_db);
+    fs::hard_link(&uploaded, box_uploads.join(uploaded_name)).unwrap();
+    let lookalike = "00000000-0000-4000-8000-000000000002.bin";
+    let fake_header = b"SQLite format 3\0ordinary upload bytes";
+    private_file(&attachments.join(lookalike), fake_header);
+    fs::hard_link(attachments.join(lookalike), box_uploads.join(lookalike)).unwrap();
+    private_file(&attachments.join("messages.db"), fake_header);
+    private_file(&attachments.join("messages.db-shm"), b"ordinary file bytes");
+    write_message(&lab.home, &writer, 2, b"second");
+
+    let second = lab.receive(
+        &run(lab
+            .snapshot(2)
+            .args(["--quiesced", "--parent-sha256", &first])),
+        &lab.vault,
+    );
+    run(&mut lab.pinned("verify", 1, &first));
+    let restored = lab.replacement.join("data");
+    run(&mut lab.restore(2, &second, &restored));
+    let restored_attachments = restored.join(".openmausbot/attachments");
+    let restored_box = restored.join(".openmausbot/box-uploads/bot/thread");
+    for name in [uploaded_name, lookalike] {
+        let canonical = restored_attachments.join(name);
+        let linked = restored_box.join(name);
+        assert_eq!(
+            fs::read(&canonical).unwrap(),
+            fs::read(attachments.join(name)).unwrap()
+        );
+        assert_eq!(
+            fs::metadata(&canonical).unwrap().ino(),
+            fs::metadata(&linked).unwrap().ino()
+        );
+    }
+    assert_eq!(
+        fs::read(restored_attachments.join("messages.db")).unwrap(),
+        fake_header
+    );
+    assert_eq!(
+        fs::read(restored_attachments.join("messages.db-shm")).unwrap(),
+        b"ordinary file bytes"
+    );
+    assert_messages(&restored, &[b"first", b"second"]);
+}
+
+#[test]
+fn a_hard_link_to_a_live_stock_database_blocks_publication() {
+    let lab = Lab::new();
+    let writer = lab.writer();
+    write_message(&lab.home, &writer, 1, b"first");
+    let first = lab.receive(&run(lab.snapshot(1).arg("--quiesced")), &lab.vault);
+    for alias in [".alias-before-openmausbot", "alias-after-openmausbot"] {
+        let alias = lab.home.join(alias);
+        fs::hard_link(lab.home.join(DB), &alias).unwrap();
+        let error = failure(
+            lab.snapshot(2)
+                .args(["--quiesced", "--parent-sha256", &first]),
+        );
+        assert!(
+            String::from_utf8_lossy(&error.stderr)
+                .contains("SQLite database has multiple hard links")
+        );
+        assert!(!lab.vault.join("2.ombv").exists());
+        fs::remove_file(alias).unwrap();
+    }
+    run(&mut lab.pinned("verify", 1, &first));
+}
+
+#[test]
 fn malformed_sqlite_with_a_real_header_fails_before_publication() {
     let lab = Lab::new();
+    drop(lab.writer());
     let mut fake = vec![0; 4096];
     fake[..16].copy_from_slice(b"SQLite format 3\0");
+    let job = lab
+        .home
+        .join(".openmausbot/.backups/jobs/00000000-0000-4000-8000-000000000003");
+    fs::create_dir_all(&job).unwrap();
+    fs::write(job.join("state.db"), &fake).unwrap();
+    let error = failure(lab.snapshot(1).arg("--quiesced"));
+    assert!(String::from_utf8_lossy(&error.stderr).contains("SQLite integrity check"));
+    assert!(!lab.vault.join("1.ombv").exists());
+    fs::remove_file(job.join("state.db")).unwrap();
+
     fs::write(lab.home.join(DB), fake).unwrap();
     let error = failure(lab.snapshot(1).arg("--quiesced"));
     assert!(String::from_utf8_lossy(&error.stderr).contains("SQLite integrity check"));
