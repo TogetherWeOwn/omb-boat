@@ -25,6 +25,22 @@ policy changed to same-origin, the same browser returned HTTP 303 on sign-in.
 Two tabs loaded the app, reused the secure cookies and stock owner session,
 read both APIs, and each received a WebSocket frame. See the [browser fix](https://github.com/TogetherWeOwn/omb-boat/pull/22).
 
+At **05:39:56.778 UTC**, the pilot received HTTP 200 on resume, but the
+Worker missed the acknowledgement count. The runner verified that it stopped
+before creating a routine. [PR #23](https://github.com/TogetherWeOwn/omb-boat/pull/23)
+fixed the count by confirming the same ready machine and live expiry on a fresh
+read and recording the confirmation once. At **05:53:49.637 UTC**, two cold
+clients recorded one confirmed resume period with HTTP 200 and opened two sessions.
+
+From **06:04:40.270 to 06:04:48.013 UTC**, the pilot completed a normal stop.
+It committed generation 4 with a **108,212-byte** incremental archive. An
+isolated restore of the external backup recovered **349 files**. The routine
+was still pending, with an alarm set for **06:14:53.817 UTC**, exactly seven
+minutes before the routine was due.
+
+[PR #24](https://github.com/TogetherWeOwn/omb-boat/pull/24) added in-place
+renewal of scoped Worker keys to the operator CLI.
+
 The [Boat pilot report](docs/boat-pilot.md) records the stock scheduler and
 fresh-machine recovery exercise. An unattended scheduled wake and recovery
 on a replacement machine still need live proof. The pilot remains on hold.

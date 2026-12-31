@@ -62,14 +62,13 @@ is a best-effort notice. The external alarm starts the machine.
 
 ## Run the checks
 
-From the repository root, route the native tests, Wasm check and Clippy
-under the current issue or pull request number. Use issue 4 until the
-change has a pull request.
+From the repository root, run the native tests, Wasm check, and Clippy
+with the committed lockfile.
 
 ```sh
-t3-route run home-native --task 4 -- cargo test --workspace --locked --manifest-path product/home/Cargo.toml
-t3-route run home-wasm --task 4 -- cargo check --locked --target wasm32-unknown-unknown --lib --manifest-path product/home/Cargo.toml
-t3-route run home-clippy --task 4 -- cargo clippy --workspace --locked --all-targets --manifest-path product/home/Cargo.toml -- -D warnings
+cargo test --workspace --locked --manifest-path product/home/Cargo.toml
+cargo check --locked --target wasm32-unknown-unknown --lib --manifest-path product/home/Cargo.toml
+cargo clippy --workspace --locked --all-targets --manifest-path product/home/Cargo.toml -- -D warnings
 ```
 
 The protocol tests use synthetic requests and replies. The signing test
