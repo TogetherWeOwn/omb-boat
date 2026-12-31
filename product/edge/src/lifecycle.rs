@@ -108,6 +108,7 @@ impl State {
             }
         }
         if io.healthy(until).await {
+            io.power(until).await?;
             self.phase = Phase::Awake;
             self.waiting_since = None;
             self.last_start = None;

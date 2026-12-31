@@ -1,4 +1,4 @@
-import { initSync, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
+import { initSync, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -102,6 +102,7 @@ export class Home {
     this.controller = new Controller()
   }
 
+  nonce() { return crypto.randomUUID().replaceAll("-","") }
   now() { return Date.now() }
   setting(name) { return this.env[name] ?? "" }
   read(key) { return this.storage.kv.get(key) }
@@ -134,6 +135,9 @@ export class Home {
       await this.alarm()
       return new Response(null, {status:204})
     }
-    return await this.controller.cycle(this,true) ? proxy(req, this.env) : waiting(req)
+    if (!await this.controller.cycle(this,true)) return waiting(req)
+    const cookie = await session(this,req.method,new URL(req.url).pathname,req.headers.get("cookie") || "",req.headers.has("upgrade"))
+    if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
+    return proxy(req, this.env)
   }
 }

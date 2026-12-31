@@ -50,6 +50,9 @@ pub fn configured(env: &Io) -> bool {
             .bytes()
             .all(|c| c.is_ascii_graphic() && !matches!(c, b';' | b','))
         && !env.setting("BOAT_API_KEY").is_empty()
+        && !env.setting("OMB_CLOUD_MACHINE_ID").is_empty()
+        && omb_home::BrowserOwner::new(&env.setting("OWNER_EMAIL")).is_ok()
+        && omb_home::Signer::new(&env.setting("OMB_CLOUD_BOOTSTRAP_SECRET")).is_ok()
 }
 
 #[derive(Deserialize)]

@@ -1,3 +1,4 @@
+import { createHash, createHmac } from "node:crypto"
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { Miniflare, convertV4MiniflareOptions, Response, WebSocketPair } from "miniflare"
@@ -8,6 +9,8 @@ const origin = "https://fixture.example.workers.dev"
 const boat = "https://fixture-8787.on.boat.dev"
 const key = Buffer.alloc(32, 1).toString("base64url")
 const bindings = {
+  OMB_CLOUD_BOOTSTRAP_SECRET:Buffer.alloc(32,4).toString("base64url"),
+  OMB_CLOUD_MACHINE_ID:"fixture-home", OWNER_EMAIL:"owner@example.invalid",
   PUBLIC_ORIGIN:origin, BOAT_ORIGIN:boat, BOAT_MACHINE_ID:"bx_23456789",
   BOAT_PORT_AUTH:"synthetic-port", BOAT_API_KEY:"synthetic-boat",
   EXPORT_KEY:Buffer.alloc(32,3).toString("base64url"), OWNER_KEY:key, RUNTIME_TOKEN:Buffer.alloc(32,2).toString("base64url"),
@@ -26,6 +29,10 @@ async function fixture(t) {
     archiveAfter:new Date(Date.now()+900000).toISOString(),
   }
   const lab = {machine, calls, capacity:limits(), health:{app:"openmausbot"}}
+  const nonces=new Set()
+  const session={id:"test",owner:bindings.OWNER_EMAIL,scopes:["admin","client"],expiresAt:Date.now()+3600000}
+  const pair="omb_pair_"+"A".repeat(43)
+  lab.session="omb_session_8799_test=omb_sess_"+"B".repeat(43)
   const persist = await mkdtemp(tmpdir()+"/edge-")
   const launch = (offset=0) => new Miniflare(convertV4MiniflareOptions({
     compatibilityDate:"2026-07-01", bindings,
@@ -63,6 +70,32 @@ async function fixture(t) {
       assert.equal(url.origin, boat)
       assert.equal(req.headers.get("x-omb-runtime"),bindings.RUNTIME_TOKEN)
       assert.match(req.headers.get("cookie"),/_port_auth=synthetic-port/)
+      if (url.pathname.startsWith("/api/cloud/")) {
+        const stamp=req.headers.get("x-omb-cloud-timestamp")
+        const nonce=req.headers.get("x-omb-cloud-nonce")
+        assert.ok(!nonces.has(nonce))
+        nonces.add(nonce)
+        const digest=createHash("sha256").update(body).digest("base64url")
+        const canonical=["v1",stamp,nonce,req.method,url.pathname+url.search,digest].join("\n")
+        const mac=createHmac("sha256",bindings.OMB_CLOUD_BOOTSTRAP_SECRET).update(canonical).digest("base64url")
+        assert.equal(req.headers.get("x-omb-cloud-signature"),"v1="+mac)
+        assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+        if (url.pathname==="/api/cloud/pairing") {
+          assert.deepEqual(JSON.parse(body),{owner:session.owner,purpose:"browser"})
+          return Response.json({purpose:"browser",credential:pair,expiresAt:Date.now()+120000})
+        }
+        const now=Date.now()+offset
+        return Response.json({v:1,at:now,bootedAt:now-600000,wokeAt:now-600000,idle:false,busy:["work"],
+          lastActivityAt:null,lastWorkAt:null,nextDueAt:null,sleeping:false,wokeBy:null,...lab.power})
+      }
+      if (url.pathname==="/api/auth/pair"){
+        assert.deepEqual(JSON.parse(body),{code:pair,browser:true,cookie:true})
+        return Response.json({session},{headers:{"set-cookie":lab.session+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600"}})
+      }
+      if (url.pathname==="/api/auth/session"){
+        assert.ok(req.headers.get("cookie").includes(lab.session))
+        return Response.json({...session,kind:"session",via:"cookie",cloudHome:true,...lab.readback})
+      }
       if (url.pathname === "/api/health") {
         if (lab.delay) await new Promise(resolve=>setTimeout(resolve,lab.delay))
         return Response.json(lab.health)
@@ -133,7 +166,7 @@ test("concurrent visits, ambiguous resume, eviction and delayed health",async t=
   const command=lab.calls.find(c=>c.path.endsWith("/commands"))
   assert.deepEqual(JSON.parse(command.body),{command:"/home/user/omb/bin/omb-runtime start",detached:true})
   lab.health={app:"openmausbot"}
-  for (const r of [await lab.visit(),await lab.visit()]) assert.equal(await r.text(),"app:/")
+  for (const r of [await lab.visit("/app"),await lab.visit("/app")]) assert.equal(await r.text(),"app:/app")
   assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
 })
 
@@ -225,4 +258,26 @@ test("read-only evidence and bounded reconciliation after an interrupted dispatc
   assert.equal(stats.resumeRequests,2)
   assert.equal(stats.resumeAccepted,1)
   assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,2)
+})
+
+test("signed browser pairing releases only a verified cookie", async t=>{
+  const lab=await fixture(t)
+  lab.machine.state="idle"
+  await lab.login()
+  lab.readback={owner:"wrong@example.invalid"}
+  const refused=await lab.visit("/",{redirect:"manual"})
+  assert.equal(refused.status,503)
+  assert.equal(refused.headers.get("set-cookie"),null)
+  lab.readback={}
+  const r=await lab.visit("/",{redirect:"manual"})
+  assert.equal(r.status,303)
+  assert.equal(r.headers.get("location"),"/")
+  assert.equal(r.headers.get("set-cookie").split(";")[0],lab.session)
+  assert.doesNotMatch(await r.text(),/omb_pair_/)
+  const owner=await lab.send("/_omb/login",{method:"POST",body:"key="+key,
+    headers:{origin,"content-type":"application/x-www-form-urlencoded"},redirect:"manual"})
+  const cookie=owner.headers.get("set-cookie").split(";")[0]+"; "+lab.session
+  const next=await lab.visit("/",{headers:{cookie}})
+  assert.equal(await next.text(),"app:/")
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/pairing")).length,2)
 })

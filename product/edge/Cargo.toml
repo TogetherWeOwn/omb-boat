@@ -10,6 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+omb-home = { path = "../home" }
 base64 = "0.22"
 hmac = "0.12"
 serde = { version = "1", features = ["derive"] }
