@@ -49,6 +49,8 @@ async function fixture(t,{metrics=false}={}) {
           constructor(ctx,env) {
             super(ctx,env)
             if (${!!lab.legacyPause})this.write("paused",${JSON.stringify(lab.legacyPause)})
+            const oldActivation=${JSON.stringify(lab.oldActivation)}
+            if (oldActivation) this.write("activation",JSON.stringify(oldActivation))
             const legacy=${JSON.stringify(lab.legacy)}
             if (legacy && !this.read("head")) {
               this.write("head",JSON.stringify(legacy))
@@ -978,6 +980,26 @@ test("a delayed replacement activation cannot clear a newer pause without its ID
   assert.equal(arms,1)
   assert.equal(lab.calls.length,calls)
   assert.deepEqual(await lab.status(),{...paused,paused:false,boatMachineId:replacement,lastActivation:lab.activationReceipt()})
+})
+
+test("legacy activation receipts keep status available without authorizing a retry",async t=>{
+  const lab=await maintenance(t)
+  await lab.replace()
+  assert.equal((await lab.activate()).status,200)
+  const before=await lab.status()
+  assert.deepEqual(before.lastActivation,lab.activationReceipt())
+  for (const pauseId of [undefined,null]) {
+    lab.oldActivation={...lab.activationReceipt(),bytes:null,pauseId}
+    await lab.restart()
+    assert.deepEqual(await lab.status(),{...before,lastActivation:null})
+    assert.notEqual((await lab.activate({pauseId})).status,200)
+    assert.notEqual((await lab.activate()).status,200)
+    assert.equal((await lab.admin("export/head")).status,200)
+  }
+  lab.oldActivation=undefined
+  await lab.beginPause()
+  assert.equal((await lab.activate()).status,200)
+  assert.deepEqual((await lab.status()).lastActivation,lab.activationReceipt())
 })
 
 test("legacy pause markers require a fresh pause before replacement activation",async t=>{

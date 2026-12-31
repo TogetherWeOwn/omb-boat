@@ -329,12 +329,12 @@ async fn reconcile(io: &Io, visit: bool) -> Result<bool> {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Activation {
+struct Activation<PauseId = String> {
     generation: u64,
     sha256: String,
     boat_machine_id: String,
     bytes: Option<usize>,
-    pause_id: String,
+    pause_id: PauseId,
 }
 
 impl Activation {
@@ -474,10 +474,15 @@ impl Controller {
             _ => return Err(JsValue::NULL),
         };
         let last_activation = if !paused && machine == configured && head.is_some() {
+            // Pre-pause-ID receipts cannot confirm a retry. Only the stored
+            // form may omit the ID. New activation requests still require it.
             io.read("activation")?
-                .map(|s| serde_json::from_str::<Activation>(&s).map_err(|_| JsValue::NULL))
+                .map(|s| {
+                    serde_json::from_str::<Activation<Option<String>>>(&s)
+                        .map_err(|_| JsValue::NULL)
+                })
                 .transpose()?
-                .filter(|a| a.boat_machine_id == machine)
+                .filter(|a| a.boat_machine_id == machine && a.pause_id.is_some())
                 .map(|a| {
                     json!({
                         "generation":a.generation, "sha256":a.sha256,
