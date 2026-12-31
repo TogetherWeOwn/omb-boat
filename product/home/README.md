@@ -72,8 +72,9 @@ t3-route run home-wasm --task 4 -- cargo check --locked --target wasm32-unknown-
 t3-route run home-clippy --task 4 -- cargo clippy --workspace --locked --all-targets --manifest-path product/home/Cargo.toml -- -D warnings
 ```
 
-The protocol tests use synthetic requests and replies. The fixed signing
-vectors were calculated independently from the pinned canonical format.
+The protocol tests use synthetic requests and replies. The signing test
+verifies each signature against the pinned canonical format using an
+independently calculated body hash and a fresh OS-generated nonce.
 Run the [source-only probe](../../docs/compatibility.md#reproduce-the-source-check)
 against the public pin to check the cited ranges as data.
 
