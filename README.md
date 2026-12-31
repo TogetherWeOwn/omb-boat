@@ -9,18 +9,26 @@ Use disposable data for the pilot.
 ## Integrated pilot status
 
 The Rust [Worker](product/edge/README.md), [Home adapter](product/home/README.md),
-[private runtime](product/runtime/README.md), and [backup and restore tools](product/vault/README.md)
+[private runtime](product/runtime/README.md), [backup and restore tools](product/vault/README.md),
+[operator CLI](product/operator/README.md), and [acceptance suite](product/acceptance/README.md)
 are on main.
 
 On December 31, 2026, the pilot completed a normal stop at **05:08:52 UTC**.
 The generation 1 export verified in external storage, and an isolated restore
 recovered **345 files**. A cold visit received HTTP 202 at **05:19:01.980 UTC**.
-Two sessions opened before the pilot verified that a write for one stock
-starter routine was rejected before it could change Home.
+Two sessions opened. The earlier exercise detected the starter before
+attempting any routine write.
 
-An unattended scheduled wake and recovery on a replacement machine still need
-live proof. The pilot remains on hold. Follow the
-[release verification and private handoff](docs/t3-handoff.md#release-and-prove-it).
+An isolated Chrome session submitted the owner form with an opaque origin
+under the page's referrer policy and received HTTP 403. With the owner form
+policy changed to same-origin, the same browser returned HTTP 303 on sign-in.
+Two tabs loaded the app, reused the secure cookies and stock owner session,
+read both APIs, and each received a WebSocket frame. See the [browser fix](https://github.com/TogetherWeOwn/omb-boat/pull/22).
+
+The [Boat pilot report](docs/boat-pilot.md) records the stock scheduler and
+fresh-machine recovery exercise. An unattended scheduled wake and recovery
+on a replacement machine still need live proof. The pilot remains on hold.
+Follow the [release verification and private handoff](docs/t3-handoff.md#release-and-prove-it).
 
 ## Language
 
