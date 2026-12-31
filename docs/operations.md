@@ -264,12 +264,17 @@ transparency logs. Keep its value out of Git and public release evidence.
    HTTPS origin without a trailing slash. The synthetic example
    `https://bookmark.example.com` shows the format. Use the protected
    file procedure below for this deployment and later renewals.
-3. After DNS and TLS are active, open the custom bookmark directly.
-   Enter the same owner key to start a separate host-bound session.
-   Check login, page loads, writes, WebSocket traffic and redirects on
-   the custom host. Check the existing workers.dev session and run
-   operator status on workers.dev. Requests for operator routes on the
-   custom hostname must return HTTP 403. Record results privately.
+3. After DNS and TLS are active, verify anonymous access on the custom
+   host. The owner form should load and app routes should return HTTP
+   403. Open the custom bookmark directly and submit the real owner
+   form to start a separate host-bound session. Check redirects, page
+   loads and read-only APIs on the custom host. Check the existing
+   workers.dev session and run operator status on workers.dev. An
+   authenticated request to the operator status route on the custom
+   hostname must return HTTP 403. Record results privately.
+
+Use disposable data for app write checks and full browser drills,
+including WebSocket traffic.
 
 [Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
 
