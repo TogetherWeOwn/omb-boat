@@ -1,12 +1,15 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
 use omb_home::{
     BrowserOwner, Error, IdleMinutes, Request, Signer, Signing, SleepDecision, browser_session,
     parse_browser_pairing, parse_browser_redemption, parse_browser_session, parse_power,
     parse_readiness, parse_sleep, readiness, redeem_browser,
 };
 use serde_json::{Value, json};
+use sha2::Sha256;
 
-const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const NONCE: &str = "integration_nonce_1234";
 const OWNER: &str = "owner@example.test";
 const CREDENTIAL: &str = "omb_pair_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const COOKIE: &str = "omb_session_8799_test=omb_sess_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -20,8 +23,14 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
         .find_map(|(key, value)| (*key == name).then_some(value.as_str()))
 }
 
-fn signing() -> Signing<'static> {
-    Signing::new(NOW / 1000, NONCE).unwrap()
+fn random_base64url<const N: usize>() -> String {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).unwrap();
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn signing(nonce: &str) -> Signing<'_> {
+    Signing::new(NOW / 1000, nonce).unwrap()
 }
 
 fn json_bytes(value: Value) -> Vec<u8> {
@@ -30,50 +39,75 @@ fn json_bytes(value: Value) -> Vec<u8> {
 
 #[test]
 fn signs_documented_method_target_and_exact_body() {
-    let signer = Signer::new(KEY).unwrap();
+    let key = random_base64url::<32>();
+    let signer = Signer::new(&key).unwrap();
     let idle = IdleMinutes::new(1).unwrap();
     let owner = BrowserOwner::new(OWNER).unwrap();
+    let power_nonce = random_base64url::<18>();
+    let sleep_nonce = random_base64url::<18>();
+    let pairing_nonce = random_base64url::<18>();
     let cases = [
         (
-            signer.power(Some(idle), signing()),
+            signer.power(Some(idle), signing(&power_nonce)),
+            power_nonce,
             "GET",
             "/api/cloud/power?idleMinutes=1",
             "",
-            "v1=iQ2cCMeEkt9Opg2EkNU5c_T90O3yevZaTWNyhanDGQw",
+            "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
         ),
         (
-            signer.sleep(Some(idle), signing()),
+            signer.sleep(Some(idle), signing(&sleep_nonce)),
+            sleep_nonce,
             "POST",
             "/api/cloud/power/sleep",
             r#"{"idleMinutes":1}"#,
-            "v1=0vQWn44piq_qNo_b4u9WHEWLXl-QKnAYmGcM7tZM_E4",
+            "-HeUQ16CpqAJiT1PhAL2qrj2Pa-slDPzPvON4BHKTP0",
         ),
         (
-            signer.browser_pairing(&owner, signing()),
+            signer.browser_pairing(&owner, signing(&pairing_nonce)),
+            pairing_nonce,
             "POST",
             "/api/cloud/pairing",
             r#"{"owner":"owner@example.test","purpose":"browser"}"#,
-            "v1=-QBsm7B-x3gA-lCAcB01VSsQFXlo9jWsngQfpShRnZA",
+            "wtb--mrho03sgrQ1kPkbJ3k9-WM--m1lhy6GiziqCII",
         ),
     ];
-    for (request, method, target, body, signature) in cases {
+    for (request, nonce, method, target, body, body_hash) in cases {
         assert_eq!(request.method(), method);
         assert_eq!(request.target(), target);
         assert_eq!(request.body(), body.as_bytes());
-        assert_eq!(header(&request, "x-omb-cloud-signature"), Some(signature));
+        let canonical = format!("v1\n1790000000\n{nonce}\n{method}\n{target}\n{body_hash}");
+        let raw_signature = header(&request, "x-omb-cloud-signature")
+            .unwrap()
+            .strip_prefix("v1=")
+            .unwrap();
+        let signature = URL_SAFE_NO_PAD.decode(raw_signature).unwrap();
+        let mut verifier = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        verifier.update(canonical.as_bytes());
+        verifier.verify_slice(&signature).unwrap();
         assert_eq!(
             header(&request, "x-omb-cloud-timestamp"),
             Some("1790000000")
         );
-        assert_eq!(header(&request, "x-omb-cloud-nonce"), Some(NONCE));
+        assert_eq!(header(&request, "x-omb-cloud-nonce"), Some(nonce.as_str()));
         assert_eq!(
             header(&request, "content-type"),
             (method == "POST").then_some("application/json")
         );
     }
 
-    assert_eq!(signer.power(None, signing()).target(), "/api/cloud/power");
-    assert_eq!(signer.sleep(None, signing()).body(), b"{}");
+    assert_eq!(
+        signer
+            .power(None, signing(&random_base64url::<18>()))
+            .target(),
+        "/api/cloud/power"
+    );
+    assert_eq!(
+        signer
+            .sleep(None, signing(&random_base64url::<18>()))
+            .body(),
+        b"{}"
+    );
 }
 
 #[test]
@@ -83,11 +117,11 @@ fn rejects_inputs_outside_the_upstream_contract() {
         Some(Error::InvalidBootstrapSecret)
     );
     assert_eq!(
-        Signing::new(1, "wrong/header\r\nvalue").err(),
+        Signing::new(1, &format!("{}\r\n", random_base64url::<18>())).err(),
         Some(Error::InvalidNonce)
     );
     assert_eq!(
-        Signing::new(1_000_000_000_000, NONCE).err(),
+        Signing::new(1_000_000_000_000, &random_base64url::<18>()).err(),
         Some(Error::InvalidTimestamp)
     );
     assert_eq!(IdleMinutes::new(0).err(), Some(Error::InvalidIdleMinutes));
