@@ -124,6 +124,7 @@ async function fixture(t,{metrics=false}={}) {
         }
         if (url.pathname === base+"/resume") {
           assert.deepEqual(JSON.parse(body),{ttlSeconds:900})
+          lab.onResume?.()
           return new Response(lab.resumeBody ?? null,{status:lab.resumeStatus || 202})
         }
         if (url.pathname === base+"/stop") {
@@ -420,6 +421,51 @@ test("a resume keeps its HTTP status even when the unused body exceeds the contr
     assert.equal(report.resumeAccepted,status===202 ? 1 : 0)
     assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
   }
+})
+
+test("a quick 200 resume needs a fresh matching ready machine before it counts",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.resumeStatus=200
+  lab.onResume=()=>Object.assign(lab.machine,{state:"idle",stoppedAt:null})
+  const first=await lab.visit()
+  assert.equal(first.status,503)
+  const accepted=await lab.status()
+  assert.equal(accepted.lastResumeHttpStatus,200)
+  assert.equal(accepted.resumeRequests,1)
+  assert.equal(accepted.resumeAccepted,1)
+  await lab.restart()
+  const visits=await Promise.all([lab.visit("/app"),lab.visit("/app")])
+  for (const visit of visits) assert.equal(await visit.text(),"app:/app")
+  assert.equal((await lab.status()).resumeAccepted,1)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+})
+
+test("a 200 with no transition, wrong owner or stale TTL stays unconfirmed across restarts",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.resumeStatus=200
+  await lab.visit()
+  assert.equal((await lab.status()).resumeAccepted,0)
+  await lab.restart()
+  Object.assign(lab.machine,{state:"running",stoppedAt:null,access:"guest"})
+  await lab.visit()
+  assert.equal((await lab.status()).resumeAccepted,0)
+  Object.assign(lab.machine,{state:"init",access:"owner"})
+  await lab.visit()
+  assert.equal((await lab.status()).resumeAccepted,0)
+  Object.assign(lab.machine,{state:"ready",archiveAfter:new Date(Date.now()-1000).toISOString()})
+  lab.capacity.keepGoing.enabled=true
+  await lab.visit()
+  assert.equal((await lab.status()).resumeAccepted,0)
+  lab.capacity=limits()
+  lab.machine.archiveAfter=new Date(Date.now()+900000).toISOString()
+  lab.health={app:"openmausbot",ok:false}
+  await lab.visit()
+  await lab.restart()
+  await lab.visit()
+  assert.equal((await lab.status()).resumeAccepted,1)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
 })
 
 test("read-only evidence and bounded reconciliation after an interrupted dispatch",async t=>{
