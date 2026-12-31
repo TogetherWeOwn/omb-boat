@@ -27,6 +27,66 @@ fetch, WebSocket upgrades, streaming bodies, timers, secrets, SQLite-backed
 Durable Object storage and alarms. Rust owns the session signature,
 admission checks, Boat requests and lifecycle.
 
+## Pair an Android phone
+
+Use the custom HTTPS bookmark for both devices. The phone needs an
+internet connection. It can use the same address on or off a VPN.
+The operator address on workers.dev remains browser-only.
+
+1. Sign in to the bookmark in a browser on a second screen. In that tab,
+   replace the path with `/_omb/android`. Select **Create Android QR**.
+   The signed-in page asks Home for a two-minute invitation. Rust renders
+   the stock `openmausbot://pair` link as an inline QR without an external
+   image service. Opening the page alone issues nothing and cannot wake Boat.
+2. Scan the QR inside the Android app. Some Android scanners require this
+   format. Home's standard Devices panel can display an HTTPS link instead.
+   If the app has address and code fields, enter the HTTPS bookmark and
+   the 12-character code from the same invitation. Keep the invitation,
+   device token and owner key private. Never enter the browser owner key as
+   a pairing code. Personal Cloud Home grants owner access, so pair only
+   devices you control.
+3. Check that the phone appears in Devices. Read a conversation on the
+   phone, switch networks and reopen the same Home. If it is sleeping,
+   allow time for Boat to resume and retry the read. The browser bookmark
+   can also wake it. Revoke a lost phone in Devices.
+
+Home still creates and redeems the single-use invitation. The Worker
+observes only successful owner invitation responses on the custom origin.
+It accepts native JSON at `/api/pair` or `/api/auth/pair` without cookies
+or an Origin header. It checks the code or QR credential against the
+open invitations **before** asking Boat to wake. Home must still accept
+the exchange. A matching retry ID can repeat the same exchange for up to
+one minute, subject to Home's own retry window. A phone cannot request a
+browser cookie there. Its stock session bearer is passed to the Home API.
+Home checks the credential and permissions on each request. The browser
+sign-in, maintenance endpoints and signed Cloud requests remain separate.
+
+The public health probe names the app without contacting Boat. While an
+invitation or phone session is valid, a saved connection can check Home's
+identity using the cached public environment ID, version and basic
+capabilities. Neither probe wakes the machine. The descriptor omits the
+server name and operating system.
+Anonymous app data, browser sessions and unrecognized device tokens remain
+blocked. A stream ticket is short-lived and usable only once for events.
+The object keeps keyed fingerprints, IDs and deadlines in a bounded record.
+It retains up to 16 invitation pairs, 32 phone sessions and 64 stream
+tickets. Replacing the machine, changing the custom host or owner key, or
+reaching the 30-day phone admission limit requires a fresh pairing.
+
+If a code fails, confirm that both devices use the exact custom origin and
+create a new invitation. Signing in again at the bookmark and entering
+the Android path in the same tab resolves a missing owner cookie. A
+cross-site link may be rejected. Invitations issued before the upgrade
+need replacing. For **Settings → Devices → Phones and tablets → Add a
+phone**, keep that panel open while pairing. Closing it can cancel the
+code. The separate Android page's invitation expires after two minutes
+even when you leave it open. A generic browser
+login prompt on the root is expected. Check the app's version and the
+HTTPS address before changing any network settings. To roll back, restore
+the prior Worker code with the same bindings and namespace. This disables
+phone access through the bookmark. Revoke any phone that should no longer
+have access in Home before re-enabling the feature.
+
 ## Bindings
 
 Use one Worker and one SQLite Durable Object named `home` in the `HOME`

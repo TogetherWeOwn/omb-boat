@@ -27,8 +27,9 @@ verified backup chain.
 
 - Use the stock OpenMausBot source and immutable image digest pinned by the
   reviewed Home adapter and runtime. Record both for the candidate.
-  The compatibility scope is personal browser access and native Home power
-  and routine behavior. Treat managed desktop pairing, team Homes, model
+  The compatibility scope includes personal browser access, [phone pairing
+  on the custom bookmark](../product/edge/README.md#pair-an-android-phone)
+  and native Home power and routine behavior. Treat managed desktop pairing, team Homes, model
   access, credits, Connected Apps, and other vendor services as separate
   features with their own dependencies and terms. The stock image can
   contact upstream services. The pilot used synthetic data without model

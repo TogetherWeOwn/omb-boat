@@ -1,4 +1,6 @@
-import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
+import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
+  android_page, android_style_hash,
+  phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -37,20 +39,26 @@ async function bounded(body, max) {
 
 const settings = env => ({ setting:name=>env[name] ?? "", now:()=>Date.now() })
 const home = env => env.HOME.getByName("home")
+function classify(req,env,url) {
+  const h=req.headers
+  return ingress(settings(env),JSON.stringify({
+    site:url.origin, path:decodeURIComponent(url.pathname), query:!!url.search,
+    token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
+    cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
+    content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
+    authorization:h.get("authorization") || "",
+  }))
+}
 export default {
   async fetch(req, env) {
     try {
       const url = new URL(req.url)
       if (!req.url.startsWith(url.origin + "/")) return denied()
-      const h = req.headers
-      const route = ingress(settings(env),JSON.stringify({
-        site:url.origin, path:decodeURIComponent(url.pathname), query:!!url.search,
-        token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
-        cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
-        content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
-        authorization:h.get("authorization") || "",
-      }))
+      const route = classify(req,env,url)
       if (route === Route.Deny) return denied()
+      if (route === Route.Android) return await android(req,env,url.origin)
+      // The public phone reachability probe identifies the service only.
+      if (route === Route.Identity) return Response.json({app:"openmausbot"},{headers:{"cache-control":"no-store"}})
       if (route === Route.Status) return await home(env).fetch("https://status.invalid/")
       if (route === Route.Export) return await home(env).fetch("https://export.invalid/"+url.pathname.split("/").at(-1))
       if (route === Route.Pause) return await home(env).fetch("https://pause.invalid/")
@@ -73,18 +81,42 @@ export default {
   },
 }
 
-async function proxy(req, env) {
+async function android(req,env,site) {
+  let offer
+  if (req.method==="POST") {
+    try { if (utf8(await bounded(req.body,32))!=="create=1") return denied() }
+    catch { return denied() }
+    // Use the ordinary authenticated Home offer path. Only this fixed
+    // request can be sent by the form. Home checks the admin session.
+    const reply=await home(env).fetch(new Request(site+"/api/auth/pairing",{
+      method:"POST",headers:{origin:site,cookie:req.headers.get("cookie"),"content-type":"application/json"},
+      body:JSON.stringify({scopes:["admin","client"],ttlMs:120000,label:"Android"}),
+    }))
+    if (!reply.ok) return page(reply.status===503 ? 503 : 403,
+      'Open <a href="/">Home</a> and sign in as the owner, then return to create a QR.')
+    offer=utf8(await bounded(reply.body,65536))
+  }
+  const body=android_page(site,offer)
+  if (!body) return unavailable()
+  return new Response(body,{headers:{
+    "content-type":"text/html;charset=UTF-8","cache-control":"private, no-store, no-transform",
+    "referrer-policy":"same-origin","x-content-type-options":"nosniff","x-robots-tag":"noindex, nofollow",
+    "content-security-policy":"default-src 'none'; style-src 'sha256-"+android_style_hash()+"'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  }})
+}
+
+async function proxy(req, env, native = false, signal) {
   const url = new URL(req.url)
   const headers = new Headers(req.headers)
   for (const key of [...headers.keys()]) {
-    if (!forward_header(key)) headers.delete(key)
+    if (!forward_header(key) || (native && key.startsWith("x-openmausbot-"))) headers.delete(key)
   }
   const cookies = (headers.get("cookie") || "").split(";").filter(v => !private_cookie(v))
   headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
   headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
   if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
   const response = await fetch(env.BOAT_ORIGIN + url.pathname + url.search, {
-    method:req.method, body:req.body, headers, redirect:"manual", cache:"no-store",
+    method:req.method, body:req.body, headers, redirect:"manual", cache:"no-store", signal,
   })
   const out = new Headers(response.headers)
   const location = out.get("location")
@@ -101,11 +133,75 @@ async function proxy(req, env) {
     out.set("location", url.origin + target.pathname + target.search + target.hash)
   }
   out.delete("set-cookie")
-  for (const value of response.headers.getAll("set-cookie")) {
+  if (!native) for (const value of response.headers.getAll("set-cookie")) {
     if (!private_cookie(value)) out.append("set-cookie", value)
   }
   out.set("cache-control", "no-store, no-transform")
   return new Response(response.body, {status:response.status, headers:out, webSocket:response.webSocket})
+}
+
+const invalidPair = () => Response.json({code:"pairing_code_wrong",error:"Open a fresh invitation in Home settings."},
+  {status:401,headers:{"cache-control":"no-store"}})
+const utf8 = body => new TextDecoder("utf-8",{fatal:true}).decode(body)
+
+// Read only small JSON replies involved in admission. Leave all other
+// responses, including the live event stream, on the streaming path.
+async function visit(io, req) {
+  const url = new URL(req.url)
+  const path = url.pathname
+  const route = classify(req,io.env,url)
+  const pairing = route === Route.Pair
+  const device = route === Route.Device
+  const auth = req.headers.get("authorization") || ""
+  if (route===Route.Discovery) {
+    const body=phone_discovery(io)
+    return body ? Response.json(JSON.parse(body),{headers:{"cache-control":"no-store"}}) : denied()
+  }
+  let payload
+  if (pairing) {
+    if (req.headers.has("content-encoding")) return denied()
+    try { payload = utf8(await bounded(req.body,8192)) } catch { return denied() }
+    if (!phone_pair(io,path,payload)) return invalidPair()
+    const headers=new Headers({"content-type":"application/json"})
+    const agent=req.headers.get("user-agent")
+    if (agent) headers.set("user-agent",agent)
+    req = new Request(req.url,{method:"POST",body:payload,headers})
+  } else if (device) {
+    const tickets = url.searchParams.getAll("ticket")
+    if (tickets.length && (tickets.length!==1 || path!=="/api/events" || req.method!=="GET")) return denied()
+    if (!phone_device(io,auth,tickets[0])) return denied()
+  } else if (route !== Route.Visit) return denied()
+  if (!await io.controller.cycle(io,true)) return waiting(req)
+  if (!device && !pairing) {
+    const cookie = await session(io,req.method,path,req.headers.get("cookie") || "",req.headers.has("upgrade"))
+    if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
+  }
+  const response = await proxy(req,io.env,device || pairing)
+  if (req.method==="DELETE" && (response.ok || response.status===404) && /^\/api\/auth\/(pairing|sessions)\/[\w-]+$/.test(path)) {
+    phone_revoke(io,path,"")
+  }
+  if (device && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
+      (path==="/api/auth/session" && response.status===401))) phone_revoke(io,path,auth)
+  if (!response.ok || req.method!=="POST") return response
+  const offering = route===Route.Visit && url.origin===io.env.BOOKMARK_ORIGIN && path==="/api/auth/pairing"
+  const ticket = device && path==="/api/auth/stream-ticket"
+  if (!pairing && !offering && !ticket) return response
+  const bytes = await bounded(response.body,65536)
+  const reply = utf8(bytes)
+  if (offering) {
+    // Never wake or query Boat for anonymous discovery. Snapshot the public
+    // metadata without any owner headers when an owner opens an invitation.
+    let descriptor=""
+    try {
+      const request=new Request(url.origin+"/.well-known/openmausbot/environment")
+      const info=await proxy(request,io.env,true,AbortSignal.timeout(3000))
+      if (info.ok) descriptor=utf8(await bounded(info.body,16384))
+    } catch { /* Older Homes can pair without discovery. */ }
+    phone_offer(io,reply,descriptor)
+  }
+  if (pairing && !phone_pair(io,path,payload,reply)) return invalidPair()
+  if (ticket) phone_ticket(io,auth,reply)
+  return Response.json(JSON.parse(reply),{status:response.status,headers:{"cache-control":"no-store"}})
 }
 
 export class Home {
@@ -116,6 +212,13 @@ export class Home {
   }
 
   nonce() { return crypto.randomUUID().replaceAll("-","") }
+  pairing_link(value) {
+    // Parse the stock invite locally. Never fetch the URL.
+    const url=URL.parse(value)
+    if (!url || !["https:","openmausbot:"].includes(url.protocol)) return
+    return url.searchParams.get("token") ?? url.searchParams.get("code") ??
+      new URLSearchParams(url.hash.slice(1)).get("code")
+  }
   now() { return Date.now() }
   setting(name) { return this.env[name] ?? "" }
   read(key) { return this.storage.kv.get(key) }
@@ -227,9 +330,6 @@ export class Home {
       await this.alarm()
       return new Response(null, {status:204})
     }
-    if (!await this.controller.cycle(this,true)) return waiting(req)
-    const cookie = await session(this,req.method,new URL(req.url).pathname,req.headers.get("cookie") || "",req.headers.has("upgrade"))
-    if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
-    return proxy(req, this.env)
+    return visit(this,req)
   }
 }

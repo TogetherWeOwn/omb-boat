@@ -9,6 +9,11 @@ pub enum Route {
     Prompt,
     Login,
     Visit,
+    Android,
+    Identity,
+    Discovery,
+    Pair,
+    Device,
     Status,
     Export,
     Pause,
@@ -130,6 +135,56 @@ impl Request {
                 _ => Route::Deny,
             };
         }
+        // Native clients never need a browser sign-in or an operator grant.
+        // These are candidates only. The object checks the invitation or
+        // device against its private registry before it records a visit.
+        if !primary && self.origin.is_none() && self.cookies.is_empty() && !self.upgrade {
+            if self.method == "GET"
+                && !self.query
+                && self.path == "/.well-known/openmausbot/environment"
+            {
+                if self.authorization.is_empty() {
+                    return Route::Discovery;
+                }
+                if crate::phone::bearer(&self.authorization).is_some() {
+                    return Route::Device;
+                }
+            }
+            if self.authorization.is_empty() && !self.query {
+                if self.method == "GET" && self.path == "/api/health" {
+                    return Route::Identity;
+                }
+                if self.method == "POST"
+                    && matches!(self.path.as_str(), "/api/pair" | "/api/auth/pair")
+                    && self
+                        .content_type
+                        .split(';')
+                        .next()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+                {
+                    return Route::Pair;
+                }
+            }
+            if self.path.starts_with("/api/")
+                && !path.contains(['%', '\\'])
+                && !path.contains("//")
+                && !path.split('/').any(|p| matches!(p, "." | ".."))
+                && !path.starts_with("/api/cloud")
+                && !path.starts_with("/api/pair")
+                && !path.starts_with("/api/auth/pair")
+                && matches!(
+                    self.method.as_str(),
+                    "GET" | "HEAD" | "POST" | "PATCH" | "PUT" | "DELETE"
+                )
+                && (crate::phone::bearer(&self.authorization).is_some()
+                    || (self.path == "/api/events"
+                        && self.method == "GET"
+                        && self.authorization.is_empty()
+                        && self.query))
+            {
+                return Route::Device;
+            }
+        }
         let read = matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS") && !self.upgrade;
         if self
             .origin
@@ -145,6 +200,19 @@ impl Request {
             && self.content_type.split(';').next() == Some("application/x-www-form-urlencoded")
         {
             return Route::Login;
+        }
+        if !primary
+            && self.path == "/_omb/android"
+            && !self.query
+            && !self.upgrade
+            && self.authorization.is_empty()
+            && (self.method == "GET"
+                || (self.method == "POST"
+                    && self.content_type.split(';').next()
+                        == Some("application/x-www-form-urlencoded")))
+            && auth::authorize(owner, &self.site, &self.cookies, now)
+        {
+            return Route::Android;
         }
         if path.contains(['%', '\\'])
             || path.contains("//")
