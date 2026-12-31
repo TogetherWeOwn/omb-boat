@@ -146,7 +146,10 @@ async fn serve_until(
     let lock = private_open(&config.paths.state_dir.join("runtime.lock"), false)?;
     match lock.try_lock() {
         Ok(()) => (),
-        Err(std::fs::TryLockError::WouldBlock) => return ready(listen),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Container::check_existing(&config.paths, docker, deadline).await?;
+            return ready(listen);
+        }
         Err(error) => return Err(error).context("could not take supervisor lock"),
     }
     let listener = TcpListener::bind(listen)

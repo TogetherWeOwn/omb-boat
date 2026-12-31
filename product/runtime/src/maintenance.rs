@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
@@ -239,14 +239,24 @@ impl Maintenance {
     }
 
     pub fn admit(&self) -> Result<OwnedRwLockReadGuard<()>, Refusal> {
+        self.container.current_files().map_err(|_| UNAVAILABLE)?;
         self.gate.clone().try_read_owned().map_err(|_| UNAVAILABLE)
     }
 
     pub fn negotiate(&self) -> Result<OwnedRwLockWriteGuard<()>, Refusal> {
+        self.container.current_files().map_err(|_| UNAVAILABLE)?;
         self.gate.clone().try_write_owned().map_err(|_| CONFLICT)
     }
 
-    pub async fn consent(&self, gate: OwnedRwLockWriteGuard<()>, finish_by: Deadline) {
+    pub async fn consent(
+        &self,
+        gate: OwnedRwLockWriteGuard<()>,
+        finish_by: Deadline,
+    ) -> Result<(), Refusal> {
+        self.container
+            .sleep_ready()
+            .await
+            .map_err(|_| UNAVAILABLE)?;
         *self.held.lock().await = Some(Held {
             _gate: gate,
             stage: Stage::Consented(Consent {
@@ -254,6 +264,7 @@ impl Maintenance {
                 finish_by,
             }),
         });
+        Ok(())
     }
 
     pub async fn prepare(&self, request: Prepare) -> Result<Receipt, Refusal> {
@@ -280,6 +291,7 @@ impl Maintenance {
                     && !lease.cancel.is_cancelled()
                     && self.container.paused().await.ok().as_ref() == Some(&artifact.stamp)
                     && !lease.expires.expired()
+                    && !lease.cancel.is_cancelled()
                 {
                     return Ok(artifact.receipt.clone());
                 }
@@ -312,7 +324,10 @@ impl Maintenance {
         {
             let receipt = artifact.receipt.clone();
             lease.journal.artifact = Some(artifact);
-            if lease.journal.save(&self.config.paths.state_dir).is_ok() && !expires.expired() {
+            if lease.journal.save(&self.config.paths.state_dir).is_ok()
+                && !expires.expired()
+                && !cancel.is_cancelled()
+            {
                 return Ok(receipt);
             }
         }
@@ -342,7 +357,15 @@ impl Maintenance {
             !deadline.expired() && !cancel.is_cancelled(),
             "lease ended before pause"
         );
-        let stamp = self.container.pause().await?;
+        // Only interrupt the read-only preflight. Once Docker receives pause,
+        // reconcile its result before attempting to thaw.
+        let before = tokio::select! {
+            biased;
+            () = deadline.wait() => bail!("lease expired before pause"),
+            () = cancel.cancelled() => bail!("lease cancelled before pause"),
+            stamp = self.container.before_pause() => stamp?,
+        };
+        let stamp = self.container.pause(before).await?;
         ensure!(
             !deadline.expired() && !cancel.is_cancelled(),
             "lease ended during pause"
@@ -441,7 +464,7 @@ impl Maintenance {
             .join(&lease.journal.request.lease)
             .join(format!("{}.ombv", lease.journal.request.generation));
         let file = tokio::fs::File::open(path).await.map_err(|_| UNAVAILABLE)?;
-        if lease.expires.expired() {
+        if lease.expires.expired() || lease.cancel.is_cancelled() {
             return Err(CONFLICT);
         }
         Ok(Download {

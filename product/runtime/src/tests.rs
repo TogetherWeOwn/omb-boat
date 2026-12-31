@@ -775,3 +775,298 @@ async fn docker_deadline_releases_startup_without_announcing_ready() {
     assert_eq!(runtime.health().await, StatusCode::OK);
     assert_eq!(fixture.trace("docker-actions"), "start\n");
 }
+
+const HOST_MOUNTS: &str = "10 1 0:55 / /srv/omb-files rw - fuse.rclone omb-boat-files rw\n11 1 7:1 / /var/cache/ombfiles rw - ext4 /dev/loop1 rw";
+
+impl Fixture {
+    fn configure_files(&self, value: Value) {
+        let root = self.temp.path();
+        let mut settings: Value = serde_json::from_str(&self.trace("runtime.json")).unwrap();
+        settings["filesMount"] = value;
+        write(root, "runtime.json", &settings.to_string(), 0o600);
+    }
+
+    async fn files() -> Self {
+        let fixture = Self::new().await;
+        fixture.configure_files(json!(true));
+        let root = fixture.temp.path();
+        write(root, "files-enabled", "", 0o600);
+        write(root, "mountinfo", HOST_MOUNTS, 0o600);
+        write(
+            root,
+            "sudo",
+            include_str!("../tests/fixtures/files.py"),
+            0o700,
+        );
+        fixture
+    }
+
+    async fn refuse_start(&self) {
+        let root = self.temp.path();
+        let result = crate::serve_until(
+            Config::load(&root.join("runtime.json")).unwrap(),
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            self.home,
+            &root.join("docker"),
+            tokio::time::Instant::now() + Duration::from_millis(850),
+            |_| panic!("unexpected readiness"),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+}
+
+#[tokio::test]
+async fn files_require_explicit_boolean_and_default_rejects_an_extra_bind() {
+    let fixture = Fixture::new().await;
+    let root = fixture.temp.path();
+    let config = || Config::load(&root.join("runtime.json"));
+    assert!(!config().unwrap().paths.files_mount);
+    for value in [json!("true"), Value::Null, json!(1)] {
+        fixture.configure_files(value);
+        assert!(config().is_err());
+    }
+    fixture.configure_files(json!(false));
+    let app = fixture.start().await;
+    assert_eq!(app.health().await, StatusCode::OK);
+    app.serve.abort();
+    while !app.serve.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    assert_eq!(docker["restart"], "unless-stopped");
+    docker["mounts"].as_array_mut().unwrap().push(json!({
+        "Type":"bind","Source":"/srv/omb-files","Destination":"/mnt/omb-files","RW":true
+    }));
+    write(root, "docker.json", &docker.to_string(), 0o600);
+    fixture.refuse_start().await;
+}
+
+#[tokio::test]
+async fn files_start_checks_each_effect_and_retries_without_recreating() {
+    let fixture = Fixture::files().await;
+    let root = fixture.temp.path();
+    write(root, "create", "unavailable", 0o600);
+    fixture.refuse_start().await;
+    assert!(!root.join("docker.json").exists());
+    write(root, "create", "pending", 0o600);
+    write(root, "start", "malformed", 0o600);
+    fixture.refuse_start().await;
+    assert!(root.join("docker.json").exists());
+    assert!(!root.join("docker-actions").exists());
+    write(root, "start", "pending", 0o600);
+    write(root, "running", "changed", 0o600);
+    fixture.refuse_start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    write(root, "running", "unavailable", 0o600);
+    let retry = async {
+        sleep(Duration::from_millis(450)).await;
+        write(root, "running", "pending", 0o600);
+    };
+    let (app, ()) = tokio::join!(fixture.start(), retry);
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    assert!(fixture.trace("checks").ends_with("running\nrunning\n"));
+    assert_eq!(app.native(true).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.health().await, StatusCode::OK);
+    write(root, "running", "unavailable", 0o600);
+    fixture.refuse_start().await;
+    write(
+        root,
+        "mountinfo",
+        &HOST_MOUNTS.replace("0:55", "0:56"),
+        0o600,
+    );
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn files_rejects_unsafe_docker_state_and_stale_unpause() {
+    let fixture = Fixture::files().await;
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    app.serve.abort();
+    while !app.serve.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    docker["state"]["Paused"] = json!(true);
+    for (field, bad) in [
+        ("/restart", json!("unless-stopped")),
+        ("/mounts/1/Source", json!("/other")),
+        ("/mounts/1/Destination", json!("/data")),
+        ("/mounts/1/RW", json!(false)),
+        ("/mounts/0/Type", json!("volume")),
+        ("/mounts", json!([docker["mounts"][0]])),
+        (
+            "/mounts",
+            json!([
+                docker["mounts"][0],
+                docker["mounts"][1],
+                docker["mounts"][1]
+            ]),
+        ),
+    ] {
+        let mut invalid = docker.clone();
+        *invalid.pointer_mut(field).unwrap() = bad;
+        write(root, "docker.json", &invalid.to_string(), 0o600);
+        fixture.refuse_start().await;
+    }
+    write(root, "docker.json", &docker.to_string(), 0o600);
+    write(root, "paused", "unavailable", 0o600);
+    fixture.refuse_start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    write(root, "paused", "pending", 0o600);
+    let app = fixture.start().await;
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\nunpause\n");
+}
+
+#[tokio::test]
+async fn files_checks_before_and_after_pause_then_releases_and_allows_fresh_attempt() {
+    let fixture = Fixture::files().await;
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    write(root, "running", "pending", 0o600);
+    assert_eq!(
+        app.prepare(FIRST, 1, Value::Null, 20_000).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    assert_eq!(app.health().await, StatusCode::OK);
+    write(root, "running", "", 0o600);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    write(root, "paused", "pending", 0o600);
+    assert_eq!(
+        app.prepare(SECOND, 1, Value::Null, 20_000).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nunpause\n");
+    assert!(!root.join("capture-attempts").exists());
+    assert_eq!(app.health().await, StatusCode::OK);
+    write(root, "paused", "", 0o600);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    assert_eq!(
+        app.prepare(THIRD, 1, Value::Null, 20_000).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.thaw(THIRD).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn files_rechecks_recovered_receipts_and_archive_including_final_stop_confirmation() {
+    let fixture = Fixture::files().await;
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    let request =
+        json!({"lease": FIRST, "generation": 1, "parentSha256": null, "expiresAt":now()+30_000});
+    let result = app
+        .internal(Method::POST, "/_omb/prepare", FIRST, request.clone())
+        .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    app.serve.abort();
+    while !app.serve.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let restarted = fixture.start().await;
+    for mode in ["pending", "changed", "malformed", "unavailable", ""] {
+        write(root, "paused", mode, 0o600);
+        let expected = if mode.is_empty() {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(
+            restarted
+                .internal(Method::POST, "/_omb/prepare", FIRST, request.clone())
+                .await
+                .status(),
+            expected
+        );
+        for method in [Method::GET, Method::HEAD] {
+            assert_eq!(
+                restarted
+                    .internal(method, "/_omb/archive", FIRST, Value::Null)
+                    .await
+                    .status(),
+                expected
+            );
+        }
+    }
+    assert_eq!(fixture.trace("capture-attempts"), format!("1 {FIRST}\n"));
+    assert_eq!(restarted.thaw(FIRST).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn files_helper_timeout_is_bounded_and_thaw_retries_only_on_verified_bind() {
+    let fixture = Fixture::files().await;
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    write(root, "running", "slow", 0o600);
+    assert_eq!(app.native(true).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.health().await, StatusCode::OK);
+    write(root, "running", "", 0o600);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    write(root, "paused", "unavailable", 0o600);
+    assert_eq!(
+        app.prepare(FIRST, 1, Value::Null, 20_000).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    write(root, "paused", "pending", 0o600);
+    timeout(Duration::from_secs(4), async {
+        while app.health().await != StatusCode::OK {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nunpause\n");
+}
+
+#[tokio::test]
+async fn cancel_during_slow_files_preflight_does_not_pause_home() {
+    let fixture = Fixture::files().await;
+    let app = Arc::new(fixture.start().await);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    let root = fixture.temp.path();
+    write(root, "running", "slow", 0o600);
+    let worker = app.clone();
+    let pending =
+        tokio::spawn(async move { worker.prepare(FIRST, 1, Value::Null, 20_000).await.status() });
+    timeout(Duration::from_secs(2), async {
+        while !root.join("helper-waiting").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    write(root, "running", "", 0o600);
+    assert_eq!(app.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(pending.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    assert_eq!(app.health().await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn changed_files_after_vault_prevents_receipt_and_releases_pause() {
+    let fixture = Fixture::files().await;
+    let app = fixture.start().await;
+    let root = fixture.temp.path();
+    write(root, "after-capture", "pending", 0o600);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    let response = app.prepare(FIRST, 1, Value::Null, 20_000).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.trace("capture-attempts"), format!("1 {FIRST}\n"));
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nunpause\n");
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert_eq!(
+        app.internal(Method::HEAD, "/_omb/archive", FIRST, Value::Null)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+}

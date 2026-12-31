@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Synthetic sudo/helper boundary. Never contacts Docker, FUSE or rclone."""
+import json
+import sys
+import time
+from pathlib import Path
+
+root = Path(__file__).parent
+assert sys.argv[1:3] == ["-n", "/usr/local/libexec/omb-files-check"]
+state = root / "docker.json"
+phase = "create"
+if state.exists():
+    home = json.loads(state.read_text())["state"]
+    phase = "paused" if home["Paused"] else "running" if home["Running"] else "start"
+if len(sys.argv) > 3:
+    assert phase in ("running", "paused") and sys.argv[3:] == ["42"]
+elif phase in ("running", "paused"):
+    phase = "host"
+with (root / "checks").open("a") as log:
+    log.write(phase + "\n")
+control = root / phase
+if phase == "paused" and (root / "after-capture").exists() and (root / "capture-attempts").exists():
+    control = root / "after-capture"
+mode = control.read_text() if control.exists() else ""
+if mode == "slow":
+    (root / "helper-waiting").touch()
+    time.sleep(20)
+if mode == "unavailable":
+    sys.exit(1)
+if mode == "malformed":
+    print("{}")
+    sys.exit(0)
+print(json.dumps({
+    "mounts": {"fuse": {"id": 13 if mode == "changed" else 10, "device": [0, 55]},
+               "cache": {"id": 11, "device": [7, 1]}},
+    "clean": mode != "pending"
+}))
