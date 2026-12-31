@@ -190,7 +190,7 @@ impl Container {
         docker: &Path,
         preserve_pause: bool,
         deadline: Instant,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<PauseStamp>)> {
         let docker_config = settings.state_dir.join("docker-cli");
         match private_dir(&docker_config) {
             Ok(()) => (),
@@ -225,10 +225,15 @@ impl Container {
         if !preserve_pause && (!observed.state.running || observed.state.paused) {
             retry_startup(deadline, || container.ensure_running(deadline)).await?;
         }
-        if container.files.is_some() {
-            retry_startup(deadline, || container.verify_running_files(deadline)).await?;
-        }
-        Ok(container)
+        let pause = if container.files.is_some() {
+            retry_startup(deadline, || {
+                container.verify_files_state(deadline, preserve_pause)
+            })
+            .await?
+        } else {
+            None
+        };
+        Ok((container, pause))
     }
 
     fn validate_home(&self, observed: &Inspect, settings: &Settings) -> Result<()> {
@@ -269,6 +274,7 @@ impl Container {
     pub async fn check_existing(
         settings: &Settings,
         docker: &Path,
+        preserve_pause: bool,
         deadline: Instant,
     ) -> Result<()> {
         if settings.files_mount {
@@ -286,15 +292,28 @@ impl Container {
             };
             let observed = container.inspect_until(deadline).await?;
             container.validate_home(&observed, settings)?;
-            container.verify_running_files(deadline).await?;
+            container
+                .verify_files_state(deadline, preserve_pause)
+                .await?;
         }
         Ok(())
     }
 
-    async fn verify_running_files(&self, deadline: Instant) -> Result<()> {
+    async fn verify_files_state(
+        &self,
+        deadline: Instant,
+        preserve_pause: bool,
+    ) -> Result<Option<PauseStamp>> {
         let state = self.inspect_until(deadline).await?.state;
-        ensure!(state.running, "Home is not running");
-        self.check_files(&state, false, deadline).await
+        // A cold boot with restart=no has no process to inspect yet. Only a
+        // live freeze journal can hold admission closed while we serve thaw.
+        ensure!(
+            (state.running && (preserve_pause || !state.paused))
+                || (preserve_pause && !state.running && !state.paused && state.pid == 0),
+            "unexpected Home state"
+        );
+        self.check_files(&state, false, deadline).await?;
+        Ok(state.paused.then(|| self.pause_stamp(state)))
     }
 
     async fn check_files(&self, state: &State, sleep: bool, deadline: Instant) -> Result<()> {
@@ -425,18 +444,30 @@ impl Container {
         );
         self.check_files(&state, true, Instant::now() + COMMAND_TIMEOUT)
             .await?;
-        Ok(PauseStamp {
+        Ok(self.pause_stamp(state))
+    }
+
+    fn pause_stamp(&self, state: State) -> PauseStamp {
+        PauseStamp {
             pid: state.pid,
             started_at: state.started_at,
             files: self.files,
-        })
+        }
+    }
+
+    async fn thaw_files(&self, deadline: Instant) -> Result<()> {
+        self.ensure_running(deadline).await?;
+        self.verify_files_state(deadline, false).await?;
+        Ok(())
+    }
+
+    pub async fn resume_after_expiry(&self, deadline: Instant) -> Result<()> {
+        retry_startup(deadline, || self.thaw_files(deadline)).await
     }
 
     pub async fn thaw(&self) -> Result<()> {
         if self.files.is_some() {
-            let deadline = Instant::now() + COMMAND_TIMEOUT;
-            self.ensure_running(deadline).await?;
-            return self.verify_running_files(deadline).await;
+            return self.thaw_files(Instant::now() + COMMAND_TIMEOUT).await;
         }
         if self.inspect().await?.state.paused {
             self.effect("unpause").await?;

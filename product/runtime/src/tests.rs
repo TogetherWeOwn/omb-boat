@@ -503,11 +503,7 @@ async fn freeze_survives_supervisor_restart_and_generation_retry_uses_fresh_capt
     assert_eq!(receipt["generation"], 1);
     assert_eq!(receipt["lease"], FIRST);
 
-    app.serve.abort();
-    while !app.serve.is_finished() {
-        tokio::task::yield_now().await;
-    }
-    drop(app);
+    fixture.interrupt(app).await;
     let restarted = fixture.start().await;
     assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
     let replay = restarted.internal(Method::POST, "/_omb/prepare", FIRST, json!({
@@ -829,10 +825,7 @@ async fn files_require_explicit_boolean_and_default_rejects_an_extra_bind() {
     fixture.configure_files(json!(false));
     let app = fixture.start().await;
     assert_eq!(app.health().await, StatusCode::OK);
-    app.serve.abort();
-    while !app.serve.is_finished() {
-        tokio::task::yield_now().await;
-    }
+    fixture.interrupt(app).await;
     let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
     assert_eq!(docker["restart"], "unless-stopped");
     docker["mounts"].as_array_mut().unwrap().push(json!({
@@ -885,10 +878,7 @@ async fn files_rejects_unsafe_docker_state_and_stale_unpause() {
     let fixture = Fixture::files().await;
     let root = fixture.temp.path();
     let app = fixture.start().await;
-    app.serve.abort();
-    while !app.serve.is_finished() {
-        tokio::task::yield_now().await;
-    }
+    fixture.interrupt(app).await;
     let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
     docker["state"]["Paused"] = json!(true);
     for (field, bad) in [
@@ -966,10 +956,7 @@ async fn files_rechecks_recovered_receipts_and_archive_including_final_stop_conf
         .internal(Method::POST, "/_omb/prepare", FIRST, request.clone())
         .await;
     assert_eq!(result.status(), StatusCode::OK);
-    app.serve.abort();
-    while !app.serve.is_finished() {
-        tokio::task::yield_now().await;
-    }
+    fixture.interrupt(app).await;
     let restarted = fixture.start().await;
     for mode in ["pending", "changed", "malformed", "unavailable", ""] {
         write(root, "paused", mode, 0o600);
@@ -1069,4 +1056,201 @@ async fn changed_files_after_vault_prevents_receipt_and_releases_pause() {
             .status(),
         StatusCode::CONFLICT
     );
+}
+
+impl Fixture {
+    async fn interrupt(&self, mut app: Running) {
+        app.serve.abort();
+        assert!((&mut app.serve).await.unwrap_err().is_cancelled());
+        // Concurrent fixture subprocesses can hold a copy of the supervisor
+        // lock between fork and exec. Wait for actual release before reboot.
+        let lock = fs::File::open(self.temp.path().join("state/runtime.lock")).unwrap();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => sleep(Duration::from_millis(5)).await,
+                    Err(error) => panic!("checking supervisor lock: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn freeze_and_interrupt(&self) -> Value {
+        let app = self.start().await;
+        assert_eq!(app.native(true).await, StatusCode::OK);
+        let request = json!({"lease": FIRST, "generation": 1, "parentSha256": null, "expiresAt":now()+30_000});
+        assert_eq!(
+            app.internal(Method::POST, "/_omb/prepare", FIRST, request.clone())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.internal(Method::HEAD, "/_omb/archive", FIRST, Value::Null)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        self.interrupt(app).await;
+        request
+    }
+
+    fn cold_wake(&self) {
+        let root = self.temp.path();
+        let mut docker: Value = serde_json::from_str(&self.trace("docker.json")).unwrap();
+        docker["state"] =
+            json!({"Running":false, "Paused":false, "Pid":0, "StartedAt":"synthetic"});
+        write(root, "docker.json", &docker.to_string(), 0o600);
+        write(root, "cold-wake", "", 0o600);
+        let mounts = HOST_MOUNTS
+            .replace("10 1 0:55", "20 1 0:56")
+            .replace("11 1 7:1", "21 1 7:1");
+        write(root, "mountinfo", &mounts, 0o600);
+    }
+}
+
+impl Running {
+    async fn assert_artifact_blocked(&self, request: Value) {
+        assert_eq!(
+            self.internal(Method::POST, "/_omb/prepare", FIRST, request)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for method in [Method::HEAD, Method::GET] {
+            assert_eq!(
+                self.internal(method, "/_omb/archive", FIRST, Value::Null)
+                    .await
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn retained_lease_cold_wake_serves_thaw_before_starting_home() {
+    let fixture = Fixture::files().await;
+    let request = fixture.freeze_and_interrupt().await;
+    fixture.cold_wake();
+    let root = fixture.temp.path();
+    write(root, "start", "unavailable", 0o600);
+    fixture.refuse_start().await;
+    write(root, "start", "pending", 0o600);
+    let resumed = fixture.start().await;
+    fixture.assert_start_is_idempotent(&resumed).await;
+    assert_eq!(resumed.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resumed.native(true).await, StatusCode::CONFLICT);
+    resumed.assert_artifact_blocked(request).await;
+    assert_eq!(resumed.thaw(SECOND).await, StatusCode::CONFLICT);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+
+    write(root, "start", "unavailable", 0o600);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+    assert_eq!(resumed.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(root.join("state/freeze.json").exists());
+    write(root, "running", "changed", 0o600);
+    write(root, "start", "pending", 0o600);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resumed.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(root.join("state/freeze.json").exists());
+    write(root, "running", "pending", 0o600);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(resumed.health().await, StatusCode::OK);
+    assert!(!root.join("state/freeze.json").exists());
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nstart\n");
+    assert_eq!(resumed.native(true).await, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn retained_lease_quick_resume_cannot_replay_after_interrupted_thaw() {
+    let fixture = Fixture::files().await;
+    let request = fixture.freeze_and_interrupt().await;
+    let root = fixture.temp.path();
+    let resumed = fixture.start().await;
+    assert_eq!(resumed.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resumed
+            .internal(Method::HEAD, "/_omb/archive", FIRST, Value::Null)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    write(root, "paused", "unavailable", 0o600);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::SERVICE_UNAVAILABLE);
+    fixture.interrupt(resumed).await;
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+    write(root, "paused", "", 0o600);
+    let retry = fixture.start().await;
+    retry.assert_artifact_blocked(request).await;
+    assert_eq!(retry.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(retry.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(retry.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nunpause\n");
+}
+
+#[tokio::test]
+async fn retained_lease_fresh_docker_creates_only_with_files_and_waits_for_thaw() {
+    let fixture = Fixture::files().await;
+    let request = fixture.freeze_and_interrupt().await;
+    fixture.cold_wake();
+    let root = fixture.temp.path();
+    fs::rename(root.join("docker.json"), root.join("old-docker.json")).unwrap();
+    let mounted = fixture.trace("mountinfo");
+    write(root, "mountinfo", "", 0o600);
+    fixture.refuse_start().await;
+    assert!(!root.join("docker.json").exists());
+    write(root, "mountinfo", &mounted, 0o600);
+    let resumed = fixture.start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+    let recreated: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    assert_eq!(recreated["restart"], "no");
+    assert_eq!(recreated["mounts"][1]["Source"], "/srv/omb-files");
+    assert_eq!(recreated["state"]["Running"], false);
+    assert_eq!(resumed.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    resumed.assert_artifact_blocked(request).await;
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(resumed.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nstart\n");
+    let running: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    assert_eq!(running["state"]["Pid"], 84);
+    assert!(fixture.trace("checks").ends_with("start\nrunning\n"));
+}
+
+#[tokio::test]
+async fn retained_lease_expiring_during_startup_verifies_home_before_readiness() {
+    let fixture = Fixture::files().await;
+    fixture.freeze_and_interrupt().await;
+    fixture.cold_wake();
+    let root = fixture.temp.path();
+    write(root, "block-list", "", 0o600);
+    let mut journal: Value = serde_json::from_str(&fixture.trace("state/freeze.json")).unwrap();
+    let expiry = now() + 1200;
+    journal["request"]["expiresAt"] = json!(expiry);
+    journal["artifact"]["receipt"]["expiresAt"] = json!(expiry);
+    write(root, "state/freeze.json", &journal.to_string(), 0o600);
+    let unblock = async {
+        timeout(Duration::from_secs(2), async {
+            while !root.join("list-entered").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(now() < expiry);
+        sleep(Duration::from_millis(expiry.saturating_sub(now()) + 50)).await;
+        assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+        fs::rename(root.join("block-list"), root.join("unblocked")).unwrap();
+    };
+    let (resumed, ()) = tokio::join!(fixture.start(), unblock);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nstart\n");
+    assert!(fixture.trace("checks").ends_with("start\nrunning\n"));
+    assert!(!root.join("state/freeze.json").exists());
+    assert_eq!(resumed.health().await, StatusCode::OK);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
 }

@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 root = Path(__file__).parent
+cold_wake = (root / "cold-wake").exists()
 assert sys.argv[1:3] == ["-n", "/usr/local/libexec/omb-files-check"]
 state = root / "docker.json"
 phase = "create"
@@ -13,7 +14,7 @@ if state.exists():
     home = json.loads(state.read_text())["state"]
     phase = "paused" if home["Paused"] else "running" if home["Running"] else "start"
 if len(sys.argv) > 3:
-    assert phase in ("running", "paused") and sys.argv[3:] == ["42"]
+    assert phase in ("running", "paused") and sys.argv[3:] == [str(home["Pid"])]
 elif phase in ("running", "paused"):
     phase = "host"
 with (root / "checks").open("a") as log:
@@ -31,7 +32,8 @@ if mode == "malformed":
     print("{}")
     sys.exit(0)
 print(json.dumps({
-    "mounts": {"fuse": {"id": 13 if mode == "changed" else 10, "device": [0, 55]},
-               "cache": {"id": 11, "device": [7, 1]}},
+    "mounts": {"fuse": {"id": 13 if mode == "changed" else 20 if cold_wake else 10,
+                        "device": [0, 56 if cold_wake else 55]},
+               "cache": {"id": 21 if cold_wake else 11, "device": [7, 1]}},
     "clean": mode != "pending"
 }))

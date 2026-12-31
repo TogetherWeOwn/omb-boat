@@ -51,3 +51,10 @@ watchdog retries without unpausing onto an unverified bind. After a remount,
 reconcile the Home bind and restart the supervisor before admitting traffic.
 Keep the cache intact. A stale container bind cannot be repaired by
 restarting the supervisor alone.
+
+On a cold wake with a live freeze lease, the supervisor verifies the host
+mounts and can recreate a stopped container. It serves thaw while keeping
+Home stopped and app traffic blocked. Matching thaw or lease expiry starts
+Home and verifies the new bind before admitting traffic. A quick resume can
+reuse a receipt only for the same paused process and mounts. Starting thaw
+invalidates that receipt even if the supervisor restarts before thaw finishes.

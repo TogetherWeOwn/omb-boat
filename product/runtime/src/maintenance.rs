@@ -124,7 +124,31 @@ impl Journal {
             valid_lease(&journal.request.lease),
             "invalid lease in freeze journal"
         );
-        Ok((journal.request.expires_at > unix_millis()).then_some(journal))
+        Ok((!journal.expired()).then_some(journal))
+    }
+
+    pub fn expired(&self) -> bool {
+        self.request.expires_at <= unix_millis()
+    }
+
+    // Retain the lease gate across a crash, but never resurrect a receipt once
+    // we have lost its pause or begun thawing it. Retry a failed journal write.
+    pub fn retain_matching_artifact(
+        &mut self,
+        state: &Path,
+        pause: Option<&PauseStamp>,
+    ) -> Result<()> {
+        if let Some(artifact) = &self.artifact
+            && Some(&artifact.stamp) != pause
+        {
+            let invalidated = Self {
+                request: self.request.clone(),
+                artifact: None,
+            };
+            invalidated.save(state)?;
+            *self = invalidated;
+        }
+        Ok(())
     }
 
     fn save(&self, state: &Path) -> Result<()> {
@@ -533,7 +557,14 @@ impl Maintenance {
         }) = held
         {
             lease.cancel.cancel();
-            lease.journal.artifact = None;
+            if self.config.paths.files_mount {
+                lease
+                    .journal
+                    .retain_matching_artifact(&self.config.paths.state_dir, None)
+                    .map_err(|_| UNAVAILABLE)?;
+            } else {
+                lease.journal.artifact = None;
+            }
             if self.container.thaw().await.is_err()
                 || Journal::clear(&self.config.paths.state_dir).is_err()
             {

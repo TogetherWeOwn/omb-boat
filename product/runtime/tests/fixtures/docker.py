@@ -105,7 +105,10 @@ elif action in ("start", "pause", "unpause"):
     current = state["state"]
     if action == "start":
         assert not current["Running"]
-        current.update(Running=True, Pid=42)
+        if (root / "cold-wake").exists():
+            current.update(Running=True, Pid=84, StartedAt="new-boot")
+        else:
+            current.update(Running=True, Pid=42)
     if action == "pause":
         assert current["Running"] and not current["Paused"]
         current["Paused"] = True
