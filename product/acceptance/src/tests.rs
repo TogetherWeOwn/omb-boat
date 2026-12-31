@@ -1,7 +1,7 @@
 use crate::{
     Result,
     app::{Reply, Web},
-    boat::{Machine, Period, PeriodStop, StopReceipt, Stopped},
+    boat::{BudgetStage, Machine, Period, PeriodStop, StopReceipt, Stopped},
     drill::{Environment, exercise, recovery},
     local::{Config, State},
 };
@@ -40,6 +40,13 @@ enum Fault {
     DuplicateProviderResume,
     NoScheduledWake,
     StopWithoutAlarm,
+    DistantNativeAlarm,
+    BaselineAlarmAtCutoff,
+    FinalAlarmInsideWindow,
+    RecoveryAlarmInsideWindow,
+    MissingAlarmField,
+    DuplicateAlarmField,
+    InvalidAlarmField,
     WrongAlarmLead,
     SlowColdStart,
     MissingStop,
@@ -176,7 +183,11 @@ impl Fixtures {
 
     fn status(&self, home: &Home, now: u64) -> Value {
         if home.replacement {
-            return json!({"resumeRequests":0,"resumeAccepted":0,"stopRequests":0,"wakeAt":null,"generation":2,"paused":false,"boatMachineId":if self.fault == Fault::WrongReplacementMachine { "bx_23456789" } else { "bx_abcdefgh" }});
+            return json!({"resumeRequests":0,"resumeAccepted":0,"stopRequests":0,"wakeAt":match self.fault {
+                Fault::DistantNativeAlarm => Some(EPOCH + 5 * 60 * MINUTE),
+                Fault::RecoveryAlarmInsideWindow => Some(now + 8 * MINUTE),
+                _ => None,
+            },"generation":2,"paused":false,"boatMachineId":if self.fault == Fault::WrongReplacementMachine { "bx_23456789" } else { "bx_abcdefgh" }});
         }
         let mut resume = u64::from(home.cold_start.is_some());
         let mut stop = 0;
@@ -204,6 +215,14 @@ impl Fixtures {
             .is_some_and(|read| now >= Self::meter_end(read + 6 * MINUTE))
         {
             stop = 2;
+        }
+        match (self.fault, resume, stop) {
+            (Fault::DistantNativeAlarm, 0, _) | (Fault::DistantNativeAlarm, _, 2) => {
+                alarm = Some(EPOCH + 5 * 60 * MINUTE);
+            }
+            (Fault::BaselineAlarmAtCutoff, 0, _) => alarm = Some(EPOCH + 1_000 + 65 * MINUTE),
+            (Fault::FinalAlarmInsideWindow, _, 2) => alarm = Some(EPOCH + 60 * MINUTE),
+            _ => {}
         }
         json!({"resumeRequests":resume,"resumeAccepted":resume,"stopRequests":stop,
                "wakeAt":alarm,"generation":stop,"paused":false,
@@ -233,7 +252,18 @@ impl Web for Fixtures {
             ("/_omb/status", None) => {
                 assert!(header("origin").is_none());
                 assert!(header("authorization").is_some());
-                Ok(reply(200, self.status(&home, now)))
+                let mut status = self.status(&home, now);
+                if self.fault == Fault::MissingAlarmField {
+                    status.as_object_mut().unwrap().remove("wakeAt");
+                } else if self.fault == Fault::InvalidAlarmField {
+                    status["wakeAt"] = json!("unknown");
+                }
+                let mut response = reply(200, status);
+                if self.fault == Fault::DuplicateAlarmField {
+                    assert_eq!(response.body.pop(), Some(b'}'));
+                    response.body.extend_from_slice(br#","wakeAt":null}"#);
+                }
+                Ok(response)
             }
             ("/_omb/export/head", None) => {
                 assert!(header("origin").is_none());
@@ -424,7 +454,11 @@ impl Environment for Fixtures {
     fn guard(&self) -> Result<()> {
         Ok(())
     }
-    fn budget(&self, _: u32) -> Result<()> {
+    fn budget(&self, stage: BudgetStage, _: u32) -> Result<()> {
+        assert!(matches!(
+            (stage, self.machine()?),
+            (BudgetStage::ColdStart, Machine::Off(_)) | (BudgetStage::ReadySession, Machine::Ready)
+        ));
         Ok(())
     }
     fn machine(&self) -> Result<Machine> {
@@ -604,6 +638,57 @@ fn joins_a_slow_cold_start_and_follows_the_local_pairing_redirect() {
     let io = Fixtures::new(Fault::SlowColdStart);
     assert_eq!(exercise(&io, &primary, &state), Ok(()));
     assert_eq!(io.inner.lock().unwrap().visits, 2);
+}
+
+#[test]
+fn exercises_with_distant_background_alarms_on_a_stock_home() {
+    let dir = Temp::new();
+    let state = State::open(&dir.0).unwrap();
+    let primary = dir.config("bx_23456789");
+    let mut io = Fixtures::new(Fault::DistantNativeAlarm);
+    let replacement = dir.config("bx_abcdefgh");
+    assert_eq!(exercise(&io, &primary, &state), Ok(()));
+    io.replacement();
+    io.fault = Fault::RecoveryAlarmInsideWindow;
+    assert_eq!(
+        recovery(&io, &replacement, &state),
+        Err("edge background alarm overlaps the fixed drill window"),
+    );
+    assert_eq!(io.inner.lock().unwrap().posts, 1);
+    io.fault = Fault::DistantNativeAlarm;
+    assert_eq!(recovery(&io, &replacement, &state), Ok(()));
+}
+
+#[test]
+fn rejects_near_and_ambiguous_background_alarms() {
+    for fault in [Fault::BaselineAlarmAtCutoff, Fault::FinalAlarmInsideWindow] {
+        let dir = Temp::new();
+        let state = State::open(&dir.0).unwrap();
+        let primary = dir.config("bx_23456789");
+        let io = Fixtures::new(fault);
+        assert_eq!(
+            exercise(&io, &primary, &state),
+            Err("edge background alarm overlaps the fixed drill window"),
+        );
+        let expected_posts = u64::from(fault == Fault::FinalAlarmInsideWindow);
+        assert_eq!(io.inner.lock().unwrap().posts, expected_posts);
+        assert!(!dir.0.join("exercise.completed").exists());
+    }
+    for fault in [
+        Fault::MissingAlarmField,
+        Fault::DuplicateAlarmField,
+        Fault::InvalidAlarmField,
+    ] {
+        let dir = Temp::new();
+        let state = State::open(&dir.0).unwrap();
+        let primary = dir.config("bx_23456789");
+        let io = Fixtures::new(fault);
+        assert_eq!(
+            exercise(&io, &primary, &state),
+            Err("read-only edge status unavailable or invalid"),
+        );
+        assert_eq!(io.inner.lock().unwrap().login_posts, 0);
+    }
 }
 
 #[test]
@@ -958,9 +1043,7 @@ fn boat_preflight_requires_the_personal_included_quote() {
         &config.boat_cli,
         r#"#!/bin/sh
 case " $* " in
-    *" info bx_abcdefgh "*)
-        printf '%s\n' '{"ok":true,"sandbox":{"id":"bx_abcdefgh","access":"owner","team":null,"billingMultiplier":1,"labels":{"project":"fixture","task":"synthetic","omb-incarnation":"22222222-2222-4222-8222-222222222222"}}}'
-        ;;
+    *" info bx_abcdefgh "*) cat "$0.info" ;;
     *" limits --all "*) cat "$0.limits" ;;
     *) exit 1 ;;
 esac
@@ -973,10 +1056,18 @@ esac
         config: &config,
         http: &http,
     };
+    let info_path = dir.0.join("boat.info");
+    let mut sandbox = json!({
+        "id":"bx_abcdefgh","access":"owner","team":null,"billingMultiplier":1,
+        "state":"stopped","stop":{"id":COLD_STOP,"status":"completed"},
+        "stoppedAt":"2027-01-15T08:13:46.081Z","archiveAfter":null,"snapshotAvailable":true,
+        "labels":{"project":"fixture","task":"synthetic","omb-incarnation":REPLACEMENT_INCARNATION},
+    });
+    fs::write(&info_path, json!({"ok":true,"sandbox":sandbox}).to_string()).unwrap();
     let path = dir.0.join("boat.limits");
     let good = personal_limits();
     fs::write(&path, good.to_string()).unwrap();
-    assert_eq!(boat.budget(3600), Ok(()));
+    assert_eq!(boat.budget(BudgetStage::ColdStart, 3600), Ok(()));
     for (field, bad) in [
         ("/starts/day", json!({"limit":100,"used":98,"remaining":2})),
         ("/planIncluded/periodEnd", json!("2000-01-01T00:00:00Z")),
@@ -994,12 +1085,53 @@ esac
         let mut denied = good.clone();
         *denied.pointer_mut(field).unwrap() = bad;
         fs::write(&path, denied.to_string()).unwrap();
-        assert!(boat.budget(3600).is_err(), "{field}");
+        assert!(
+            boat.budget(BudgetStage::ColdStart, 3600).is_err(),
+            "{field}"
+        );
     }
     let mut denied = good;
     for status in [json!(false), Value::Null, json!("true")] {
         denied["ok"] = status;
         fs::write(&path, denied.to_string()).unwrap();
-        assert!(boat.budget(3600).is_err());
+        assert!(boat.budget(BudgetStage::ColdStart, 3600).is_err());
+    }
+
+    let mut sole_slot = personal_limits();
+    sole_slot["activeSandboxes"] = json!(1);
+    sole_slot["maxActiveSandboxes"] = json!(1);
+    sole_slot["canStart"] = json!(false);
+    fs::write(&path, sole_slot.to_string()).unwrap();
+    assert!(boat.budget(BudgetStage::ColdStart, 3600).is_err());
+    assert!(boat.budget(BudgetStage::ReadySession, 1800).is_err());
+
+    sandbox["state"] = json!("ready");
+    sandbox["stoppedAt"] = Value::Null;
+    fs::write(&info_path, json!({"ok":true,"sandbox":sandbox}).to_string()).unwrap();
+    assert_eq!(boat.budget(BudgetStage::ReadySession, 1800), Ok(()));
+    assert!(boat.budget(BudgetStage::ColdStart, 3600).is_err());
+
+    let mut unquoted = sole_slot.clone();
+    unquoted["nextStartDollars"] = Value::Null;
+    fs::write(&path, unquoted.to_string()).unwrap();
+    assert_eq!(boat.budget(BudgetStage::ReadySession, 1800), Ok(()));
+    unquoted.as_object_mut().unwrap().remove("nextStartDollars");
+    fs::write(&path, unquoted.to_string()).unwrap();
+    assert!(boat.budget(BudgetStage::ReadySession, 1800).is_err());
+
+    for (field, bad) in [
+        ("/nextStartDollars", json!(0.01)),
+        ("/starts/day", json!({"limit":100,"used":98,"remaining":2})),
+        ("/subscriptionRemainingSeconds", json!(1800)),
+        ("/activeSandboxes", json!(2)),
+        ("/keepGoing/enabled", json!(true)),
+    ] {
+        let mut denied = sole_slot.clone();
+        *denied.pointer_mut(field).unwrap() = bad;
+        fs::write(&path, denied.to_string()).unwrap();
+        assert!(
+            boat.budget(BudgetStage::ReadySession, 1800).is_err(),
+            "{field}"
+        );
     }
 }

@@ -1,5 +1,5 @@
 use crate::{Result, local::Config};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::time::Duration;
 use ureq::{Agent, config::Config as HttpConfig, http};
@@ -83,19 +83,27 @@ pub struct Bookmark<'a, W> {
     pub web: &'a W,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    boat_machine_id: String,
     pub resume_requests: u64,
     pub resume_accepted: u64,
     pub stop_requests: u64,
     pub paused: bool,
+    #[serde(deserialize_with = "present_alarm")]
     pub wake_at: Option<u64>,
     pub generation: u64,
 }
 
+fn present_alarm<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
 impl Status {
-    pub fn verify_resumes(self, before: Self, count: u64) -> Result<()> {
+    pub fn verify_resumes(&self, before: &Self, count: u64) -> Result<()> {
         if self.resume_requests.checked_sub(before.resume_requests) != Some(count)
             || self.resume_accepted.checked_sub(before.resume_accepted) != Some(count)
         {
@@ -140,15 +148,12 @@ impl<W: Web> Bookmark<'_, W> {
 
     pub fn status(&self) -> Result<Status> {
         let reply = self.export("/_omb/status")?;
-        let raw: Value = reply.json(200, "read-only edge status unavailable")?;
-        let status: Status =
-            serde_json::from_value(raw.clone()).map_err(|_| "invalid read-only edge status")?;
-        if raw["boatMachineId"] != self.config.boat_machine_id {
+        let status: Status = reply.json(200, "read-only edge status unavailable or invalid")?;
+        if status.boat_machine_id != self.config.boat_machine_id {
             return Err("edge status did not bind the exact dedicated Boat sandbox");
         }
         if status.paused
             || status.resume_accepted > status.resume_requests
-            || raw.get("wakeAt").is_none()
             || status.wake_at == Some(0)
         {
             return Err("edge is paused or returned inconsistent status");

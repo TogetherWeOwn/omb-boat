@@ -1,7 +1,7 @@
 use crate::{
     Result,
     app::{Bookmark, Http, Pin, Reply, Routine, Session, Status, Web, text},
-    boat::{Boat, Machine, Period, StopObservation, StopReceipt},
+    boat::{Boat, BudgetStage, Machine, Period, StopObservation, StopReceipt},
     local::{Config, State, marker},
 };
 use serde::{Deserialize, Serialize};
@@ -19,10 +19,12 @@ const ALARM_LEAD: u64 = 7 * MINUTE;
 const IDLE_WAIT: u64 = 15 * MINUTE;
 const SCHEDULE_AHEAD: u64 = 28 * MINUTE;
 const EFFECT_GRACE: u64 = 30_000;
+const EXERCISE_WINDOW: u64 = 65 * MINUTE;
+const RECOVERY_WINDOW: u64 = 10 * MINUTE;
 
 pub trait Environment: Web {
     fn guard(&self) -> Result<()>;
-    fn budget(&self, seconds: u32) -> Result<()>;
+    fn budget(&self, stage: BudgetStage, seconds: u32) -> Result<()>;
     fn machine(&self) -> Result<Machine>;
     fn stop_receipt(&self, id: &str) -> Result<StopReceipt>;
     fn periods(&self, since: u64, through: u64) -> Result<Vec<Period>>;
@@ -65,8 +67,8 @@ impl Environment for Live<'_> {
     fn guard(&self) -> Result<()> {
         self.boat().guard()
     }
-    fn budget(&self, seconds: u32) -> Result<()> {
-        self.boat().budget(seconds)
+    fn budget(&self, stage: BudgetStage, seconds: u32) -> Result<()> {
+        self.boat().budget(stage, seconds)
     }
     fn machine(&self) -> Result<Machine> {
         self.boat().machine()
@@ -182,6 +184,47 @@ fn login<E: Environment>(app: &Bookmark<'_, E>, cookie: &str) -> Result<Session>
     )
 }
 
+struct DrillWindow {
+    ends_at: u64,
+    elapsed_limit: u64,
+}
+
+impl DrillWindow {
+    fn new(io: &impl Environment, duration: u64) -> Result<Self> {
+        Ok(Self {
+            ends_at: io
+                .now()?
+                .checked_add(duration)
+                .ok_or("operator clock overflow")?,
+            elapsed_limit: io
+                .elapsed()
+                .checked_add(duration)
+                .ok_or("operator clock overflow")?,
+        })
+    }
+
+    fn ensure_open(&self, io: &impl Environment) -> Result<()> {
+        self.ensure_remaining(io, 0)
+    }
+
+    fn ensure_remaining(&self, io: &impl Environment, millis: u64) -> Result<()> {
+        if self.elapsed_limit.saturating_sub(io.elapsed()) <= millis
+            || self.ends_at.saturating_sub(io.now()?) <= millis
+        {
+            return Err("the fixed drill window has insufficient time remaining");
+        }
+        Ok(())
+    }
+
+    fn check_background_alarm(&self, io: &impl Environment, wake_at: Option<u64>) -> Result<()> {
+        self.ensure_open(io)?;
+        if wake_at.is_some_and(|at| at <= self.ends_at) {
+            return Err("edge background alarm overlaps the fixed drill window");
+        }
+        Ok(())
+    }
+}
+
 struct Shutdown {
     previous_stop_requests: u64,
     write_acknowledged: u64,
@@ -240,12 +283,14 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
             "this drill already started; preserve its state and use a fresh target to repeat it",
         );
     }
+    let window = DrillWindow::new(io, EXERCISE_WINDOW)?;
     let app = Bookmark { config, web: io };
     io.guard()?;
-    io.budget(3600)?;
+    io.budget(BudgetStage::ColdStart, 3600)?;
     let initial = app.status()?;
-    if initial.wake_at.is_some() || !matches!(io.machine()?, Machine::Off(_)) {
-        return Err("cold exercise requires a stopped synthetic target with no pending alarm");
+    window.check_background_alarm(io, initial.wake_at)?;
+    if !matches!(io.machine()?, Machine::Off(_)) {
+        return Err("cold exercise requires a stopped synthetic target");
     }
     let baseline_at = io.now()?;
     if !io.periods(baseline_at, baseline_at)?.is_empty() {
@@ -255,7 +300,9 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
     state.record("exercise.started", &token)?;
 
     app.verify_anonymous()?;
-    app.status()?.verify_resumes(initial, 0)?;
+    let anonymous = app.status()?;
+    anonymous.verify_resumes(&initial, 0)?;
+    window.check_background_alarm(io, anonymous.wake_at)?;
     if !matches!(io.machine()?, Machine::Off(_)) {
         return Err("the anonymous visit did not leave the target off");
     }
@@ -267,7 +314,9 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         return Err("the cold visits did not obtain two independent stock Home sessions");
     }
     let cold_ready = io.now()?;
-    app.status()?.verify_resumes(initial, 1)?;
+    let awake = app.status()?;
+    awake.verify_resumes(&initial, 1)?;
+    window.check_background_alarm(io, awake.wake_at)?;
     let cold = io.periods(baseline_at, cold_ready)?;
     let [cold] = cold.as_slice() else {
         return Err("Boat did not record exactly one cold resume");
@@ -276,7 +325,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         return Err("Boat cold wake does not match the two cold visits");
     }
 
-    io.budget(1800)?;
+    io.budget(BudgetStage::ReadySession, 1800)?;
     let bot_id = app.default_bot(&first)?;
     if !app.routines(&first)?.is_empty() {
         return Err("the synthetic Home already has routines");
@@ -291,6 +340,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
             .ok_or("operator clock overflow")?,
         enabled: true,
     };
+    window.ensure_remaining(io, SCHEDULE_AHEAD + COLD_WAIT + EFFECT_GRACE + IDLE_WAIT)?;
     let routine_id = app.create(&first, &routine)?;
     let pending = app.routines(&first)?;
     let pending = unique_routine(&routine, &pending)?;
@@ -307,10 +357,11 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         5_000,
         "Home did not sleep with the accepted routine alarm",
         || {
+            window.ensure_open(io)?;
             let Some((status, proof)) = shutdown.observe(&app)? else {
                 return Ok(None);
             };
-            status.verify_resumes(initial, 1)?;
+            status.verify_resumes(&initial, 1)?;
             let now = io.now()?;
             let alarm = status
                 .wake_at
@@ -330,6 +381,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         5_000,
         "Boat did not wake for the routine without an app visit",
         || {
+            window.ensure_open(io)?;
             let now = io.now()?;
             if now > routine.due + COLD_WAIT {
                 return Err("scheduled wake missed the evidence window");
@@ -344,7 +396,7 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         },
     )?;
     let ready_at = io.now()?;
-    app.status()?.verify_resumes(initial, 2)?;
+    app.status()?.verify_resumes(&initial, 2)?;
     verify_periods(
         &io.periods(baseline_at, ready_at)?,
         cold.start,
@@ -360,11 +412,15 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         COLD_WAIT + SCHEDULE_AHEAD,
         1_000,
         "operator clock did not reach the routine readback time",
-        || Ok((io.now()? >= routine.due + EFFECT_GRACE).then_some(())),
+        || {
+            window.ensure_open(io)?;
+            Ok((io.now()? >= routine.due + EFFECT_GRACE).then_some(()))
+        },
     )?;
     if io.machine()? != Machine::Ready {
         return Err("Home was not ready before the first post-alarm app request");
     }
+    window.ensure_open(io)?;
     let effect_read_at = io.now()?;
     let routines = app.routines(&first)?;
     let effect = unique_routine(&routine, &routines)?;
@@ -381,11 +437,13 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         5_000,
         "Home did not sleep with the routine receipt backed up",
         || {
+            window.ensure_open(io)?;
             let Some((status, proof)) = shutdown.observe(&app)? else {
                 return Ok(None);
             };
-            status.verify_resumes(initial, 2)?;
-            if status.generation <= slept.generation || status.wake_at.is_some() {
+            status.verify_resumes(&initial, 2)?;
+            window.check_background_alarm(io, status.wake_at)?;
+            if status.generation <= slept.generation {
                 return Err("edge did not commit a new backup before the final stop");
             }
             let pin = app.pin()?;
@@ -406,6 +464,14 @@ pub fn exercise(io: &impl Environment, config: &Config, state: &State) -> Result
         &cold_stop,
         Some((read_completed, &scheduled_stop)),
     )?;
+    let completed = app.status()?;
+    completed.verify_resumes(&initial, 2)?;
+    window.check_background_alarm(io, completed.wake_at)?;
+    if completed.stop_requests.checked_sub(slept.stop_requests) != Some(1)
+        || completed.generation != pin.generation
+    {
+        return Err("edge stop evidence changed before exercise completion");
+    }
     state.record(
         "exercise.completed",
         &Checkpoint {
@@ -481,10 +547,12 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
     {
         return Err("an interrupted recovery write belongs to a different replacement");
     }
+    let window = DrillWindow::new(io, RECOVERY_WINDOW)?;
     io.guard()?;
-    io.budget(900)?;
+    io.budget(BudgetStage::ReadySession, 900)?;
     let app = Bookmark { config, web: io };
     let status = app.status()?;
+    window.check_background_alarm(io, status.wake_at)?;
     let pin = app.pin()?;
     let matching_pin = pin == original.pin;
     let advanced_after_intent = resumed.is_some() && pin.generation > original.pin.generation;
@@ -494,6 +562,7 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
     {
         return Err("replacement must already be active with the accepted exercise archive");
     }
+    window.ensure_open(io)?;
     let cookie = app.edge_login()?;
     let session = login(&app, &cookie)?;
     let routines = app.routines(&session)?;
@@ -513,6 +582,7 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
         if id == original.routine_id {
             return Err("replacement routine write reused the restored identity");
         }
+        window.ensure_open(io)?;
         return finish_recovery(state, id);
     }
     if routines.len() != 1 {
@@ -533,6 +603,8 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
             enabled: false,
         },
     };
+    let active = app.status()?;
+    window.check_background_alarm(io, active.wake_at)?;
     state.record("recovery.intent", &intent)?;
     let id = app.create(&session, &intent.routine)?;
     let routines = app.routines(&session)?;
@@ -541,6 +613,7 @@ pub fn recovery(io: &impl Environment, config: &Config, state: &State) -> Result
     if fresh["id"] != id || id == original.routine_id {
         return Err("fresh replacement write did not retain a distinct identity");
     }
+    window.ensure_open(io)?;
     finish_recovery(state, &id)
 }
 

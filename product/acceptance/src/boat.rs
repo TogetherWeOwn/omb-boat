@@ -24,6 +24,12 @@ pub enum Machine {
     Transition,
 }
 
+#[derive(Clone, Copy)]
+pub enum BudgetStage {
+    ColdStart,
+    ReadySession,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct Stopped {
     pub id: String,
@@ -141,8 +147,14 @@ impl Boat<'_> {
         classify_machine(&self.info()?)
     }
 
-    pub fn budget(&self, seconds: u32) -> Result<()> {
+    pub fn budget(&self, stage: BudgetStage, seconds: u32) -> Result<()> {
         let info = self.info()?;
+        if !matches!(
+            (stage, classify_machine(&info)?),
+            (BudgetStage::ColdStart, Machine::Off(_)) | (BudgetStage::ReadySession, Machine::Ready)
+        ) {
+            return Err("Boat state did not match the admission stage");
+        }
         let multiplier = info["billingMultiplier"]
             .as_f64()
             .filter(|n| *n > 0.0)
@@ -153,11 +165,12 @@ impl Boat<'_> {
             &limits,
             OffsetDateTime::now_utc(),
             requested.elapsed(),
+            stage,
             seconds,
             multiplier,
         ) {
             return Err(
-                "Boat cannot confirm a fresh zero-dollar personal quote with three included starts per rolling window and enough current-period runtime",
+                "Boat cannot confirm a fresh included personal capacity with three starts per rolling window and enough current-period runtime",
             );
         }
         Ok(())
@@ -204,6 +217,7 @@ fn included_quote(
     limits: &Value,
     now: OffsetDateTime,
     quote_age: Duration,
+    stage: BudgetStage,
     seconds: u32,
     multiplier: f64,
 ) -> bool {
@@ -216,6 +230,19 @@ fn included_quote(
     let slots = limits["activeSandboxes"]
         .as_u64()
         .zip(limits["maxActiveSandboxes"].as_u64());
+    let ready_at_capacity = matches!(stage, BudgetStage::ReadySession)
+        && slots.is_some_and(|(active, maximum)| active > 0 && active == maximum);
+    let admitted = if ready_at_capacity {
+        limits["canStart"].is_boolean()
+    } else {
+        limits["canStart"] == true
+            && slots.is_some_and(|(active, maximum)| {
+                active < maximum && (matches!(stage, BudgetStage::ColdStart) || active > 0)
+            })
+    };
+    let next_price = limits.get("nextStartDollars");
+    let unpaid = next_price.and_then(Value::as_f64) == Some(0.0)
+        || (ready_at_capacity && limits["canStart"] == false && next_price == Some(&Value::Null));
     let mut defaults = limits["machineTypes"]
         .as_array()
         .into_iter()
@@ -227,12 +254,12 @@ fn included_quote(
         && defaults.next().is_none();
 
     quote_age <= MAX_QUOTE_AGE
-        && limits["canStart"] == true
+        && admitted
         && ["teamId", "teamRole", "team", "nextSeat", "startWindowFull"]
             .iter()
             .all(|field| limits[*field].is_null())
         && (limits["linearSeats"].is_null() || limits["linearSeats"].as_u64() == Some(0))
-        && limits["nextStartDollars"].as_f64() == Some(0.0)
+        && unpaid
         && limits["keepGoing"]["enabled"] == false
         && matches!(
             limits["keepGoing"]["mode"].as_str(),
@@ -241,7 +268,6 @@ fn included_quote(
         && limits["wallet"]["balanceDollars"]
             .as_f64()
             .is_some_and(|balance| balance >= 0.0)
-        && slots.is_some_and(|(active, maximum)| active < maximum)
         && plan["vmHoursRemaining"].as_f64().is_some_and(|remaining| {
             remaining * 3600.0 >= f64::from(seconds) * multiplier
                 && allowance.is_some_and(|total| remaining <= total)
@@ -588,6 +614,7 @@ mod tests {
             &limits,
             now,
             Duration::from_secs(10),
+            BudgetStage::ColdStart,
             3600,
             1.0
         ));
@@ -595,6 +622,7 @@ mod tests {
             &limits,
             now,
             Duration::from_secs(11),
+            BudgetStage::ColdStart,
             3600,
             1.0
         ));
@@ -603,6 +631,7 @@ mod tests {
             &limits,
             one_hour_left,
             Duration::ZERO,
+            BudgetStage::ColdStart,
             3600,
             1.0
         ));
@@ -611,6 +640,7 @@ mod tests {
             &limits,
             under_35_minutes,
             Duration::ZERO,
+            BudgetStage::ColdStart,
             900,
             1.0
         ));

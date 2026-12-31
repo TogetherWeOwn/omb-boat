@@ -42,7 +42,8 @@ parent directories on operator storage independent of Boat and outside Git.
 
 ## Exercise the bookmark and unattended routine
 
-Use an empty state directory for each exercise. Allow about 55 minutes.
+Use an empty state directory for each exercise. Allow about 55 minutes. The
+drill fixes a 65-minute deadline at startup.
 
 ```sh
 product/acceptance/target/release/omb-acceptance exercise /private/drill.json /private/drill-state --confirm-owned-synthetic
@@ -52,18 +53,24 @@ The three Boat labels must resolve to exactly one owned personal sandbox.
 The Boat info reply must confirm the same ID and labels. The export-key-only
 status must identify the exact active `boatMachineId`. Before visiting the
 bookmark, the drill checks holds and an included-capacity quote. The quote
-must allow a zero-dollar start, with paid continuation disabled, three
-included starts per rolling window, and at least 35 minutes left in the
-current billing period. The first exercise preflight requires an hour of
-headroom. The quote is observational. The edge still checks capacity before
-each resume. The drill verifies anonymous admission while the sandbox is off.
+must show paid continuation disabled, three included starts per rolling
+window, and at least 35 minutes left in the current billing period. The
+first exercise preflight also requires a free slot, a zero-dollar start,
+and an hour of headroom. Once Boat confirms the target is ready, that
+target can occupy the last slot. Its quote can report an explicit null
+next-start price when starts are refused at full capacity. A positive
+price still fails. The quote is observational. The edge checks capacity
+again before every resume. The drill verifies anonymous admission while the sandbox is off.
 Two concurrent login clients each load the bookmark and read their own stock
 Home owner session.
 
 The drill saves a once-only native routine due 28 minutes after creation. Its script
 returns a unique state value. The drill watches the exact Boat sandbox and the
 read-only edge status through sleep and alarm wake. The armed alarm must match
-the routine's deadline minus the edge's seven-minute wake lead. The drill reads
+the routine's deadline minus the edge's seven-minute wake lead. Before
+the cold visit and after the final stop, a stock background alarm is valid
+only if it is absent or strictly later than the fixed 65-minute deadline.
+The drill reads
 the app after the due time and after Boat reports the sandbox ready. The
 routine's persisted run timestamp must fall before that first app read. The
 routine must record one quiet execution and disable itself. The drill waits
@@ -107,7 +114,9 @@ need a fresh exercise on an empty state directory for this version.
 product/acceptance/target/release/omb-acceptance recovery /private/replacement.json /private/drill-state --confirm-owned-synthetic
 ```
 
-The drill checks the replacement and the original pin before logging in. It
+The drill checks the replacement and the original pin before logging in.
+Recovery has its own fixed ten-minute window. A background alarm inside
+that window blocks recovery. The drill
 reads the exact restored receipt through the bookmark. It writes and reads
 back a new disabled routine on the replacement. If the write reply was lost,
 rerun the same command against that replacement. The drill can confirm the
