@@ -60,7 +60,7 @@ expect_failure 'failed to parse lock file'
 rm -- "$crate/Cargo.lock"
 cargo generate-lockfile --manifest-path "$crate/Cargo.toml"
 sed -i 's/version = "0.1.0"/version = "0.2.0"/' "$crate/Cargo.toml"
-expect_failure 'needs to be updated'
+expect_failure '--locked'
 manifest first >"$crate/Cargo.toml"
 
 mkdir -p "$crate/helper/src"
@@ -97,7 +97,7 @@ pub fn count() -> usize {
     vec![1, 2].len()
 }
 RUST
-expect_failure 'clippy::useless_vec'
+expect_failure 'useless use of'
 printf '#[test]\nfn works() {}\n' >"$crate/src/lib.rs"
 
 cat >"$edge/src/lib.rs" <<'RUST'
