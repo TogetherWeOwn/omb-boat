@@ -1,0 +1,580 @@
+use crate::{
+    Result,
+    app::{Reply, Web},
+    boat::{Machine, Period},
+    drill::{Environment, exercise, recovery},
+    local::{Config, State},
+};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, DirBuilder},
+    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+};
+
+const EPOCH: u64 = 1_800_000_000_000;
+const MINUTE: u64 = 60_000;
+const BOOKMARK: &str = "https://home.example.test";
+const OWNER: &str = "owner@example.test";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    AnonymousWake,
+    SameSession,
+    ForeignRedirect,
+    Guest,
+    BadCookie,
+    DuplicateEdgeResume,
+    WrongMachine,
+    MissingProviderResume,
+    DuplicateProviderResume,
+    NoScheduledWake,
+    StopWithoutAlarm,
+    MissingStop,
+    EarlyWake,
+    LateEffect,
+    WrongEffect,
+    DoubleEffect,
+    LostExerciseReply,
+    LostReplacementReply,
+    ReplacementDidNotWrite,
+}
+
+struct Fixtures {
+    fault: Fault,
+    now: AtomicU64,
+    inner: Mutex<Home>,
+}
+
+#[derive(Default)]
+struct Home {
+    original: Option<Value>,
+    fresh: Option<Value>,
+    visits: u64,
+    posts: u64,
+    login_posts: u64,
+    cold_start: Option<u64>,
+    final_read: Option<u64>,
+    replacement: bool,
+}
+
+impl Fixtures {
+    fn new(fault: Fault) -> Self {
+        Self {
+            fault,
+            now: AtomicU64::new(EPOCH + 1_000),
+            inner: Mutex::new(Home::default()),
+        }
+    }
+
+    fn replacement(&self) {
+        self.inner.lock().unwrap().replacement = true;
+    }
+
+    fn times(&self, home: &Home) -> Option<(u64, u64, u64)> {
+        let due = home.original.as_ref()?["schedule"]["at"].as_u64()?;
+        let first_stop = due - 14 * MINUTE;
+        let wake = due - 3 * MINUTE;
+        Some((due, first_stop, wake))
+    }
+
+    fn current_machine(&self, home: &Home) -> Machine {
+        let now = self.now.load(SeqCst);
+        if home.replacement {
+            return Machine::Ready;
+        }
+        let Some((_, stop, wake)) = self.times(home) else {
+            return if home.cold_start.is_some() {
+                Machine::Ready
+            } else {
+                Machine::Off
+            };
+        };
+        if home.final_read.is_some_and(|read| now >= read + 6 * MINUTE)
+            || (stop..wake).contains(&now)
+            || (self.fault == Fault::NoScheduledWake && now >= stop)
+        {
+            Machine::Off
+        } else {
+            Machine::Ready
+        }
+    }
+
+    fn status(&self, home: &Home, now: u64) -> Value {
+        if home.replacement {
+            return json!({"resumeRequests":0,"resumeAccepted":0,"stopRequests":0,"wakeAt":null,"generation":2,"paused":false,"boatMachineId":"bx_abcdefgh"});
+        }
+        let mut resume = u64::from(home.cold_start.is_some());
+        let mut stop = 0;
+        let mut alarm = None;
+        if let Some((_, first_stop, wake)) = self.times(home) {
+            if now >= first_stop {
+                stop = 1;
+                if self.fault != Fault::StopWithoutAlarm && now < wake {
+                    alarm = Some(wake);
+                }
+            }
+            if now >= wake && self.fault != Fault::NoScheduledWake {
+                resume += 1;
+            }
+        }
+        if self.fault == Fault::DuplicateEdgeResume && resume > 0 {
+            resume += 1;
+        }
+        if home.final_read.is_some_and(|read| now >= read + 6 * MINUTE) {
+            stop = 2;
+        }
+        json!({"resumeRequests":resume,"resumeAccepted":resume,"stopRequests":stop,
+               "wakeAt":alarm,"generation":stop,"paused":false,
+               "boatMachineId":if self.fault == Fault::WrongMachine { "bx_abcdefgh" } else { "bx_23456789" }})
+    }
+}
+
+fn reply(status: u16, body: Value) -> Reply {
+    Reply {
+        status,
+        body: body.to_string().into_bytes(),
+        ..Reply::default()
+    }
+}
+
+impl Web for Fixtures {
+    fn request(&self, path: &str, headers: &[(&str, &str)], body: Option<&str>) -> Result<Reply> {
+        let mut home = self.inner.lock().unwrap();
+        let now = self.now.load(SeqCst);
+        let header = |name| {
+            headers
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value)
+        };
+        match (path, body) {
+            ("/_omb/status", None) => {
+                assert!(header("origin").is_none());
+                assert!(header("authorization").is_some());
+                Ok(reply(200, self.status(&home, now)))
+            }
+            ("/_omb/export/head", None) => {
+                assert!(header("origin").is_none());
+                assert!(header("authorization").is_some());
+                Ok(reply(
+                    200,
+                    json!({"generation":2,"sha256":"a".repeat(64),"bytes":37}),
+                ))
+            }
+            ("/_omb/login", Some(body)) => {
+                assert_eq!(header("origin"), Some(BOOKMARK));
+                assert_eq!(body, format!("key={}", "o".repeat(43)));
+                home.login_posts += 1;
+                let mut login = reply(303, Value::Null);
+                let location = if self.fault == Fault::ForeignRedirect {
+                    "https://outside.example.test"
+                } else {
+                    "/"
+                };
+                login.headers.insert("location", location.parse().unwrap());
+                login.headers.insert("set-cookie", format!(
+                    "__Host-omb-edge=c{}; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Strict",
+                    home.login_posts,
+                ).parse().unwrap());
+                Ok(login)
+            }
+            ("/", None) if header("cookie").is_none() => {
+                if self.fault == Fault::AnonymousWake {
+                    home.cold_start = Some(now);
+                }
+                Ok(reply(401, Value::Null))
+            }
+            ("/", None) => {
+                if !home.replacement {
+                    assert!(home.login_posts >= 2);
+                }
+                home.cold_start.get_or_insert(now);
+                home.visits += 1;
+                let mut landing = reply(200, json!("homepage"));
+                landing
+                    .headers
+                    .insert("content-type", "text/html".parse().unwrap());
+                let index = header("cookie").unwrap().chars().last().unwrap();
+                let attrs = if self.fault == Fault::BadCookie {
+                    "Domain=example.test; Path=/; Max-Age=600; HttpOnly; SameSite=Lax"
+                } else {
+                    "Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
+                };
+                landing.headers.insert(
+                    "set-cookie",
+                    format!("omb_session_443_home=omb_sess_{index}; {attrs}")
+                        .parse()
+                        .unwrap(),
+                );
+                Ok(landing)
+            }
+            ("/api/auth/session", None) => {
+                let cookies = header("cookie").unwrap();
+                assert!(cookies.contains("__Host-omb-edge"));
+                assert!(cookies.contains("omb_session_443_home=omb_sess_"));
+                let id = if self.fault == Fault::SameSession {
+                    '1'
+                } else {
+                    cookies.chars().last().unwrap()
+                };
+                Ok(reply(
+                    200,
+                    json!({
+                        "kind":"session","via":"cookie","cloudHome":true,
+                        "cloudGuest":self.fault == Fault::Guest,"id":id.to_string(),
+                        "owner":OWNER, "scopes":["admin","client"],"expiresAt":now + 60 * MINUTE,
+                    }),
+                ))
+            }
+            ("/api/bots?messages=0", None) => {
+                assert!(header("cookie").is_some());
+                Ok(reply(200, json!({"bots":[{"id":"bot"}]})))
+            }
+            ("/api/routines", Some(body)) => {
+                assert_eq!(header("origin"), Some(BOOKMARK));
+                assert!(header("cookie").is_some());
+                home.posts += 1;
+                let mut routine: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(routine["runOnStartup"], false);
+                assert_eq!(routine["schedule"]["type"], "once");
+                assert!(
+                    routine["script"]["code"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("return { state: ")
+                );
+                assert!(routine.get("deliver").is_none());
+                routine.as_object_mut().unwrap().remove("runOnStartup");
+                if home.replacement {
+                    routine["id"] = json!("replacement");
+                    assert_eq!(routine["enabled"], false);
+                    routine["nextRunAt"] = Value::Null;
+                    if self.fault == Fault::ReplacementDidNotWrite {
+                        return Err("synthetic transport lost the write");
+                    }
+                    assert!(
+                        home.fresh.replace(routine.clone()).is_none(),
+                        "duplicated replacement POST"
+                    );
+                    if self.fault == Fault::LostReplacementReply {
+                        return Err("synthetic transport lost the reply");
+                    }
+                } else {
+                    routine["id"] = json!("original");
+                    assert_eq!(routine["enabled"], true);
+                    routine["nextRunAt"] = routine["schedule"]["at"].clone();
+                    assert!(
+                        home.original.replace(routine.clone()).is_none(),
+                        "duplicated exercise POST"
+                    );
+                    if self.fault == Fault::LostExerciseReply {
+                        return Err("synthetic transport lost the reply");
+                    }
+                }
+                Ok(reply(201, json!({"routine":routine})))
+            }
+            ("/api/routines", None) => {
+                assert!(header("cookie").is_some());
+                if !home.replacement
+                    && let Some((due, _, _)) = self.times(&home)
+                    && now >= due
+                {
+                    assert_eq!(
+                        home.visits, 2,
+                        "a bookmark visit occurred during the unattended interval"
+                    );
+                    home.final_read.get_or_insert(now);
+                    let old = home.original.as_mut().unwrap();
+                    let code = old["script"]["code"].as_str().unwrap();
+                    let marker: Value = serde_json::from_str(
+                        code.strip_prefix("return { state: ")
+                            .unwrap()
+                            .strip_suffix(" };")
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    old["enabled"] = json!(false);
+                    old["nextRunAt"] = Value::Null;
+                    let at = if self.fault == Fault::LateEffect {
+                        now
+                    } else {
+                        due + 1
+                    };
+                    let runs = if self.fault == Fault::DoubleEffect {
+                        2
+                    } else {
+                        1
+                    };
+                    let marker = if self.fault == Fault::WrongEffect {
+                        json!("different")
+                    } else {
+                        marker
+                    };
+                    old["scriptRun"] =
+                        json!({"at":at,"outcome":"quiet","runs":runs,"state":marker});
+                }
+                let routines: Vec<_> = home.original.iter().chain(home.fresh.iter()).collect();
+                Ok(reply(200, json!({"routines":routines})))
+            }
+            _ => panic!("unexpected synthetic request"),
+        }
+    }
+}
+
+impl Environment for Fixtures {
+    fn guard(&self) -> Result<()> {
+        Ok(())
+    }
+    fn budget(&self, _: u64, _: f64) -> Result<()> {
+        Ok(())
+    }
+    fn machine(&self) -> Result<Machine> {
+        Ok(self.current_machine(&self.inner.lock().unwrap()))
+    }
+    fn periods(&self, _: u64, _: u64) -> Result<Vec<Period>> {
+        let home = self.inner.lock().unwrap();
+        if self.fault == Fault::MissingProviderResume {
+            return Ok(vec![]);
+        }
+        let Some(start) = home.cold_start else {
+            return Ok(vec![]);
+        };
+        let now = self.now.load(SeqCst);
+        let stop = self
+            .times(&home)
+            .filter(|(_, stop, _)| now >= *stop)
+            .map(|(_, stop, _)| stop);
+        let mut periods = vec![Period {
+            start,
+            end: stop,
+            first: false,
+            stop_id: stop
+                .filter(|_| self.fault != Fault::MissingStop)
+                .map(|_| "stop-cold".into()),
+        }];
+        if self.fault == Fault::DuplicateProviderResume {
+            periods.push(Period {
+                start,
+                end: None,
+                first: false,
+                stop_id: None,
+            });
+        }
+        if let Some((_, _, wake)) = self.times(&home)
+            && now >= wake
+        {
+            let end = home
+                .final_read
+                .map(|at| at + 6 * MINUTE)
+                .filter(|end| now >= *end);
+            periods.push(Period {
+                start: if self.fault == Fault::EarlyWake {
+                    wake - 1
+                } else {
+                    wake
+                },
+                end,
+                first: false,
+                stop_id: end.map(|_| "stop-scheduled".into()),
+            });
+        }
+        Ok(periods)
+    }
+    fn now(&self) -> Result<u64> {
+        Ok(self.now.load(SeqCst))
+    }
+    fn elapsed(&self) -> u64 {
+        self.now.load(SeqCst) - EPOCH
+    }
+    fn sleep(&self, millis: u64) {
+        self.now.fetch_add(millis, SeqCst);
+    }
+}
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "omb-acceptance-{}",
+            crate::local::marker().unwrap()
+        ));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+
+    fn config(&self, machine: &str) -> Config {
+        let path = self.0.join("config.json");
+        fs::write(
+            &path,
+            json!({
+                "syntheticTarget":true,"publicOrigin":BOOKMARK,"ownerEmail":OWNER,
+                "ownerKey":"o".repeat(43),"exportKey":"e".repeat(43),
+                "boatCli":"/private/boat", "boatMachineId":machine,
+                "boatProjectLabel":"fixture","boatTaskLabel":"synthetic",
+                "boatHoldFile":"/private/keep", "boatReadKey":"boat_fixture",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        Config::load(&path).unwrap()
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn exercises_and_recovers_the_same_bookmark() {
+    let dir = Temp::new();
+    let state = State::open(&dir.0).unwrap();
+    let io = Fixtures::new(Fault::None);
+    let primary = dir.config("bx_23456789");
+    let replacement = dir.config("bx_abcdefgh");
+    assert_eq!(exercise(&io, &primary, &state), Ok(()));
+    assert_eq!(io.inner.lock().unwrap().posts, 1);
+    assert!(recovery(&io, &primary, &state).is_err());
+    io.replacement();
+    assert_eq!(recovery(&io, &replacement, &state), Ok(()));
+    assert_eq!(recovery(&io, &replacement, &state), Ok(()));
+    assert_eq!(io.inner.lock().unwrap().posts, 2);
+}
+
+#[test]
+fn rejects_impossible_successes_and_records_no_recovery_checkpoint() {
+    for (fault, error) in [
+        (
+            Fault::AnonymousWake,
+            "edge resume requests and acceptances disagree with the drill",
+        ),
+        (
+            Fault::SameSession,
+            "the cold visits did not obtain two independent stock Home sessions",
+        ),
+        (
+            Fault::ForeignRedirect,
+            "owner login did not redirect to the same bookmark",
+        ),
+        (
+            Fault::Guest,
+            "stock Home did not return a current owner session",
+        ),
+        (
+            Fault::BadCookie,
+            "invalid or duplicate secure bookmark cookie",
+        ),
+        (
+            Fault::WrongMachine,
+            "edge status did not bind the exact dedicated Boat sandbox",
+        ),
+        (
+            Fault::DuplicateEdgeResume,
+            "edge resume requests and acceptances disagree with the drill",
+        ),
+        (
+            Fault::MissingProviderResume,
+            "Boat did not record exactly one cold resume",
+        ),
+        (
+            Fault::DuplicateProviderResume,
+            "Boat did not record exactly one cold resume",
+        ),
+        (
+            Fault::NoScheduledWake,
+            "scheduled wake missed the evidence window",
+        ),
+        (
+            Fault::StopWithoutAlarm,
+            "Home slept without a confirmed future alarm for this routine",
+        ),
+        (
+            Fault::MissingStop,
+            "Boat wake and stop periods contradict the cold or unattended evidence",
+        ),
+        (
+            Fault::EarlyWake,
+            "Boat wake and stop periods contradict the cold or unattended evidence",
+        ),
+        (
+            Fault::LateEffect,
+            "routine did not persist exactly one quiet effect before the app visit",
+        ),
+        (
+            Fault::WrongEffect,
+            "routine did not persist exactly one quiet effect before the app visit",
+        ),
+        (
+            Fault::DoubleEffect,
+            "routine did not persist exactly one quiet effect before the app visit",
+        ),
+    ] {
+        let dir = Temp::new();
+        let state = State::open(&dir.0).unwrap();
+        let primary = dir.config("bx_23456789");
+        assert_eq!(
+            exercise(&Fixtures::new(fault), &primary, &state),
+            Err(error)
+        );
+        assert!(!dir.0.join("exercise.completed").exists());
+    }
+}
+
+#[test]
+fn lost_exercise_reply_cannot_replay_or_authorize_recovery() {
+    let dir = Temp::new();
+    let state = State::open(&dir.0).unwrap();
+    let primary = dir.config("bx_23456789");
+    let io = Fixtures::new(Fault::LostExerciseReply);
+    assert!(exercise(&io, &primary, &state).is_err());
+    assert!(exercise(&io, &primary, &state).is_err());
+    assert_eq!(io.inner.lock().unwrap().posts, 1);
+    assert!(!dir.0.join("exercise.completed").exists());
+}
+
+#[test]
+fn recovery_reconciles_a_lost_reply_without_resending_and_rejects_missing_write() {
+    for (fault, expected) in [
+        (Fault::LostReplacementReply, true),
+        (Fault::ReplacementDidNotWrite, false),
+    ] {
+        let dir = Temp::new();
+        let state = State::open(&dir.0).unwrap();
+        let primary = dir.config("bx_23456789");
+        let replacement = dir.config("bx_abcdefgh");
+        let mut io = Fixtures::new(Fault::None);
+        exercise(&io, &primary, &state).unwrap();
+        io.replacement();
+        io.fault = fault;
+        assert!(recovery(&io, &replacement, &state).is_err());
+        assert_eq!(recovery(&io, &replacement, &state).is_ok(), expected);
+        assert_eq!(io.inner.lock().unwrap().posts, 2);
+        assert_eq!(dir.0.join("recovery.completed").exists(), expected);
+    }
+}
+
+#[test]
+fn protected_files_reject_permission_errors_symlinks_and_reentry() {
+    let dir = Temp::new();
+    let state = State::open(&dir.0).unwrap();
+    assert!(State::open(&dir.0).is_err());
+    let _ = dir.config("bx_23456789");
+    let config_file = dir.0.join("config.json");
+    let symlink_file = dir.0.join("symlink.json");
+    symlink(&config_file, &symlink_file).unwrap();
+    assert!(Config::load(&symlink_file).is_err());
+    fs::set_permissions(&config_file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(Config::load(&config_file).is_err());
+    state.record("reserved", &true).unwrap();
+    assert!(state.record("reserved", &false).is_err());
+    assert_eq!(state.read::<bool>("reserved"), Ok(Some(true)));
+}

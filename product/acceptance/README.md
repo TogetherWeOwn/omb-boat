@@ -1,0 +1,108 @@
+# Exercise a disposable Home on Boat
+
+Use `omb-acceptance` on the operator's Linux machine after independent review
+of the integrated release. Prepare a dedicated, disposable stock personal Home
+with one default bot, no routines, and no model or external messaging credentials.
+Start with the exact Boat sandbox archived and the edge active with no alarm.
+Reserve included Boat capacity for the drill and keep other clients off the
+bookmark. Use an operator clock synchronized to UTC. The deployed edge must
+enforce zero-cost admission on each real resume.
+
+## Set up the operator files
+
+Build with Rust 1.89 or newer, a C toolchain, and CMake for the TLS dependency.
+Use the official Boat CLI and its normal operator authentication for read-only
+machine and limit checks. Set the CLI's wallet scope to the one used by the edge.
+Install a separate Boat key scoped to `sandbox.read` on the dedicated sandbox.
+The drill uses that key only for the [wake ledger](https://docs.boat.dev/api/reference/sandboxes/list-sandbox-periods)
+and [stop receipts](https://docs.boat.dev/api/reference/sandboxes/get-stop).
+
+```sh
+cargo build --release --workspace --locked --manifest-path product/acceptance/Cargo.toml
+install -d -m 700 /private/drill-state
+```
+
+Create `/private/drill.json` with mode 0600 in the operator's private directory.
+Set these keys in that file. Keep the file, the state directory and their
+parent directories on operator storage independent of Boat and outside Git.
+
+| Key | Value |
+| --- | --- |
+| `syntheticTarget` | `true` for the reviewed, disposable stock Home |
+| `publicOrigin` | The deployed bookmark's exact HTTPS origin, with no trailing slash |
+| `ownerEmail` | The synthetic Home's configured owner address |
+| `ownerKey`, `exportKey` | The edge login key and the separate private export key |
+| `boatCli` | Absolute path to the verified official Boat executable |
+| `boatMachineId` | Exact dedicated Boat sandbox ID |
+| `boatProjectLabel`, `boatTaskLabel` | Exact values of the sandbox's `project` and `task` labels |
+| `boatHoldFile` | The absolute path to the operator host's Boat hold list. On the shared host this is `~/.local/state/boat-clean/keep` with the home directory expanded |
+| `boatReadKey` | A scoped, read-only key for the exact Boat sandbox |
+
+## Exercise the bookmark and unattended routine
+
+Use an empty state directory for each exercise. Allow about 45 minutes.
+
+```sh
+product/acceptance/target/release/omb-acceptance exercise /private/drill.json /private/drill-state --confirm-owned-synthetic
+```
+
+The drill checks ownership, labels, holds, included duration, included starts,
+and zero next-start cost before visiting the bookmark. The export-key-only
+status must identify the exact active `boatMachineId`. The drill verifies
+anonymous admission while the sandbox is off. Two concurrent login clients each load
+the bookmark and read their own stock Home owner session.
+
+The drill saves a once-only native routine whose script returns a unique state
+value. It watches the exact Boat sandbox and the read-only edge status through
+sleep and alarm wake. It first reads the app after the due time and after Boat
+reports the sandbox ready. The routine's persisted run timestamp must fall
+before that first app read. The routine must record one quiet execution and
+disable itself. The drill waits for the next stop and saves the committed
+backup pin. Each wake must appear once in the Boat ledger and the edge counters.
+For each stop, the ledger must identify the completed normal provider stop.
+
+On success the output begins `PASS exercise`. The private checkpoint contains
+the accepted pin and exact routine receipt. `INCOMPLETE` identifies where the
+drill lost or rejected evidence. Keep the private state for diagnosis. An
+interrupted exercise requires a new disposable target and empty state directory.
+This avoids repeating a routine write that may already have reached the app.
+
+## Verify the controlled replacement
+
+Give the accepted pin to the operator through the private handoff. The
+operator independently exports and verifies that pin, fences the original,
+restores a clean replacement, and activates it at the same origin. Use a new
+protected config with the replacement's exact Boat ID, labels, read-only
+key, and rotated edge keys. Keep the original state directory.
+
+```sh
+product/acceptance/target/release/omb-acceptance recovery /private/replacement.json /private/drill-state --confirm-owned-synthetic
+```
+
+The drill checks the replacement and the original pin before logging in. It
+reads the exact restored receipt through the bookmark. It writes and reads
+back a new disabled routine on the replacement. If the write reply was lost,
+rerun the same command against that replacement. The drill can confirm the
+existing exact write by reading it. If the replacement has gone idle, wait
+for the operator to confirm it is ready again before retrying. An absent,
+duplicate, or changed write leaves the result incomplete.
+
+The caller supplies the controlled replacement and independent fencing evidence.
+This drill verifies the app data present in the accepted backup and one new
+app write. It does not measure loss between backups, test WebSockets, or
+exercise active-work shutdown refusal. It relies on the operator to keep the
+bookmark free of outside traffic during the unattended interval. Use separate
+release checks for the remaining behavior.
+
+## Check the CLI with synthetic fixtures
+
+```sh
+cargo fmt --all --check --manifest-path product/acceptance/Cargo.toml
+cargo test --workspace --locked --all-targets --manifest-path product/acceptance/Cargo.toml
+cargo clippy --workspace --locked --all-targets --manifest-path product/acceptance/Cargo.toml -- -D warnings
+```
+
+The fixtures cover old and replacement state, interrupted writes, and
+impossible successes including duplicated resumes, missing normal stops,
+reused or guest sessions, and a receipt produced at the first app read.
+They use no Boat account, deployment, browser, or stock Home.
