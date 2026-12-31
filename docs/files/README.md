@@ -54,14 +54,18 @@ and [VFS caching](https://rclone.org/commands/rclone_mount/#vfs-file-caching).
 
 ## Enable and verify
 
-Follow the [runtime host contract](../files.md) and install both release
-binaries. Before switching an existing Home, drain it, verify a current
-encrypted export, and pause ingress using the [operator](../operations.md).
+Follow the [runtime host contract](../files.md) and stage both release
+binaries. Before switching an existing Home, drain it, pause ingress
+using the [operator](../operations.md), and verify a current encrypted export.
 Do not interrupt an active turn or an outstanding backup lease. Retain the
-previous stopped container, runtime configuration and executable as a set.
-With the old supervisor stopped and the container name free, enable
-`filesMount` and start the new supervisor. Verify the running container
-before resuming ingress.
+previous stopped container, runtime configuration, checksum manifest and
+executable as a set. Keep automatic restart off on the retained container.
+When changing the runtime binary on the same machine, follow the
+[operator switch procedure](../../product/operator/README.md#confirm-a-runtime-switch-on-the-same-boat)
+to verify the pause and record the changed digest. Stop the old supervisor
+and free the container name before switching. Preserve the existing
+origins and data directory when enabling `filesMount`. Start the new
+supervisor and verify the running container before resuming ingress.
 
 ```sh
 container=omb-boat-runtime-home
@@ -95,7 +99,8 @@ hash to the original. Verify the next planned sleep and cold wake.
   generates a local-only runtime configuration by default.
 - To roll back, first confirm uploads have reached R2 and retain a separate
   copy of anything needed locally. Pause and drain, stop the new supervisor
-  and container, restore the previous set and check local readiness before
-  resuming. Leave the bucket and cache intact. A rollback of the local state
+  and container, restore the previous set, confirm the reverse runtime switch
+  if the upgrade was recorded, and check local readiness before resuming.
+  Leave the bucket and cache intact. A rollback of the local state
   does not rewind R2. The live bucket is independent storage and provides no
   historical recovery of overwritten or deleted files by itself.

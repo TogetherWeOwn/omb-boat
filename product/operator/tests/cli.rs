@@ -433,6 +433,42 @@ fn confirm_runtime_records_same_machine_switch_replays_and_rolls_back() {
 }
 
 #[test]
+fn confirmed_runtime_and_custom_app_origin_survive_fenced_recovery() {
+    let lab = Lab::with_app_origin();
+    let next = lab.pause_for_runtime_switch();
+    let initial = lab.bindings();
+    lab.stage_runtime(&next);
+    let confirm = lab.confirm_runtime_args(&lab.runtime, &next);
+    lab.ok(&confirm);
+    lab.ok(&confirm);
+    lab.assert_app_config("bx_sample1", Some(APP_ORIGIN));
+    assert_eq!(lab.bindings(), initial);
+
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    let recover = [
+        "recover",
+        "--runtime",
+        next.to_str().unwrap(),
+        "--vault",
+        lab.vault(),
+    ];
+    lab.ok(&recover);
+    lab.ok(&recover);
+    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
+    assert_eq!(lab.count("boat:new"), 2);
+    assert!(lab.settings()["machine"].get("runtime_switch").is_none());
+    lab.ok(&["start"]);
+    lab.issue();
+    let replacement = lab.bindings();
+    assert_ne!(replacement["BOAT_MACHINE_ID"], initial["BOAT_MACHINE_ID"]);
+    for key in ["PUBLIC_ORIGIN", "BOOKMARK_ORIGIN", "OMB_CLOUD_MACHINE_ID"] {
+        assert_eq!(replacement[key], initial[key]);
+    }
+    lab.provider_change(|p| p["workerMachine"] = replacement["BOAT_MACHINE_ID"].clone());
+    lab.ok(&["activate", "--vault", lab.vault()]);
+}
+
+#[test]
 fn confirm_runtime_rejects_unconfirmed_stale_or_conflicting_evidence() {
     let lab = Lab::new();
     let next = lab.pause_for_runtime_switch();
