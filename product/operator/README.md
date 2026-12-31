@@ -224,11 +224,10 @@ bindings, durable namespace, Home data and identity, and installed Vault
 executable.
 
 The Worker must report its current `pauseId` in authenticated
-`GET /_omb/status` for the confirmed pause on the bound machine. The
-Worker in this revision omits that field, so the operator refuses to
-record a switch against it. Check this prerequisite before staging a
-binary. A saved response to the original pause request cannot establish
-which pause is current.
+`GET /_omb/status` for the confirmed pause on the bound machine. Use a
+Worker revision that provides this field and check it before staging a
+binary. The operator requires the live ID to match the journaled pause
+both before and after the Boat readback.
 
 1. Retain trusted local copies of the previous and reviewed replacement
    runtime binaries and the unchanged Vault binary. Use the official

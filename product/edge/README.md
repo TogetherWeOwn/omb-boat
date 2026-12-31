@@ -113,12 +113,17 @@ That delay covers a crash before dispatch. Boat has no resume idempotency
 key, so a provider that hides a pending resume past this window can still
 receive a second request. There is no automatic replacement.
 
-Read `GET /_omb/status` using `Authorization: Bearer EXPORT_KEY` without
-an Origin header. The private, uncached JSON includes `boatMachineId`,
+Read `GET /_omb/status` on the primary origin using
+`Authorization: Bearer EXPORT_KEY` without an Origin header.
+The private, uncached JSON includes `boatMachineId`,
 `paused`, `generation`, `wakeAt` (Unix milliseconds or null),
 `resumeRequests`, `resumeAccepted`, `lastResumeHttpStatus`, `lastActivation`
-and `stopRequests`. Reading it makes no Boat or app request, schedules no
-alarm and writes no state. Keep the entire response private.
+and `stopRequests`. A confirmed pause also includes the current `pauseId`,
+the 32-character ID acknowledged by the pause request. Status omits it
+while active or draining and for legacy or malformed pause markers.
+`lastActivation` describes a committed activation while active. Reading
+status makes no Boat or app request, schedules no alarm and writes no state.
+Keep the entire response private.
 
 The Worker records each resume dispatch before sending it. Boat's documented
 HTTP 202 increments the acceptance count immediately. A quick resume in the

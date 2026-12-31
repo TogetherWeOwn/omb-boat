@@ -470,7 +470,9 @@ is pending, it can replay the saved request. The Worker refuses a stale
 request after a newer pause or pin. An active Worker with a missing or
 different receipt leaves activation unresolved. While paused, status still
 identifies the recorded writer after replacement bindings are deployed.
-Committed activation switches the reported ID.
+During a confirmed pause, authenticated status also includes the current
+`pauseId`. A new pause replaces that value. Committed activation switches
+the reported writer and omits the top-level pause ID.
 
 ## Change credentials, update or roll back
 
@@ -495,6 +497,19 @@ key for old generations. Use `bindings` for initial key issuance and
 replacement preserves owner and export access and also supports runtime
 or Vault upgrades after checking archive compatibility. `install`
 refuses changed binary hashes for an existing incarnation.
+
+### Confirm a runtime switch on the original Boat
+
+Use the [operator runtime switch runbook](../product/operator/README.md#confirm-a-runtime-switch-on-the-same-boat)
+for a separately approved upgrade or rollback with the same Home identity
+and unchanged Vault. During the approved pause, confirm that authenticated
+status on the primary origin reports the exact pause ID recorded by the
+operator. Verify and pin the Worker's current backup before staging the
+runtime. After the manual switch, `op confirm-runtime` checks the same
+machine and pause, the verified pin, and the live executable and manifest
+digests before recording the new runtime hash. Repeat the exact command
+if its reply is lost. Verify readiness and identity before resuming the
+Worker with the same-machine procedure below.
 
 ### Same-machine key renewal
 
