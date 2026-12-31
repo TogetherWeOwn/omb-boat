@@ -237,9 +237,16 @@ for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TT
       [{team:null,access:"use"},{}],
       [{team:null},{teamId:organization.id}],
       [{team:null},{team:organization}],
+      [{team:null},{teamRole:"owner"}],
+      [{team:null},{teamRole:""}],
+      [{team:null},{teamRole:42}],
+      [{team:null},{hasSeatPlan:true}],
+      [{team:null},{linearSeats:1}],
+      [{team:null},{nextSeat:{}}],
+      [{team:null,teamRole:"member"},{}],
     ]
     for (const [ownership,wallet] of cases) {
-      Object.assign(sandbox,{teamId:undefined,visibility:null,access:"owner"},ownership)
+      Object.assign(sandbox,{teamId:undefined,teamRole:undefined,visibility:null,access:"owner"},ownership)
       lab.capacity={...limits(),...wallet}
       const start=lab.calls.length
       const response=await lab.visit("/app")
@@ -249,7 +256,8 @@ for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TT
       assert.equal(received[0].path,"/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID)
       assert.ok(received.every(c=>c.path.startsWith("/api/v1/")))
     }
-    lab.capacity=limits()
+    delete sandbox.teamRole
+    lab.capacity={...limits(),hasSeatPlan:false,linearSeats:0,nextSeat:null}
     const result=await lab.visit("/app")
     const mutations=lab.calls.filter(c=>c.method!=="GET")
     assert.equal(mutations.length,1)
