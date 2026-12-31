@@ -114,7 +114,8 @@ pilot in that sandbox.
    the Home container. The timer starts it three minutes before the due
    time so the stock script's two-minute boot guard can expire. After the
    due time the example verifies a newer boot and reads back one
-   persisted quiet receipt created before the first post-wake HTTP request.
+   persisted quiet receipt created before the pilot's first HTTP request
+   after wake.
 5. If a run fails, keep its state and confirm the named synthetic container
    and timer status before retrying. Reuse the same Boat VM. Stop the
    failed synthetic container if you need to release port 8080, then choose
