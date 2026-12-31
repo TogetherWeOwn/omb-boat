@@ -46,6 +46,7 @@ Worker secrets and out of Git, logs and build output.
 | OWNER_EMAIL | Personal Home owner address |
 | OMB_CLOUD_MACHINE_ID | Stable stock Home identity across Boat replacements |
 | OMB_CLOUD_BOOTSTRAP_SECRET | Stock Home signing secret, separate from the other keys |
+| BOOKMARK_ORIGIN | Optional exact HTTPS browser origin, such as `https://bookmark.example.com` |
 
 Generate each personal, administrator and supervisor key from 32 random bytes, encoded as
 unpadded base64url. Authenticate at the root with a form POST. The signed
@@ -54,6 +55,31 @@ The private supervisor must strip the port cookie and runtime header,
 restore the public Host and Origin, and protect all upstream paths.
 Expose only its loopback listener through Boat private hosting. Never
 publish the port token in a link.
+
+### Custom bookmark
+
+Keep `PUBLIC_ORIGIN` at the deployed workers.dev origin for the runtime,
+operator status, exports, pause and activation. Attach one custom hostname
+to the same Worker and keep the same `HOME` namespace, controller and
+cron. The [operations guide](../../docs/operations.md#add-a-custom-bookmark)
+covers Cloudflare setup, preserving the binding and rolling it back.
+
+`BOOKMARK_ORIGIN` takes a lowercase ASCII DNS hostname with `https://` and
+no port, path, trailing slash, credentials, query, fragment or wildcard.
+Boat, workers.dev and private-use hostnames such as `.invalid` are refused.
+An unset or invalid binding leaves only the workers.dev origin available.
+
+Open the custom bookmark directly and enter the same owner key there.
+Each hostname gets its own host-only edge and stock session cookies.
+Keep existing workers.dev sessions on that host. The same-origin checks
+apply on both hosts, including login, writes and WebSockets.
+
+The proxy serves approved relative redirects and redirects to the
+canonical or private Boat origin on the visitor's host. A redirect to the
+custom hostname is allowed for visitors already on that hostname.
+Destinations with user info, authorities that require normalization or
+a `_token` parameter are refused. The runtime still sends the canonical
+Host and rewrites a supplied Origin to the canonical origin.
 
 ## Wake behavior
 

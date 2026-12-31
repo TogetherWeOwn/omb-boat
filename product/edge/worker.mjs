@@ -41,6 +41,7 @@ export default {
   async fetch(req, env) {
     try {
       const url = new URL(req.url)
+      if (!req.url.startsWith(url.origin + "/")) return denied()
       const h = req.headers
       const route = ingress(settings(env),JSON.stringify({
         site:url.origin, path:decodeURIComponent(url.pathname), query:!!url.search,
@@ -88,9 +89,16 @@ async function proxy(req, env) {
   const out = new Headers(response.headers)
   const location = out.get("location")
   if (location) {
-    const target = new URL(location, req.url)
-    if (!allow_redirect(settings(env),target.origin,target.searchParams.has("_token"))) return denied()
-    out.set("location", env.PUBLIC_ORIGIN + target.pathname + target.search + target.hash)
+    if (/[\u0000-\u0020\u007f\\]/.test(location)) return denied()
+    const target = URL.parse(location, req.url)
+    if (!target) return denied()
+    // Compare the written authority before URL parsing can hide credentials, ports or host aliases.
+    const authority = /^(?:[a-z][a-z\d+.-]*:)?\/\/[^/?#]*/i.exec(location)?.[0]
+    if (authority
+      ? authority !== target.origin && authority !== "//" + target.host
+      : /^[a-z][a-z\d+.-]*:/i.test(location)) return denied()
+    if (!allow_redirect(settings(env),url.origin,target.origin,target.searchParams.has("_token"))) return denied()
+    out.set("location", url.origin + target.pathname + target.search + target.hash)
   }
   out.delete("set-cookie")
   for (const value of response.headers.getAll("set-cookie")) {

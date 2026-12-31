@@ -247,6 +247,61 @@ receive HTTP 403. The current Worker sets `Referrer-Policy: same-origin`
 on the owner form and keeps the exact same-origin POST check. Missing,
 null and other origins are still refused.
 
+### Add a custom bookmark
+
+Keep the deployed workers.dev address set in `PUBLIC_ORIGIN`, the runtime
+and the operator. Plan one exact custom hostname within an active
+Cloudflare zone you control. The hostname can appear in public certificate
+transparency logs. Keep its value out of Git and public release evidence.
+
+1. In Cloudflare, select the existing Worker under **Workers & Pages**.
+   Open **Settings → Domains & Routes → Add → Custom Domain** and enter
+   the hostname without its scheme. Cloudflare creates the DNS record
+   and certificate. Confirm the hostname is available before attaching
+   it. Keep the existing workers.dev route and Durable Object namespace.
+2. Deploy approved alias-capable code to that same Worker with
+   `BOOKMARK_ORIGIN` and the 11 operator-provided secrets. Use the exact
+   HTTPS origin without a trailing slash. The synthetic example
+   `https://bookmark.example.com` shows the format. Use the protected
+   file procedure below for this deployment and later renewals.
+3. After DNS and TLS are active, open the custom bookmark directly.
+   Enter the same owner key to start a separate host-bound session.
+   Check login, page loads, writes, WebSocket traffic and redirects on
+   the custom host. Check the existing workers.dev session and run
+   operator status on workers.dev. Requests for operator routes on the
+   custom hostname must return HTTP 403. Record results privately.
+
+[Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+
+Keep a mode-0600 JSON file `bookmark_file` with the single
+`BOOKMARK_ORIGIN` property. For every deployment, start with the latest
+operator-generated `bindings_file`, including the candidate file during
+renewal and the replacement file after a restore. In a private terminal,
+make a fresh mode-0600 `deploy_bindings` file for Wrangler.
+
+```sh
+(
+  umask 077
+  set -C
+  jq -se '.[0] + {BOOKMARK_ORIGIN: (.[1].BOOKMARK_ORIGIN | strings | select(length > 0))}' \
+    "$bindings_file" "$bookmark_file" > "$deploy_bindings"
+)
+```
+
+After that command succeeds, use `deploy_bindings` as the
+`--secrets-file` for the deployment. Keep the generated operator file
+intact and retain the current binding-file reference privately. Deploying
+with a secrets file preserves omitted secrets, so omission alone leaves
+an existing alias binding in place.
+
+To roll back only the custom bookmark, detach its Custom Domain from the
+Worker and remove `BOOKMARK_ORIGIN` from the active Worker secrets and
+private deploy input. Keep the workers.dev route, current operator
+bindings, active sandbox and namespace. Verify the canonical bookmark
+and operator status after the change. If rolling back Worker code to a
+revision without alias support, use the [code rollback checks](#cancel-a-planned-pause-or-roll-back-code)
+and verify the custom hostname is no longer serving.
+
 ## Sleep, alarms and independent backups
 
 When native power reports idle, the Worker requests fresh, signed sleep
@@ -420,7 +475,9 @@ and use the current machine's complete bindings when deploying compatible
 Worker code. Check compatibility with the newest stored archive format and
 operator state. A deployment keeps omitted Cloudflare secrets. Supply the
 intended values explicitly and retire superseded credentials at their issuer
-under the approved change.
+under the approved change. If a custom bookmark is active, preserve
+`BOOKMARK_ORIGIN` alongside the 11 operator secrets using the
+[private deployment file](#add-a-custom-bookmark).
 
 Rotating `OWNER_KEY` invalidates the edge login cookie. A changed
 `EXPORT_KEY` must match operator maintenance and export access. Treat the
@@ -469,11 +526,13 @@ renewal or invoking fencing.
    writes separate candidate bindings. Keep the old bindings and the
    protected creation response. If staging is interrupted, repeat
    with the same response.
-4. Deploy the candidate file through the approved private flow to
-   the same Worker and namespace. Verify in Cloudflare that the exact
-   revision populated from the candidate file serves all bookmark
-   traffic and handles alarms and cron. Test the private bookmark and
-   Home readiness. Authenticated Worker status confirms the sandbox.
+4. Deploy the candidate bindings through the approved private flow to
+   the same Worker and namespace. Preserve `BOOKMARK_ORIGIN` in the
+   private deploy file when a custom bookmark is active. Verify in
+   Cloudflare that the exact revision populated from the candidate file
+   serves all bookmark traffic and handles alarms and cron. Test the
+   private bookmark and Home readiness. Authenticated Worker status
+   confirms the sandbox.
    Use deployment evidence to confirm the installed key. If the deploy
    reply is delayed or lost, resolve the active revision before committing.
 5. Set `candidate_key_id` from `apiKey.id` in the protected creation
@@ -563,6 +622,10 @@ For the Worker run its compiled-Wasm tests from `product/edge`
 (`./build.sh`, `npm ci --ignore-scripts`, then `npm test`). The native
 component tests use `cargo test --locked --all-targets --manifest-path`
 with their respective `Cargo.toml` paths. Local checks exercise fixtures.
+For custom bookmark changes, check both hostnames, an unset or invalid
+alias, cross-origin refusals, session isolation, redirect confinement and
+one shared wake on workerd. For an approved live attachment, repeat the
+browser and operator checks in [Add a custom bookmark](#add-a-custom-bookmark).
 
 For a separately authorized live drill on a disposable Home, prepare
 the exact config described in the acceptance README at the revision below.

@@ -29,6 +29,43 @@ fn domain(value: &str, suffix: &str) -> bool {
         })
 }
 
+fn bookmark_origin(value: &str) -> bool {
+    let Some(host) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((_, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    host.len() <= 253
+        && tld.starts_with(|c: char| c.is_ascii_lowercase())
+        && !matches!(
+            tld,
+            "alt"
+                | "arpa"
+                | "example"
+                | "internal"
+                | "invalid"
+                | "local"
+                | "localhost"
+                | "onion"
+                | "test"
+        )
+        && !["boat.dev", "workers.dev"].iter().any(|suffix| {
+            host == *suffix
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
 pub fn configured(env: &Io) -> bool {
     let port = env.setting("BOAT_PORT_AUTH");
     let id = env.setting("BOAT_MACHINE_ID");
@@ -74,16 +111,17 @@ struct Request {
 }
 
 impl Request {
-    fn route(&self, owner: &str, export: &str, now: f64) -> Route {
+    fn route(&self, primary: bool, owner: &str, export: &str, now: f64) -> Route {
         if self.token || self.cross_site {
             return Route::Deny;
         }
         let path = self.path.to_ascii_lowercase();
-        if !self.query
-            && !self.upgrade
-            && self.origin.is_none()
+        if (!primary || (!self.query && !self.upgrade && self.origin.is_none()))
             && auth::export_allowed(export, &self.authorization)
         {
+            if !primary {
+                return Route::Deny;
+            }
             return match (self.method.as_str(), path.as_str()) {
                 ("GET", "/_omb/status") => Route::Status,
                 ("GET", path) if path.starts_with("/_omb/export/") => Route::Export,
@@ -135,10 +173,15 @@ pub fn ingress(env: &Io, metadata: &str) -> Route {
     let Ok(req) = serde_json::from_str::<Request>(metadata) else {
         return Route::Deny;
     };
-    if !configured(env) || req.site != env.setting("PUBLIC_ORIGIN") {
+    if !configured(env) {
+        return Route::Deny;
+    }
+    let primary = req.site == env.setting("PUBLIC_ORIGIN");
+    if !primary && (req.site != env.setting("BOOKMARK_ORIGIN") || !bookmark_origin(&req.site)) {
         return Route::Deny;
     }
     req.route(
+        primary,
         &env.setting("OWNER_KEY"),
         &env.setting("EXPORT_KEY"),
         env.now() / 1000.,
@@ -171,8 +214,11 @@ pub fn forward_header(key: &str) -> bool {
 }
 
 #[wasm_bindgen]
-pub fn allow_redirect(env: &Io, origin: &str, token: bool) -> bool {
-    !token && (origin == env.setting("PUBLIC_ORIGIN") || origin == env.setting("BOAT_ORIGIN"))
+pub fn allow_redirect(env: &Io, visitor: &str, origin: &str, token: bool) -> bool {
+    !token
+        && (origin == visitor
+            || origin == env.setting("PUBLIC_ORIGIN")
+            || origin == env.setting("BOAT_ORIGIN"))
 }
 
 #[wasm_bindgen]
@@ -183,6 +229,68 @@ pub fn waiting_page(method: &str, upgrade: bool, accept: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bookmark_is_one_exact_https_dns_origin() {
+        for value in [
+            "https://bookmark.example.com",
+            "https://a.my-home.example.com",
+            "https://boat-dev.example.com",
+        ] {
+            assert!(bookmark_origin(value), "{value}");
+        }
+        for value in [
+            "",
+            "https://",
+            "http://bookmark.example.com",
+            "HTTPS://bookmark.example.com",
+            "https://Bookmark.example.com",
+            "https://bookmark.example.com/",
+            "https://bookmark.example.com/app",
+            "https://bookmark.example.com:443",
+            "https://bookmark.example.com?key=value",
+            "https://bookmark.example.com#app",
+            "https://bookmark.example.com.",
+            "https://bookmark.example.com ",
+            "https://bookmark.example.com\\",
+            "https://bookmark..example.com",
+            "https://.example.com",
+            "https://-bookmark.example.com",
+            "https://bookmark-.example.com",
+            "https://book_mark.example.com",
+            "https://%62ookmark.example.com",
+            "https://*.example.com",
+            "https://user@bookmark.example.com",
+            "https://127.0.0.1",
+            "https://127.0.0.0x1",
+            "https://[::1]",
+            "https://localhost",
+            "https://nested.localhost",
+            "https://home.local",
+            "https://hidden.internal",
+            "https://name.test",
+            "https://clock.invalid",
+            "https://status.invalid",
+            "https://boat.dev",
+            "https://on.boat.dev",
+            "https://fixture-8787.on.boat.dev",
+            "https://workers.dev",
+            "https://fixture.example.workers.dev",
+        ] {
+            assert!(!bookmark_origin(value), "{value}");
+        }
+        let label = "a".repeat(63);
+        assert!(bookmark_origin(&format!(
+            "https://{label}.{label}.{label}.{}",
+            "b".repeat(61)
+        )));
+        assert!(!bookmark_origin(&format!(
+            "https://{label}.{label}.{label}.{}",
+            "b".repeat(62)
+        )));
+        assert!(!bookmark_origin(&format!("https://{label}a.example.com")));
+    }
+
     #[test]
     fn reserved_paths_and_credentials_do_not_cross_the_proxy() {
         assert!(!forward_header("x-omb-runtime"));
