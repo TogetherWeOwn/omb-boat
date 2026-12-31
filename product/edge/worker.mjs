@@ -127,6 +127,12 @@ export class Home {
       this.write("head",receipt)
     })
   }
+  confirm_resume(request, accepted) {
+    this.storage.transactionSync(()=>{
+      this.write("lastConfirmedQuickResume",request)
+      this.write("resumeAccepted",accepted)
+    })
+  }
   commit_activation(previous, id, receipt, initialState) {
     this.storage.transactionSync(()=>{
       if (previous !== id) {

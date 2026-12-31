@@ -232,7 +232,11 @@ def boat():
         action = args[1]
         log("key:" + action)
         if action == "list":
-            reply({"ok": True, "apiKeys": [k["apiKey"] for k in state["keys"] if not k.get("revoked")]})
+            if state.get("restrictedKeyInventory"):
+                reply({"ok": True, "apiKeys": [], "catalog": {}})
+            else:
+                reply({"ok": True, "apiKeys": [k["apiKey"] for k in state["keys"] if not k.get("revoked")],
+                       "catalog": {"scopeResources": {"sandboxes": [], "environments": []}}})
         elif action == "create":
             if state.get("denyKeyCreate"):
                 die()
@@ -241,15 +245,21 @@ def boat():
             actions = args[args.index("--actions") + 1].split(",")
             serial = len(state["keys"]) + 1
             key_id = f"sak_fixture{serial}" if state.get("legacyKeyIds") else f"00000000-0000-4000-8000-{serial:012x}"
+            assert args[args.index("--ttl") + 1] == "30d"
+            created = datetime.now(timezone.utc)
+            expires = (created + timedelta(days=30)).isoformat()
             key = {"apiKey": {
                 "id": key_id, "name": name, "keyPrefix": "boat_live",
                 "keyLastFour": f"{serial:04}", "expired": False,
+                "createdAt": created.isoformat(), "expiresAt": expires,
                 "credentialLane": "scoped-v1", "teamId": None, "sandboxId": None,
                 "scope": {"sandboxes": [machine], "restriction": "limited", "environments": [],
-                          "actions": actions},
+                          "actions": actions, "expiresAt": expires},
             }, "secret": f"boat_live_synthetic_key_{serial:04}"}
             state["keys"].append(key)
             save(state)
+            if state.get("lostKeyCreateReply"):
+                die()
             reply({"ok": True, **key})
         elif action == "revoke":
             if state.get("denyKeyRevoke"):
@@ -257,6 +267,8 @@ def boat():
             key = next(k for k in state["keys"] if args[2] == k["apiKey"]["id"])
             key["revoked"] = True
             save(state)
+            if state.get("lostKeyRevokeReply"):
+                die()
         else:
             die()
     elif kind == "exec":
@@ -329,7 +341,8 @@ def curl():
         machine = url.path.rsplit("/", 1)[-1]
         valid = any(
             headers["Authorization"] == "Bearer " + key["secret"]
-            and not key.get("revoked") and [machine] == key["apiKey"]["scope"]["sandboxes"]
+            and not key.get("revoked") and not key["apiKey"].get("expired")
+            and [machine] == key["apiKey"]["scope"]["sandboxes"]
             for key in state["keys"]
         )
         if url.path == "/api/v1/api-keys":
@@ -337,6 +350,10 @@ def curl():
             reply({"ok": True, "apiKeys": [k["apiKey"] for k in keys]})
         elif valid:
             reply({"ok": True, "sandbox": {"id": machine}})
+        elif any(headers["Authorization"] == "Bearer " + key["secret"]
+                 and key["apiKey"].get("expired") for key in state["keys"]):
+            status = 403
+            reply({"error": "api_key_expired"})
         else:
             status = 401
             reply({"ok": False})
