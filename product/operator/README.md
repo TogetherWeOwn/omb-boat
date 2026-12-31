@@ -167,9 +167,12 @@ Its JSON key inventory must include Boat's session-only scope resources.
    deployment of that exact candidate. The operator checks the persisted
    candidate bindings, the key's live access, and the authenticated Worker's
    active sandbox. It then records the confirmation before retiring the old
-   key. Retry the same commit after an interruption. If the owner needs to
-   revoke separately, use the exact ID in `key-retirement.json` with the
-   personal Boat owner CLI, then rerun the commit. The operator verifies the
+   key. Retry the same commit after an interruption. Once the journal records
+   the confirmation, a retry recreates a missing candidate bindings file from
+   the recorded key after checking live key access and the Worker's sandbox.
+   If the owner needs to revoke separately, use the exact ID in
+   `key-retirement.json` with the personal Boat owner CLI, then rerun the
+   commit. The operator verifies the
    old key is absent and Boat rejects its secret. After success, use the new
    bindings file for later deployments.
 
@@ -183,6 +186,8 @@ command. If the old key has expired and the candidate is serving, finish the
 renewal. Once the journal records the commit, retry retirement or use normal
 fencing. A completed rotation requires the current key for a compatible Worker
 code rollback. Use the upgraded operator with a journal that has begun renewal.
+After canceling a recorded Home pause, reconcile the rollback before starting
+or resuming renewal.
 [Boat scoped key creation and listing](https://docs.boat.dev/api-keys/create-and-list)
 
 ## Export and verify backups
@@ -242,12 +247,16 @@ generation.
    replacement machine ID before accepting traffic and alarms. Verify the private bookmark and the
    Worker's resumed wake schedule under the deployment approval.
 
-If you abort before revoking the old key, activate the original bindings
-through the Worker's authenticated maintenance endpoint with the original
-Boat ID, latest acknowledged pause ID, and final verified pin. Keep those values and the bearer credential
-in a protected request file. After fencing, leave the old VM offline. For a
-control code regression, restore the previous compatible Worker revision with
-the **current** machine bindings and durable state. If the replacement has
+If you cancel maintenance before starting `op fence`, activate the original
+bindings through the Worker's authenticated maintenance endpoint with the
+original Boat ID, latest acknowledged pause ID, and final verified pin.
+Keep those values and the bearer credential in a protected request file. Run
+`op pause --reconcile`. This reads the authenticated Worker's activation receipt
+for the exact recorded pause and sandbox, and records the successful rollback
+locally. Repeat the command if reconciliation is interrupted. The journal
+requires the upgraded operator after reconciliation. After fencing, leave the
+old VM offline. For a control code regression, restore the previous compatible
+Worker revision with the **current** machine bindings and durable state. If the replacement has
 served new writes, pause it and repeat export, verification, and fencing
 before restoring to another clean machine. The old VM's disk may be stale.
 

@@ -88,11 +88,14 @@ enum Action {
         #[command(subcommand)]
         action: RenewalAction,
     },
-    /// Ask the Worker to pause and drain lifecycle operations.
+    /// Pause Worker lifecycle operations or reconcile a same-machine rollback.
     Pause {
         /// Deliberately begin a new pause instead of resuming the recorded request.
         #[arg(long)]
         refresh: bool,
+        /// Read back a rollback of the recorded pause to the same sandbox.
+        #[arg(long, conflicts_with = "refresh")]
+        reconcile: bool,
     },
     /// Download and independently verify the Worker backup chain and advance the local pin.
     Export {
@@ -310,6 +313,7 @@ enum Maintenance {
     Unrequested,
     Requesting,
     Paused(PauseId),
+    Resumed(PauseId),
 }
 
 impl Maintenance {
@@ -1051,7 +1055,7 @@ impl Operator {
                         "pause outcome is unresolved while the Worker is active; use --refresh to deliberately start another pause"
                     );
                 }
-                Maintenance::Unrequested => {
+                Maintenance::Unrequested | Maintenance::Resumed(_) => {
                     self.state.maintenance = Maintenance::Requesting;
                     self.save()?;
                 }
@@ -1070,6 +1074,32 @@ impl Operator {
                 self.save()
             }
         }
+    }
+
+    fn reconcile_pause(&mut self) -> Result<()> {
+        ensure!(
+            self.machine().phase == Phase::Ready
+                && self.machine().activation == Activation::Unrequested,
+            "same-machine rollback requires a ready Home before fencing or replacement activation"
+        );
+        let pause_id = match &self.state.maintenance {
+            Maintenance::Paused(id) | Maintenance::Resumed(id) => id,
+            _ => {
+                return Err(anyhow!(
+                    "same-machine rollback requires an acknowledged pause ID"
+                ));
+            }
+        };
+        self.check_fences()?;
+        let sandbox = self.observed()?;
+        self.edge()
+            .require_same_machine_rollback(&sandbox.id, pause_id)?;
+        if matches!(self.state.maintenance, Maintenance::Paused(_)) {
+            self.state.maintenance = Maintenance::Resumed(pause_id.clone());
+            self.state.version = 2;
+            self.save()?;
+        }
+        Ok(())
     }
 
     fn fence(&mut self, vault: &Path, proof: Option<LossProof>) -> Result<()> {
@@ -1393,9 +1423,14 @@ fn run(cli: Cli) -> Result<()> {
                 "Protected key request saved. Import the response from a Boat owner."
             }
         }
-        Action::Pause { refresh } => {
-            operator.pause(refresh)?;
-            "Worker confirmed its control loop is paused."
+        Action::Pause { refresh, reconcile } => {
+            if reconcile {
+                operator.reconcile_pause()?;
+                "Worker confirmed rollback of the recorded pause on the same sandbox."
+            } else {
+                operator.pause(refresh)?;
+                "Worker confirmed its control loop is paused."
+            }
         }
         Action::RenewKey { action } => operator.renew_key(action)?,
         Action::Export { vault } => {

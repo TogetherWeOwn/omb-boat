@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::Subcommand;
@@ -138,14 +138,27 @@ impl Operator {
     }
 
     fn renewal_target(&self) -> Result<String> {
-        ensure!(
-            matches!(self.state.maintenance, Maintenance::Unrequested)
-                && (self.machine().restore.is_none()
-                    || self.machine().activation == Activation::Confirmed),
-            "complete Home maintenance before renewing its Worker key"
-        );
+        let resumed_pause = match &self.state.maintenance {
+            Maintenance::Unrequested
+                if self.machine().restore.is_none()
+                    || self.machine().activation == Activation::Confirmed =>
+            {
+                None
+            }
+            Maintenance::Resumed(pause_id) => Some(pause_id),
+            _ => {
+                return Err(anyhow!(
+                    "complete Home maintenance before renewing its Worker key"
+                ));
+            }
+        };
         self.check_fences()?;
-        Ok(self.observed()?.id)
+        let sandbox = self.observed()?;
+        if let Some(pause_id) = resumed_pause {
+            self.edge()
+                .require_same_machine_rollback(&sandbox.id, pause_id)?;
+        }
+        Ok(sandbox.id)
     }
 
     fn prepare_renewal(&mut self) -> Result<()> {
@@ -252,15 +265,28 @@ impl Operator {
             &renewal.id.key_name(&self.machine().incarnation),
             candidate,
         )?;
-        let bindings: Value = private::read(&self.bindings_path(Some(&renewal.id)))?;
-        ensure!(
-            bindings == self.worker_bindings(candidate)?,
-            "candidate binding file does not match the staged Worker key"
-        );
+        let path = self.bindings_path(Some(&renewal.id));
+        let expected = self.worker_bindings(candidate)?;
+        let republish = renewal.phase == RenewalPhase::Committed
+            && path
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if !republish {
+            let bindings: Value = private::read(&path)?;
+            ensure!(
+                bindings == expected,
+                "candidate binding file does not match the staged Worker key"
+            );
+        }
         self.edge().require_active_machine(&sandbox)?;
 
-        self.state.machine.renewal.as_mut().unwrap().phase = RenewalPhase::Committed;
-        self.save()?;
+        if republish {
+            private::write(&path, &expected)?;
+        }
+        if renewal.phase != RenewalPhase::Committed {
+            self.state.machine.renewal.as_mut().unwrap().phase = RenewalPhase::Committed;
+            self.save()?;
+        }
         let WorkerKey::Issued { key: current, .. } = &self.machine().worker_key else {
             unreachable!()
         };

@@ -258,6 +258,106 @@ impl Lab {
 }
 
 #[test]
+fn renewal_reconciles_an_external_same_machine_rollback() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let pin = lab.snapshot(1, None, "before-maintenance");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["pause"]);
+    let paused = lab.settings();
+    let reconcile = ["pause", "--reconcile"];
+    let prepare = ["renew-key", "prepare"];
+    let mut receipt = json!({
+        "pauseId": paused["maintenance"]["pauseId"],
+        "boatMachineId": paused["machine"]["id"],
+        "generation": pin["generation"],
+        "sha256": pin["sha256"],
+    });
+    lab.fails(&prepare, "complete Home maintenance");
+    lab.fails(&reconcile, "same-machine rollback");
+    lab.provider_change(|p| {
+        p["paused"] = json!(false);
+        p["boundMachine"] = p["workerMachine"].clone();
+    });
+    lab.fails(&reconcile, "same-machine rollback");
+    for (field, invalid) in [
+        ("pauseId", json!("0".repeat(32))),
+        ("boatMachineId", json!("bx_other")),
+        ("generation", json!(2)),
+        ("sha256", json!("invalid")),
+    ] {
+        let valid = std::mem::replace(&mut receipt[field], invalid);
+        lab.provider_change(|p| p["statusReceipt"] = receipt.clone());
+        lab.fails(&reconcile, "same-machine rollback");
+        receipt[field] = valid;
+    }
+    assert_eq!(lab.settings()["maintenance"], paused["maintenance"]);
+    lab.provider_change(|p| {
+        p.as_object_mut().unwrap().remove("statusReceipt");
+        p["acceptedActivation"] = receipt;
+    });
+    lab.snapshot(2, Some(&pin), "after-rollback");
+    let pause_revision = lab.provider()["pauseRevision"].clone();
+    lab.ok(&reconcile);
+    lab.ok(&reconcile);
+    assert_eq!(lab.provider()["pauseRevision"], pause_revision);
+    assert_eq!(lab.count("worker:activated"), 0);
+    lab.prepare_renewal();
+
+    lab.ok(&["pause"]);
+    lab.fails(&reconcile, "same-machine rollback");
+    lab.fails(&prepare, "complete Home maintenance");
+}
+
+#[test]
+fn renewal_commit_republishes_lost_bindings_from_the_confirmed_journal() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let request = lab.prepare_renewal();
+    let (path, key) = lab.issue_candidate(&request);
+    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
+    let bindings_path = lab.operator.join(request["bindingsFile"].as_str().unwrap());
+    let saved = read_json(&bindings_path);
+    let candidate = key["apiKey"]["id"].as_str().unwrap();
+    let commit = ["renew-key", "commit", "--deployed-key-id", candidate];
+
+    fs::remove_file(&bindings_path).unwrap();
+    lab.fails(&commit, "open private file");
+    assert_eq!(lab.count("key:revoke"), 0);
+    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
+    lab.provider_change(|p| p["denyKeyRevoke"] = json!(true));
+    lab.fails(&commit, "through the Boat owner");
+    assert_eq!(lab.settings()["machine"]["renewal"]["phase"], "committed");
+
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(&bindings_path).unwrap();
+    lab.provider_change(|p| {
+        p["denyKeyRevoke"] = json!(false);
+        p["keys"][0]["revoked"] = json!(true);
+        p["paused"] = json!(true);
+    });
+    lab.fails(&commit, "same active sandbox");
+    assert!(!bindings_path.exists());
+    lab.provider_change(|p| p["paused"] = json!(false));
+    private_json(&bindings_path, &json!({"BOAT_MACHINE_ID": "bx_other"}));
+    lab.fails(&commit, "candidate binding file does not match");
+    fs::remove_file(&bindings_path).unwrap();
+    lab.ok(&commit);
+    lab.ok(&commit);
+    assert_eq!(lab.count("key:revoke"), 1);
+    assert_eq!(lab.count("key:create"), 2);
+    assert_eq!(read_json(&bindings_path), saved);
+    assert_eq!(
+        fs::metadata(&bindings_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        lab.settings()["machine"]["worker_key"]["key"]["id"],
+        candidate
+    );
+}
+
+#[test]
 fn expired_worker_key_renews_on_the_same_home_and_fences_the_promoted_key() {
     let lab = Lab::new();
     lab.start_fixture();
@@ -884,6 +984,25 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     lab.provider_change(|p| p["workerMachine"] = second_bindings["BOAT_MACHINE_ID"].clone());
     lab.ok(&activate);
     assert_eq!(lab.provider()["paused"], false);
+
+    let maintenance_pin = lab.snapshot(3, Some(&second_pin), "on-replacement");
+    lab.ok(&export);
+    lab.ok(&["pause", "--refresh"]);
+    let pause = lab.settings()["maintenance"]["pauseId"].clone();
+    lab.provider_change(|p| {
+        p["paused"] = json!(false);
+        p["acceptedActivation"] = json!({
+            "pauseId": pause,
+            "boatMachineId": second_bindings["BOAT_MACHINE_ID"],
+            "generation": maintenance_pin["generation"],
+            "sha256": maintenance_pin["sha256"],
+        });
+    });
+    lab.ok(&["pause", "--reconcile"]);
+    assert_eq!(
+        lab.prepare_renewal()["sandboxId"],
+        second_bindings["BOAT_MACHINE_ID"]
+    );
 }
 
 #[test]
