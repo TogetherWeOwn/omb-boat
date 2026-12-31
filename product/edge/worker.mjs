@@ -1,0 +1,139 @@
+import { initSync, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
+import wasm from "./pkg/omb_edge_bg.wasm"
+
+initSync({ module: wasm })
+
+const page = (status, body, extra = {}) => new Response(
+  '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Home</title><main><h1>Home</h1>' + body + '</main>',
+  { status, headers: {
+    "content-type": "text/html;charset=UTF-8", "cache-control": "no-store",
+    "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    ...extra,
+  } },
+)
+const denied = () => page(403, "Access denied.")
+const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
+const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
+  ? page(503, 'Home is starting. This page will refresh in three seconds. <a href="/">Try now</a>.', {refresh:"3", "retry-after":"3"})
+  : unavailable()
+
+async function bounded(body, max) {
+  const chunks = []
+  let size = 0
+  if (body) for await (const chunk of body) {
+    size += chunk.length
+    if (size > max) throw new Error("Response too large")
+    chunks.push(chunk)
+  }
+  const bytes = new Uint8Array(size)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.length
+  }
+  return bytes
+}
+
+const settings = env => ({ setting:name=>env[name] ?? "", now:()=>Date.now() })
+const home = env => env.HOME.getByName("home")
+export default {
+  async fetch(req, env) {
+    try {
+      const url = new URL(req.url)
+      const h = req.headers
+      const route = ingress(settings(env),JSON.stringify({
+        site:url.origin, path:decodeURIComponent(url.pathname), query:!!url.search,
+        token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
+        cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
+        content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
+        authorization:h.get("authorization") || "",
+      }))
+      if (route === Route.Deny) return denied()
+      if (route === Route.Status) return await home(env).fetch("https://status.invalid/")
+      if (route === Route.Login) {
+        const form = new URLSearchParams(new TextDecoder().decode(await bounded(req.body, 128)))
+        const cookie = login(env.OWNER_KEY, url.origin, form.get("key") || "", Date.now()/1000)
+        return cookie ? page(303, "", {location:"/", "set-cookie":cookie}) : denied()
+      }
+      if (route === Route.Prompt) {
+        return page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>')
+      }
+      return await home(env).fetch(req)
+    } catch { return unavailable() }
+  },
+  async scheduled(_, env) {
+    await home(env).fetch("https://clock.invalid/")
+  },
+}
+
+async function proxy(req, env) {
+  const url = new URL(req.url)
+  const headers = new Headers(req.headers)
+  for (const key of [...headers.keys()]) {
+    if (!forward_header(key)) headers.delete(key)
+  }
+  const cookies = (headers.get("cookie") || "").split(";").filter(v => !private_cookie(v))
+  headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
+  headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
+  if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
+  const response = await fetch(env.BOAT_ORIGIN + url.pathname + url.search, {
+    method:req.method, body:req.body, headers, redirect:"manual", cache:"no-store",
+  })
+  const out = new Headers(response.headers)
+  const location = out.get("location")
+  if (location) {
+    const target = new URL(location, req.url)
+    if (!allow_redirect(settings(env),target.origin,target.searchParams.has("_token"))) return denied()
+    out.set("location", env.PUBLIC_ORIGIN + target.pathname + target.search + target.hash)
+  }
+  out.delete("set-cookie")
+  for (const value of response.headers.getAll("set-cookie")) {
+    if (!private_cookie(value)) out.append("set-cookie", value)
+  }
+  out.set("cache-control", "no-store, no-transform")
+  return new Response(response.body, {status:response.status, headers:out, webSocket:response.webSocket})
+}
+
+export class Home {
+  constructor(ctx, env) {
+    this.storage = ctx.storage
+    this.env = env
+    this.controller = new Controller()
+  }
+
+  now() { return Date.now() }
+  setting(name) { return this.env[name] ?? "" }
+  read(key) { return this.storage.kv.get(key) }
+  write(key, value) { this.storage.kv.put(key, value) }
+  delay(ms) { return new Promise(resolve=>setTimeout(resolve,ms)) }
+  sync() { return this.storage.sync() }
+
+  async arm(at) {
+    await this.storage.setAlarm(at)
+    if (await this.storage.getAlarm() !== at) throw new Error("Alarm not confirmed")
+  }
+
+  async exchange(url, options, timeout, max) {
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), timeout)
+    try {
+      const r = await fetch(url, {...JSON.parse(options), signal:abort.signal, redirect:"manual", cache:"no-store"})
+      return [r.status, await bounded(r.body, max), r.headers.getAll("set-cookie")]
+    } finally { clearTimeout(timer) }
+  }
+
+  async alarm() { await this.controller.cycle(this,false) }
+
+  async fetch(req) {
+    const origin = new URL(req.url).origin
+    if (origin === "https://status.invalid") {
+      return new Response(this.controller.status(this), {headers:{"content-type":"application/json","cache-control":"no-store"}})
+    }
+    if (origin === "https://clock.invalid") {
+      await this.alarm()
+      return new Response(null, {status:204})
+    }
+    return await this.controller.cycle(this,true) ? proxy(req, this.env) : waiting(req)
+  }
+}
