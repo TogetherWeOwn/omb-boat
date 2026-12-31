@@ -48,6 +48,7 @@ async function fixture(t,{metrics=false}={}) {
         export class Home extends Base {
           constructor(ctx,env) {
             super(ctx,env)
+            if (${!!lab.legacyPause})this.write("paused",${JSON.stringify(lab.legacyPause)})
             const legacy=${JSON.stringify(lab.legacy)}
             if (legacy && !this.read("head")) {
               this.write("head",JSON.stringify(legacy))
@@ -532,16 +533,18 @@ test("private maintenance retains both generations across cutover and rejects st
   assert.equal(lab.parent,first.sha256)
   const head=await (await lab.admin("export/head")).json()
   assert.equal(head.generation,2)
-  assert.equal((await lab.admin("pause",{})).status,200)
+  const pause=await lab.admin("pause",{})
+  assert.equal(pause.status,200)
+  const {pauseId}=await pause.json()
   const n=lab.calls.length
   assert.equal((await lab.visit("/app")).status,503)
   assert.equal(lab.calls.length,n)
   const boatMachineId="bx_87654322"
-  assert.notEqual((await lab.admin("activate",{...head,boatMachineId})).status,200)
+  assert.notEqual((await lab.admin("activate",{...head,boatMachineId,pauseId})).status,200)
   lab.machine.id=boatMachineId
   await lab.restart()
-  assert.notEqual((await lab.admin("activate",{...first,boatMachineId})).status,200)
-  assert.deepEqual(await (await lab.admin("activate",{...head,boatMachineId})).json(),{paused:false,boatMachineId})
+  assert.notEqual((await lab.admin("activate",{...first,boatMachineId,pauseId})).status,200)
+  assert.deepEqual(await (await lab.admin("activate",{...head,boatMachineId,pauseId})).json(),{paused:false,boatMachineId})
   assert.deepEqual(Buffer.from(await (await lab.admin("export/1")).arrayBuffer()),previous)
   assert.equal((await lab.status()).generation,2)
 })
@@ -809,9 +812,20 @@ async function maintenance(t) {
   const {generation,sha256}=await (await lab.admin("export/head")).json()
   const auth={authorization:"Bearer "+bindings.EXPORT_KEY}
   lab.pause=()=>lab.send("/_omb/pause",{method:"POST",headers:auth})
-  lab.activate=(changes={})=>lab.admin("activate",{generation,sha256,boatMachineId:lab.machine.id,...changes})
+  lab.beginPause=async()=>{
+    const reply=await lab.pause()
+    assert.equal(reply.status,200)
+    assert.equal(reply.headers.get("cache-control"),"no-store")
+    const body=await reply.json()
+    assert.deepEqual(body,{paused:true,pauseId:body.pauseId})
+    assert.match(body.pauseId,/^[0-9a-f]{32}$/)
+    assert.notEqual(body.pauseId,lab.pauseId)
+    lab.pauseId=body.pauseId
+    return body.pauseId
+  }
+  lab.activate=(changes={})=>lab.admin("activate",{generation,sha256,boatMachineId:lab.machine.id,pauseId:lab.pauseId,...changes})
   lab.replace=async()=>{
-    assert.equal((await lab.pause()).status,200)
+    await lab.beginPause()
     lab.machine.id=replacement
     await lab.restart()
   }
@@ -872,9 +886,12 @@ test("activation retries confirm the same success after a lost response and evic
 
 test("activation rejects an unrecorded success, wrong pin, wrong machine and superseded head",async t=>{
   const lab=await maintenance(t)
-  assert.notEqual((await lab.activate()).status,200)
+  assert.notEqual((await lab.activate({pauseId:"e".repeat(32)})).status,200)
   await lab.replace()
   const wrong=[
+    {pauseId:undefined},
+    {pauseId:null},
+    {pauseId:"e".repeat(32)},
     {boatMachineId:bindings.BOAT_MACHINE_ID},
     {generation:0},
     {generation:2},
@@ -896,9 +913,66 @@ test("activation rejects an unrecorded success, wrong pin, wrong machine and sup
   await lab.restart()
   assert.notEqual((await lab.admin("status")).status,200)
   assert.notEqual((await lab.activate({generation,sha256})).status,200)
-  assert.equal((await lab.pause()).status,200)
+  await lab.beginPause()
   assert.notEqual((await lab.activate({generation,sha256})).status,200)
   assert.equal((await lab.status()).boatMachineId,replacement)
+})
+
+test("a delayed replacement activation cannot clear a newer pause without its ID",async t=>{
+  const lab=await maintenance(t)
+  let arms=0
+  lab.armGate=()=>{arms++}
+  await lab.replace()
+  const prior=lab.pauseId
+  await lab.beginPause()
+  await lab.restart()
+  const paused=await lab.status()
+  assert.equal(paused.paused,true)
+  assert.equal(paused.boatMachineId,bindings.BOAT_MACHINE_ID)
+  const calls=lab.calls.length
+  for(const pauseId of [prior,"e".repeat(32),"",undefined,null]) {
+    const response=await lab.activate({pauseId})
+    const after=await lab.status()
+    assert.deepEqual({
+      accepted:response.status===200, paused:after.paused, switched:after.boatMachineId===replacement, arms,
+    },{accepted:false,paused:true,switched:false,arms:0},pauseId===undefined?"missing pauseId":"invalid pauseId")
+    assert.deepEqual(after,paused)
+  }
+  assert.equal((await lab.activate()).status,200)
+  assert.notEqual((await lab.activate({pauseId:prior})).status,200)
+  assert.equal((await lab.activate()).status,200)
+  assert.equal(arms,1)
+  assert.equal(lab.calls.length,calls)
+  assert.deepEqual(await lab.status(),{...paused,paused:false,boatMachineId:replacement})
+})
+
+test("legacy pause markers require a fresh pause before replacement activation",async t=>{
+  const lab=await maintenance(t)
+  lab.machine.id=replacement
+  for(const marker of ["yes","draining","A".repeat(32)]) {
+    lab.legacyPause=marker
+    await lab.restart()
+    assert.notEqual((await lab.activate()).status,200)
+    assert.notEqual((await lab.activate({pauseId:marker})).status,200)
+    assert.equal((await lab.status()).paused,true)
+  }
+  lab.legacyPause=undefined
+  await lab.beginPause()
+  await lab.restart()
+  assert.equal((await lab.activate()).status,200)
+})
+
+test("a lost pause reply can be recovered before cancelling maintenance on the original machine",async t=>{
+  const lab=await maintenance(t)
+  const before=await lab.status()
+  await lab.pause()
+  await lab.restart()
+  assert.deepEqual(await lab.status(),{...before,paused:true})
+  await lab.beginPause()
+  assert.notEqual((await lab.activate({pauseId:undefined})).status,200)
+  assert.deepEqual(await lab.status(),{...before,paused:true})
+  assert.equal((await lab.activate()).status,200)
+  assert.deepEqual(await lab.status(),before)
 })
 
 test("a new pause blocks prior activation retries and allows an explicit same-machine rollback",async t=>{
@@ -949,7 +1023,9 @@ test("pause during activation cancels the pending cutover and rejects competing 
   assert.notEqual((await pending).status,200)
   assert.equal((await lab.status()).paused,true)
   assert.notEqual((await lab.activate()).status,200)
-  assert.equal((await lab.pause()).status,200)
+  const interrupted=lab.pauseId
+  await lab.beginPause()
+  assert.notEqual((await lab.activate({pauseId:interrupted})).status,200)
   assert.equal((await lab.activate()).status,200)
 })
 

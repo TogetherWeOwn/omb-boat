@@ -178,34 +178,37 @@ Send the administrator bearer token only in the Authorization header,
 without an Origin header. Use a private client and keep all output
 private. Use the same Worker name and SQLite namespace after replacement.
 
-1. POST `/_omb/pause`. Retry HTTP 409 until 200. This blocks new Worker
-   traffic. Fence the old VM and revoke its control separately. Existing
-   streams and writers require external fencing.
+1. POST `/_omb/pause`. Retry HTTP 409 until 200. The response has
+   `paused` true and a fresh `pauseId` of 32 lowercase hexadecimal
+   characters. Save it privately. Every completed pause replaces the
+   previous ID, including a pause during fencing. If a pause reply was
+   lost or an older Worker left no ID, pause again. This blocks new
+   Worker traffic. Existing streams and writers require external fencing.
 2. GET `/_omb/export/head` for generation, sha256 and bytes. Download
    `/_omb/export/N` for every generation from 1 through that pin. Keep
-   the independently held key and pin apart from the old disk.
-3. Verify and restore with `omb-vault`. Stage its accepted chain on the
-   replacement. Keep the same Home identity and update the Boat bindings.
-4. POST `/_omb/activate` with the operator's JSON fields `generation`,
-   `sha256` and `boatMachineId`. The current head and committed pin must
-   agree and the target must match the deployed bindings. Activation
-   confirms the reconciliation alarm and commits the binding, receipt
-   and unpause together. HTTP 200 returns `paused` false and the exact
-   `boatMachineId`. Verify status and signed Home power.
+   the independently held key and pin apart from the old disk. Verify
+   the complete chain with `omb-vault` before retiring the old writer.
+3. Fence the old VM and revoke its control. Restore with `omb-vault`
+   and stage the accepted chain on the replacement. Keep the same Home
+   identity and update the Boat bindings.
+4. POST `/_omb/activate` with JSON fields `generation`, `sha256`,
+   `boatMachineId` and the latest `pauseId`. Every activation requires
+   that ID, including the first replacement. The current head and
+   committed pin must agree and the target must match the deployed
+   bindings. Activation confirms the reconciliation alarm and commits
+   the binding, receipt and unpause together. HTTP 200 returns `paused`
+   false and the exact `boatMachineId`. Verify status and signed Home power.
 
-If the reply is lost, repeat the same request. While the binding and pin
-are still current, an exact retry reads the receipt without scheduling
-another alarm or resetting lifecycle state. A newer pin, another pause
-or a retired machine invalidates that retry. A pause racing activation
-requires another successful pause before proceeding.
+If the activation reply is lost, repeat the same request with the same
+pause ID. While the binding and pin are still current, an exact retry
+reads the receipt without scheduling another alarm or resetting lifecycle
+state. A newer pin, another pause or a retired machine invalidates that
+retry. If a pause races activation, confirm a fresh pause and verify the
+pin and target again before proceeding.
 
 For an intentional cancellation **before fencing**, retain the current
-bindings. Each successful pause returns `paused` true and a fresh
-`pauseId`. Include that value as `pauseId` when reactivating the same
-machine and an already activated pin. This distinguishes cancellation
-from a delayed retry of the previous activation. Normal replacement
-requests need only the three operator fields. Never reopen a fenced
-writer.
+bindings and use the latest pause ID and verified pin to reactivate the
+original machine. Never reopen a fenced writer.
 
 For rollback, disable the public entry point and cron, preserve the
 namespace, and reconcile the VM and alarm before reverting the code.

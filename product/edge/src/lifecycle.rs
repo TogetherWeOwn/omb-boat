@@ -332,13 +332,18 @@ struct Activation {
     sha256: String,
     boat_machine_id: String,
     bytes: Option<usize>,
-    pause_id: Option<String>,
+    pause_id: String,
 }
 
 impl Activation {
     fn validate(&self, io: &Io) -> Result<()> {
         let head = pin(io, "head")?.ok_or(JsValue::NULL)?;
-        if self.boat_machine_id != io.setting("BOAT_MACHINE_ID")
+        if self.pause_id.len() != 32
+            || !self
+                .pause_id
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+            || self.boat_machine_id != io.setting("BOAT_MACHINE_ID")
             || io
                 .read(&format!("retired/{}", self.boat_machine_id))?
                 .is_some()
@@ -425,7 +430,7 @@ impl Controller {
         let id = &request.boat_machine_id;
         let previous = io.read("machine")?.ok_or(JsValue::NULL)?;
         let pause = io.read("paused")?.ok_or(JsValue::NULL)?;
-        if self.busy.get() || pause == "draining" {
+        if self.busy.get() {
             return Err(JsValue::NULL);
         }
         let receipt = serde_json::to_string(&request).map_err(|_| JsValue::NULL)?;
@@ -438,20 +443,8 @@ impl Controller {
                 Err(JsValue::NULL)
             };
         }
-        if pause != "yes" && (pause.len() != 32 || !pause.bytes().all(|c| c.is_ascii_hexdigit())) {
+        if request.pause_id != pause {
             return Err(JsValue::NULL);
-        }
-        if let Some(token) = &request.pause_id {
-            if *token != pause || pause == "yes" {
-                return Err(JsValue::NULL);
-            }
-        } else if previous == *id
-            && let Some(last) = &last
-        {
-            let prior: Activation = serde_json::from_str(last).map_err(|_| JsValue::NULL)?;
-            if prior.generation == request.generation {
-                return Err(JsValue::NULL);
-            }
         }
         self.busy.set(true);
         let armed = io.arm((io.ms() + 1000) as f64).await;
