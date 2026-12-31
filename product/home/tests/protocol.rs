@@ -1,0 +1,285 @@
+use omb_home::{
+    BrowserOwner, Error, IdleMinutes, Request, Signer, Signing, SleepDecision, browser_session,
+    parse_browser_pairing, parse_browser_redemption, parse_browser_session, parse_power,
+    parse_readiness, parse_sleep, readiness, redeem_browser,
+};
+use serde_json::{Value, json};
+
+const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const NONCE: &str = "integration_nonce_1234";
+const OWNER: &str = "owner@example.test";
+const CREDENTIAL: &str = "omb_pair_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const COOKIE: &str = "omb_session_8799_test=omb_sess_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const NOW: u64 = 1_790_000_000_000;
+const EXPIRES: u64 = NOW + 120_000;
+
+fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find_map(|(key, value)| (*key == name).then_some(value.as_str()))
+}
+
+fn signing() -> Signing<'static> {
+    Signing::new(NOW / 1000, NONCE).unwrap()
+}
+
+fn json_bytes(value: Value) -> Vec<u8> {
+    serde_json::to_vec(&value).unwrap()
+}
+
+#[test]
+fn signs_documented_method_target_and_exact_body() {
+    let signer = Signer::new(KEY).unwrap();
+    let idle = IdleMinutes::new(1).unwrap();
+    let owner = BrowserOwner::new(OWNER).unwrap();
+    let cases = [
+        (
+            signer.power(Some(idle), signing()),
+            "GET",
+            "/api/cloud/power?idleMinutes=1",
+            "",
+            "v1=iQ2cCMeEkt9Opg2EkNU5c_T90O3yevZaTWNyhanDGQw",
+        ),
+        (
+            signer.sleep(Some(idle), signing()),
+            "POST",
+            "/api/cloud/power/sleep",
+            r#"{"idleMinutes":1}"#,
+            "v1=0vQWn44piq_qNo_b4u9WHEWLXl-QKnAYmGcM7tZM_E4",
+        ),
+        (
+            signer.browser_pairing(&owner, signing()),
+            "POST",
+            "/api/cloud/pairing",
+            r#"{"owner":"owner@example.test","purpose":"browser"}"#,
+            "v1=-QBsm7B-x3gA-lCAcB01VSsQFXlo9jWsngQfpShRnZA",
+        ),
+    ];
+    for (request, method, target, body, signature) in cases {
+        assert_eq!(request.method(), method);
+        assert_eq!(request.target(), target);
+        assert_eq!(request.body(), body.as_bytes());
+        assert_eq!(header(&request, "x-omb-cloud-signature"), Some(signature));
+        assert_eq!(
+            header(&request, "x-omb-cloud-timestamp"),
+            Some("1790000000")
+        );
+        assert_eq!(header(&request, "x-omb-cloud-nonce"), Some(NONCE));
+        assert_eq!(
+            header(&request, "content-type"),
+            (method == "POST").then_some("application/json")
+        );
+    }
+
+    assert_eq!(signer.power(None, signing()).target(), "/api/cloud/power");
+    assert_eq!(signer.sleep(None, signing()).body(), b"{}");
+}
+
+#[test]
+fn rejects_inputs_outside_the_upstream_contract() {
+    assert_eq!(
+        Signer::new("short").err(),
+        Some(Error::InvalidBootstrapSecret)
+    );
+    assert_eq!(
+        Signing::new(1, "wrong/header\r\nvalue").err(),
+        Some(Error::InvalidNonce)
+    );
+    assert_eq!(
+        Signing::new(1_000_000_000_000, NONCE).err(),
+        Some(Error::InvalidTimestamp)
+    );
+    assert_eq!(IdleMinutes::new(0).err(), Some(Error::InvalidIdleMinutes));
+    assert_eq!(
+        IdleMinutes::new(1441).err(),
+        Some(Error::InvalidIdleMinutes)
+    );
+    assert!(IdleMinutes::new(1440).is_ok());
+    for address in [
+        "owner",
+        "@host",
+        "owner@a@b",
+        "o wner@a",
+        "o<wner@a",
+        "õwner@a",
+    ] {
+        assert_eq!(BrowserOwner::new(address).err(), Some(Error::InvalidOwner));
+    }
+}
+
+#[test]
+fn requires_application_health() {
+    let request = readiness();
+    assert_eq!(request.method(), "GET");
+    assert_eq!(request.target(), "/api/health");
+    assert!(parse_readiness(200, br#"{"app":"openmausbot"}"#).is_ok());
+    assert_eq!(
+        parse_readiness(200, br#"{"app":"proxy"}"#),
+        Err(Error::InvalidResponse)
+    );
+    assert_eq!(
+        parse_readiness(302, br#"{"app":"openmausbot"}"#),
+        Err(Error::UnexpectedStatus(302))
+    );
+}
+
+#[test]
+fn browser_exchange_uses_only_the_short_lived_browser_credential() {
+    let ordinary_window = json_bytes(json!({
+        "code": "ABCD-EFGH-JKLM", "credential": CREDENTIAL, "expiresAt": EXPIRES
+    }));
+    assert_eq!(
+        parse_browser_pairing(200, &ordinary_window).err(),
+        Some(Error::InvalidResponse)
+    );
+
+    let browser_window = json_bytes(json!({
+        "purpose": "browser", "credential": CREDENTIAL, "expiresAt": EXPIRES
+    }));
+    let pairing = parse_browser_pairing(200, &browser_window).unwrap();
+    assert_eq!(pairing.expires_at(), EXPIRES);
+    assert_eq!(
+        redeem_browser(&pairing, EXPIRES).err(),
+        Some(Error::ExpiredPairing)
+    );
+    let request = redeem_browser(&pairing, NOW).unwrap();
+    assert_eq!(request.method(), "POST");
+    assert_eq!(request.target(), "/api/auth/pair");
+    assert_eq!(
+        serde_json::from_slice::<Value>(request.body()).unwrap(),
+        json!({ "code": CREDENTIAL, "browser": true, "cookie": true })
+    );
+    assert_eq!(header(&request, "x-omb-cloud-signature"), None);
+}
+
+#[test]
+fn validates_and_reuses_the_stock_browser_cookie() {
+    let owner = BrowserOwner::new(OWNER).unwrap();
+    let session = json!({
+        "id": "test", "owner": OWNER, "scopes": ["admin", "client"], "expiresAt": EXPIRES
+    });
+    let body = json_bytes(json!({ "session": session, "environment": { "cloudHome": true } }));
+    let attrs = "; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600; Secure";
+    let header_value = format!("{COOKIE}{attrs}");
+    let outcome = parse_browser_redemption(200, &body, [header_value.as_str()], &owner).unwrap();
+    assert_eq!(outcome.cookie.set_cookie(), header_value);
+    let lookup = browser_session(&outcome.cookie);
+    assert_eq!(lookup.method(), "GET");
+    assert_eq!(lookup.target(), "/api/auth/session");
+    assert_eq!(header(&lookup, "cookie"), Some(COOKIE));
+
+    let invalid_headers = [
+        COOKIE.to_owned(),
+        header_value.replace("; Secure", ""),
+        header_value.replace("HttpOnly", "Domain=example.test"),
+        format!("{header_value}; Domain=example.test"),
+        format!("{header_value}; Path=/"),
+        format!("{header_value}\r\nX-Unexpected: value"),
+        header_value.replace("Max-Age=3600", "Max-Age=0"),
+    ];
+    for invalid in invalid_headers {
+        assert_eq!(
+            parse_browser_redemption(200, &body, [invalid.as_str()], &owner).err(),
+            Some(Error::InvalidSessionCookie)
+        );
+    }
+    assert_eq!(
+        parse_browser_redemption(200, &body, [], &owner).err(),
+        Some(Error::InvalidSessionCookie)
+    );
+    assert_eq!(
+        parse_browser_redemption(200, &body, [header_value.as_str(); 2], &owner).err(),
+        Some(Error::InvalidSessionCookie)
+    );
+    let mut readback = session;
+    readback["kind"] = json!("session");
+    readback["via"] = json!("cookie");
+    readback["cloudHome"] = json!(true);
+    let active = parse_browser_session(200, &json_bytes(readback.clone()), &owner).unwrap();
+    assert!(outcome.session.same_session(&active));
+
+    for (key, wrong) in [
+        ("via", json!("bearer")),
+        ("kind", json!("loopback")),
+        ("cloudHome", json!(false)),
+        ("cloudGuest", json!(true)),
+        ("owner", json!("someone-else@example.test")),
+        ("scopes", json!(["client"])),
+    ] {
+        let mut bad = readback.clone();
+        bad[key] = wrong;
+        assert_eq!(
+            parse_browser_session(200, &json_bytes(bad), &owner).err(),
+            Some(Error::InvalidResponse)
+        );
+    }
+}
+
+#[test]
+fn parses_native_power_and_requires_explicit_nullable_deadlines() {
+    let report = json!({
+        "v":1, "at": NOW, "bootedAt": NOW - 10_000, "wokeAt": NOW - 5_000,
+        "idle": false, "busy": ["just-woke"], "lastActivityAt": null, "lastWorkAt": null,
+        "nextDueAt": EXPIRES, "sleeping": false, "wokeBy": { "by": "session", "background": true }
+    });
+    let power = parse_power(200, &json_bytes(report.clone())).unwrap();
+    assert!(!power.idle);
+    assert_eq!(power.busy, ["just-woke"]);
+    assert_eq!(power.next_due_at, Some(EXPIRES));
+    assert_eq!(power.woke_by.unwrap().by, "session");
+    for key in ["nextDueAt", "lastActivityAt", "lastWorkAt", "wokeBy"] {
+        let mut missing = report.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert_eq!(
+            parse_power(200, &json_bytes(missing)),
+            Err(Error::InvalidResponse)
+        );
+    }
+    let mut wrong_version = report;
+    wrong_version["v"] = json!(2);
+    assert_eq!(
+        parse_power(200, &json_bytes(wrong_version)),
+        Err(Error::InvalidResponse)
+    );
+}
+
+#[test]
+fn sleep_consent_needs_a_200_and_an_explicit_ready_answer() {
+    let refusal = br#"{"ok":false,"busy":["just-woke","new-busy-code"]}"#;
+    assert_eq!(
+        parse_sleep(409, refusal),
+        Ok(SleepDecision::Refused {
+            busy: vec!["just-woke".into(), "new-busy-code".into()]
+        })
+    );
+    assert_eq!(
+        parse_sleep(200, br#"{"ok":true,"nextDueAt":null}"#),
+        Ok(SleepDecision::Consent { next_due_at: None })
+    );
+    assert_eq!(
+        parse_sleep(200, &json_bytes(json!({"ok":true,"nextDueAt":EXPIRES}))),
+        Ok(SleepDecision::Consent {
+            next_due_at: Some(EXPIRES)
+        })
+    );
+    for malformed in [
+        r#"{"ok":true}"#,
+        r#"{"ok":true,"nextDueAt":"soon"}"#,
+        r#"{"ok":true,"nextDueAt":0}"#,
+        r#"{"ok":true,"nextDueAt":18446744073709551615}"#,
+        r#"{"ok":false,"nextDueAt":null}"#,
+        r#"{"ok":true,"nextDueAt":null,"busy":["just-woke"]}"#,
+        r#"[true,null]"#,
+    ] {
+        assert_eq!(
+            parse_sleep(200, malformed.as_bytes()),
+            Err(Error::InvalidResponse)
+        );
+    }
+    assert_eq!(
+        parse_sleep(409, br#"{"ok":true,"nextDueAt":null}"#),
+        Err(Error::InvalidResponse)
+    );
+    assert_eq!(parse_sleep(401, refusal), Err(Error::UnexpectedStatus(401)));
+}
