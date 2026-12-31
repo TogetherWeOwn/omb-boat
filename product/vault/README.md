@@ -125,6 +125,9 @@ Run all fault cases with the same command without
 `operator_restore_drill -- --exact`. The cases force write failures during publication and restore. They also
 race different captures, corrupt SQLite, truncate and alter ciphertext, and
 try a wrong key, a stale pin, a missing parent, and a nonempty destination.
+They restore an uploaded SQLite document linked into a boxed conversation,
+along with linked files that only resemble SQLite. A live database hard
+link blocks publication and the previous generation remains usable.
 
 ## Format and recovery limits
 
@@ -135,12 +138,18 @@ try a wrong key, a stale pin, a missing parent, and a nonempty destination.
   the Home key. Readers require the authenticated final frame. The
   controller's independent ciphertext digest pins the chosen history.
   [Orion streaming API](https://docs.rs/orion/0.18.2/orion/aead/streaming/index.html)
-- The tool copies the quiesced database and its WAL or rollback journal
-  together. It leaves out SQLite's rebuildable shared-memory indexes.
-  It runs `PRAGMA integrity_check` on disposable copies that SQLite can
-  recover using their sidecars. This checks SQLite's recovery view. The
-  controller needs an external write receipt to establish which writes
-  had been acknowledged before loss. [SQLite WAL recovery](https://www.sqlite.org/wal.html)
+- The stock Home database paths cover messages, runtime, bursts, registry,
+  automation queues, platform runs, speech devices, sync, team direct
+  messages, and workspace backup jobs. The tool copies their WAL or rollback
+  journal alongside the database, omits rebuildable shared-memory indexes,
+  and runs `PRAGMA integrity_check` on disposable recovery copies. An
+  external write receipt is needed to establish which writes had been
+  acknowledged before loss. [SQLite WAL recovery](https://www.sqlite.org/wal.html)
+- Other files are captured by path and bytes. Stored uploads under
+  `.openmausbot/attachments` and their boxed copies under
+  `.openmausbot/box-uploads` keep their contents and contained hard links,
+  including uploads with SQLite headers. [Stock upload storage](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/attachments.ts#L157-L159)
+  [Stock boxed links](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/box-attachments.ts#L18-L35)
 - Staging has plaintext and may remain after a forced process stop. Keep it
   private. A snapshot can need two trees' worth of plaintext staging plus
   the new artifact. A restore needs the file contents and the staged tree.
@@ -151,8 +160,9 @@ try a wrong key, a stale pin, a missing parent, and a nonempty destination.
   external path still needs its target on the replacement. The tool preserves
   regular-file hard links contained in the volume. It refuses database hard
   links, hard links to paths outside the volume, special files, nested
-  filesystems, set-ID regular files, and non-UTF-8 names or link targets. ACLs, extended attributes,
-  modification times, and external mounts are outside the format.
+  filesystems, set-ID regular files, and non-UTF-8 names or link targets.
+  ACLs, extended attributes, modification times, and external mounts are
+  outside the format.
 - Writes after the last accepted generation remain exposed to disk loss.
   The CLI provides generation replay. The controller owns capture cadence,
   storage, freshness, fencing, and cutover. The synthetic drill covers

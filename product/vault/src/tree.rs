@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata, Permissions};
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown, symlink};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,10 @@ const STOCK_DATABASES: &[&str] = &[
     ".openmausbot/bursts.db",
     ".openmausbot/registry.db",
     ".openmausbot/automation-queues.db",
+    ".openmausbot/platform-v1/runs.db",
+    ".openmausbot/speech-devices.sqlite",
+    ".openmausbot/sync/index.db",
+    ".openmausbot/team-direct/messages.sqlite",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -141,31 +145,31 @@ impl Tree {
             if matches!(entry.kind, Kind::File { .. }) {
                 ensure!(entry.mode & 0o6000 == 0, "set-ID file cannot be restored");
             }
-            if let Some((base, suffix)) = sidecar(&entry.path)
-                && matches!(self.get(base), Some(Kind::File { sqlite: true, .. }))
-            {
+            if is_stock_database(&entry.path) {
                 ensure!(
-                    suffix != "-shm" && matches!(entry.kind, Kind::File { sqlite: false, .. }),
-                    "invalid SQLite sidecar"
+                    matches!(entry.kind, Kind::File { sqlite: true, .. }),
+                    "invalid stock SQLite database {}",
+                    entry.path
                 );
             }
-        }
-        for database in STOCK_DATABASES {
-            if let Some(kind) = self.get(database) {
+            if let Some((base, suffix)) = sidecar(&entry.path) {
+                let database = matches!(self.get(base), Some(Kind::File { sqlite: true, .. }));
                 ensure!(
-                    matches!(kind, Kind::File { sqlite: true, .. }),
-                    "invalid stock SQLite database {database}"
+                    !is_stock_database(base) || database,
+                    "orphan stock SQLite sidecar"
                 );
-            } else {
-                ensure!(*database != MESSAGES, "missing stock messages database");
-                for suffix in ["-wal", "-shm", "-journal"] {
+                if database {
                     ensure!(
-                        self.get(&format!("{database}{suffix}")).is_none(),
-                        "orphan stock SQLite sidecar"
+                        suffix != "-shm" && matches!(entry.kind, Kind::File { sqlite: false, .. }),
+                        "invalid SQLite sidecar"
                     );
                 }
             }
         }
+        ensure!(
+            self.get(MESSAGES).is_some(),
+            "missing stock messages database"
+        );
         self.marker()?;
         Ok(())
     }
@@ -175,6 +179,15 @@ fn sidecar(path: &str) -> Option<(&str, &str)> {
     ["-wal", "-shm", "-journal"]
         .into_iter()
         .find_map(|suffix| path.strip_suffix(suffix).map(|base| (base, suffix)))
+}
+
+fn is_stock_database(path: &str) -> bool {
+    STOCK_DATABASES.contains(&path)
+        || matches!(
+            path.strip_prefix(".openmausbot/.backups/jobs/")
+                .and_then(|job| job.split_once('/')),
+            Some((job, "state.db")) if !job.is_empty()
+        )
 }
 
 pub struct Blobs(PathBuf);
@@ -293,17 +306,15 @@ pub fn capture(source: &Path, blobs: &Blobs) -> Result<Capture> {
             if meta.is_dir() {
                 Kind::Directory
             } else {
-                let mut reader = BufReader::new(&fd);
-                let mut header = [0; 16];
-                let count = stamp.size.min(header.len() as u64) as usize;
-                reader.read_exact(&mut header[..count])?;
-                let sqlite = count == header.len() && header == SQLITE_HEADER;
-                let content = blobs.ingest((&header[..count]).chain(reader))?;
+                let content = blobs.ingest(&fd)?;
                 ensure!(
                     content.size == stamp.size && Stamp::from(&fd.metadata()?) == stamp,
                     "source changed while reading"
                 );
-                Kind::File { content, sqlite }
+                Kind::File {
+                    content,
+                    sqlite: is_stock_database(path),
+                }
             }
         };
         let entry = Entry {
