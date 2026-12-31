@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 const pilotBytes=13_408_459
 const maxBytes=32*1024*1024
 const origin = "https://fixture.example.workers.dev"
+const bookmark = "https://bookmark.example.com"
 const boat = "https://fixture-8787.on.boat.dev"
 const key = Buffer.alloc(32, 1).toString("base64url")
 const bindings = {
@@ -24,14 +25,14 @@ const limits = () => ({
   starts:{hour:{remaining:3},minute:{remaining:3},day:{remaining:3}},
 })
 
-async function fixture(t,{metrics=false,probeAlarm=false}={}) {
+async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
   const calls = []
   const machine = {
     id:bindings.BOAT_MACHINE_ID, team:null, subdomain:"fixture", type:"default", billingMultiplier:1,
     state:"archived", snapshotAvailable:true, stoppedAt:new Date().toISOString(),
     archiveAfter:new Date(Date.now()+900000).toISOString(),
   }
-  const lab = {machine, calls, capacity:limits(), health:{app:"openmausbot"}}
+  const lab = {machine, calls, bookmarkOrigin, capacity:limits(), health:{app:"openmausbot"}}
   lab.data=Buffer.alloc(131073,3)
   const nonces=new Set()
   const session={id:"test",owner:bindings.OWNER_EMAIL,scopes:["admin","client"],expiresAt:Date.now()+3600000}
@@ -39,7 +40,10 @@ async function fixture(t,{metrics=false,probeAlarm=false}={}) {
   lab.session="omb_session_8799_test=omb_sess_"+"B".repeat(43)
   const persist = await mkdtemp(tmpdir()+"/edge-")
   const launch = (offset=0) => new Miniflare(convertV4MiniflareOptions({
-    compatibilityDate:"2026-07-01", bindings:{...bindings,BOAT_MACHINE_ID:machine.id},
+    compatibilityDate:"2026-07-01", bindings:{
+      ...bindings,BOAT_MACHINE_ID:machine.id,
+      ...(lab.bookmarkOrigin === undefined ? {} : {BOOKMARK_ORIGIN:lab.bookmarkOrigin}),
+    },
     modules:[
       {type:"ESModule",path:"test-clock.mjs",contents:`
         import worker, {Home as Base} from "./worker.mjs"
@@ -238,7 +242,9 @@ async function fixture(t,{metrics=false,probeAlarm=false}={}) {
         server.addEventListener("message",e=>server.send(e.data))
         return new Response(null,{status:101,webSocket:client})
       }
-      if (url.pathname === "/redirect") return Response.redirect("https://elsewhere.invalid/")
+      if (url.pathname === "/redirect") return new Response(null,{
+        status:302, headers:{location:lab.location ?? "https://elsewhere.invalid/"},
+      })
       return new Response("app:"+url.pathname+url.search+body,{headers:[
         ["set-cookie","_port_auth=private"],["set-cookie","app=kept; Secure"],
       ]})
@@ -247,7 +253,7 @@ async function fixture(t,{metrics=false,probeAlarm=false}={}) {
   let mf = launch()
   t.after(()=>mf.dispose())
   lab.restart = async(offset=0)=>{await mf.dispose(); mf=launch(offset)}
-  lab.send = (path="/",opts={})=>mf.dispatchFetch(origin+path,opts)
+  lab.send = (path="/",opts={},site=origin)=>mf.dispatchFetch(site+path,opts)
   lab.tick=async()=>await (await mf.getWorker()).scheduled({cron:"*/5 * * * *"})
   lab.alarm=async(method="GET")=>{
     const homes=await mf.getDurableObjectNamespace("HOME")
@@ -262,14 +268,19 @@ async function fixture(t,{metrics=false,probeAlarm=false}={}) {
     lab.power={idle:true,busy:[],nextDueAt:Date.now()+900000}
     lab.due=Date.now()+780000
   }
-  lab.login = async()=>{
+  lab.login = async(site=origin)=>{
     const r=await lab.send("/_omb/login",{method:"POST",body:"key="+key,
-      headers:{origin,"content-type":"application/x-www-form-urlencoded"},redirect:"manual"})
+      headers:{origin:site,"content-type":"application/x-www-form-urlencoded"},redirect:"manual"},site)
     assert.equal(r.status,303)
+    assert.equal(r.headers.get("location"),"/")
     assert.equal(r.headers.get("cache-control"),"no-store")
     const cookie=r.headers.get("set-cookie")
     assert.match(cookie,/HttpOnly; Secure; SameSite=Strict/)
-    lab.visit=(path="/",opts={})=>lab.send(path,{...opts,headers:{cookie:cookie.split(";")[0]+"; app=active; _port_auth=untrusted",accept:"text/html",...opts.headers}})
+    const visit=(path="/",opts={},target=site)=>lab.send(path,{...opts,headers:{
+      cookie:cookie.split(";")[0]+"; app=active; _port_auth=untrusted",accept:"text/html",...opts.headers,
+    }},target)
+    if (site===origin) lab.visit=visit
+    return visit
   }
   return lab
 }
@@ -350,6 +361,143 @@ test("no control or app traffic before authentication or on invalid origins",asy
   assert.equal((await lab.visit("/",{headers:{origin:"https://other.invalid"}})).status,403)
   assert.equal((await lab.visit("/",{method:"POST"})).status,403)
   assert.equal(lab.calls.length,0)
+})
+
+test("an absent or invalid bookmark leaves the canonical entry point available",async t=>{
+  const lab=await fixture(t)
+  assert.equal((await lab.send("/",{},bookmark)).status,403)
+  const primary=await lab.login()
+  for (const invalid of ["https://status.invalid","https://pause.invalid","https://clock.invalid",
+    "https://export.invalid","https://activate.invalid",boat,"https://other.workers.dev"]) {
+    lab.bookmarkOrigin=invalid
+    await lab.restart()
+    assert.equal((await lab.send("/",{},invalid)).status,403,invalid)
+    assert.equal((await lab.admin("status")).status,200)
+  }
+  assert.equal(lab.calls.length,0)
+  lab.machine.state="ready"
+  assert.equal(await (await primary("/app")).text(),"app:/app")
+})
+
+test("the configured bookmark uses its own owner login and only accepts same-origin browser traffic",{timeout:8000},async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark})
+  const prompt=await lab.send("/",{},bookmark)
+  assert.equal(prompt.status,401)
+  assert.equal(prompt.headers.get("referrer-policy"),"same-origin")
+  assert.match(await prompt.text(),/action="\/_omb\/login"/)
+  assert.equal((await lab.send("/",{},bookmark+":8443")).status,403)
+  assert.equal((await lab.send("/",{},"https://sub.bookmark.example.com")).status,403)
+  assert.equal((await lab.send("/",{},"http://bookmark.example.com")).status,403)
+  assert.equal((await lab.send("/app",{},bookmark)).status,403)
+
+  const primary=await lab.login()
+  assert.equal((await primary("/app",{},bookmark)).status,403)
+  for (const supplied of [origin,"null",bookmark+":443","https://BOOKMARK.example.com",bookmark+"/"]) {
+    const r=await lab.send("/_omb/login",{method:"POST",body:"key="+key,redirect:"manual",
+      headers:{origin:supplied,"content-type":"application/x-www-form-urlencoded"}},bookmark)
+    assert.equal(r.status,403,supplied)
+    assert.equal(r.headers.get("access-control-allow-origin"),null)
+  }
+  const alias=await lab.login(bookmark)
+  assert.equal((await alias("/app",{},origin)).status,403)
+  for (const [path,method] of [["status","GET"],["export/head","GET"],["pause","POST"],["activate","POST"]]) {
+    const headers={authorization:"Bearer "+bindings.EXPORT_KEY}
+    assert.equal((await alias("/_omb/"+path,{method,headers},bookmark)).status,403)
+  }
+  assert.equal((await lab.admin("status")).status,200)
+  for (const path of ["/_OMB/PREPARE","/%5fomb/archive","/api/cloud/pairing","/api/auth/pair","/app?_token=fixture"]) {
+    assert.equal((await alias(path)).status,403,path)
+  }
+  for (const headers of [{origin},{origin:bookmark,"sec-fetch-site":"cross-site"},{}]) {
+    assert.equal((await alias("/app",{method:"POST",body:"test",headers})).status,403)
+  }
+  for (const headers of [{upgrade:"websocket",origin},{upgrade:"websocket"}]) {
+    assert.equal((await alias("/ws",{headers})).status,403)
+  }
+  assert.equal(lab.calls.length,0)
+
+  lab.machine.state="ready"
+  const paired=await alias("/",{redirect:"manual"})
+  assert.equal(paired.status,303)
+  assert.equal(paired.headers.get("location"),"/")
+  assert.match(paired.headers.get("set-cookie"),/^omb_session_/)
+  assert.doesNotMatch(paired.headers.get("set-cookie"),/\bDomain=/i)
+  const response=await alias("/api/write",{method:"POST",body:"test",headers:{origin:bookmark,"x-forwarded-host":"untrusted"}})
+  assert.equal(await response.text(),"app:/api/writetest")
+  assert.equal(response.headers.get("set-cookie"),"app=kept; Secure")
+  const {headers}=lab.calls.at(-1)
+  assert.equal(headers.get("origin"),boat)
+  assert.equal(headers.get("cookie").trim(),"app=active; _port_auth=synthetic-port")
+  assert.equal(headers.get("x-forwarded-host"),null)
+  const wsResponse=await alias("/ws",{headers:{origin:bookmark,upgrade:"websocket"}})
+  assert.equal(wsResponse.status,101)
+  const ws=wsResponse.webSocket
+  const received=new Promise(resolve=>ws.addEventListener("message",e=>resolve(e.data)))
+  ws.accept()
+  ws.send("synthetic bookmark")
+  assert.equal(await received,"synthetic bookmark")
+  ws.close()
+  assert.equal(await (await primary("/app")).text(),"app:/app")
+})
+
+test("both bookmarks share a wake and removing the alias preserves the primary session",async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark})
+  const primary=await lab.login()
+  const alias=await lab.login(bookmark)
+  lab.resumeStatus=502
+  const attempts=await Promise.all([alias("/app"),primary("/app")])
+  assert.deepEqual(attempts.map(r=>r.status),[503,503])
+  await lab.restart()
+  assert.equal((await alias("/app")).status,503)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  lab.machine.state="ready"
+  assert.equal(await (await alias("/app")).text(),"app:/app")
+  lab.bookmarkOrigin=undefined
+  await lab.restart()
+  assert.equal((await alias("/app")).status,403)
+  assert.equal(await (await primary("/app")).text(),"app:/app")
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+})
+
+test("proxy redirects pin approved targets to the visitor's host",async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark})
+  lab.machine.state="ready"
+  const primary=await lab.login()
+  for (const [from,to] of [[origin+"/next","/next"],[boat+"/next","/next"],["/next","/next"],
+    ["next?q=1#part","/next?q=1#part"],["?q=1#part","/redirect?q=1#part"],
+    ["//fixture.example.workers.dev/next","/next"]]) {
+    lab.location=from
+    const r=await primary("/redirect",{redirect:"manual"})
+    assert.equal(r.status,302,from)
+    assert.equal(r.headers.get("location"),origin+to,from)
+  }
+  lab.location=bookmark+"/next"
+  assert.equal((await primary("/redirect",{redirect:"manual"})).status,403)
+
+  const alias=await lab.login(bookmark)
+  for (const from of [origin+"/next",boat+"/next",bookmark+"/next","/next","next","//bookmark.example.com/next"]) {
+    lab.location=from
+    const r=await alias("/redirect",{redirect:"manual"})
+    assert.equal(r.status,302,from)
+    assert.equal(r.headers.get("location"),bookmark+"/next",from)
+  }
+})
+
+test("redirects reject credentials, normalized authorities and tokens even at the canonical host",async t=>{
+  const lab=await fixture(t)
+  lab.machine.state="ready"
+  const primary=await lab.login()
+  for (const from of ["https://user:password@fixture.example.workers.dev/next",
+    "https://@fixture.example.workers.dev/next","//user@fixture.example.workers.dev/next",
+    "https://FIXTURE.example.workers.dev/next",origin+":443/next",
+    "https:/fixture.example.workers.dev/next","https://%66ixture.example.workers.dev/next",
+    "https://fixture.example.workers.dev\\next","blob:"+origin+"/fixture",
+    "https://elsewhere.invalid/next","//elsewhere.invalid/next","/next?%5ftoken=fixture"]) {
+    lab.location=from
+    const r=await primary("/redirect",{redirect:"manual"})
+    assert.equal(r.status,403,from)
+    assert.equal(r.headers.get("location"),null)
+  }
 })
 
 test("concurrent visits, ambiguous resume, eviction and delayed health",async t=>{
