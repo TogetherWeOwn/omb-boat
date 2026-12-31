@@ -227,6 +227,13 @@ normal resume and sleep.
 [Wrangler deploy](https://developers.cloudflare.com/workers/wrangler/commands/workers/#deploy)
 [Deploying a secrets file](https://developers.cloudflare.com/workers/configuration/secrets/#upload-secrets-alongside-code)
 
+For the browser login check, use a candidate containing the owner-form
+fix in PR #22. The original form's `no-referrer` policy can cause Chrome
+to send an opaque `Origin` and receive HTTP 403. The candidate sets
+`Referrer-Policy: same-origin` on the owner form and keeps the exact
+same-origin POST check. Missing, null and other origins are still refused.
+It is a candidate fix beyond the main revision recorded below.
+
 ## Sleep, alarms and independent backups
 
 When native power reports idle, the Worker requests fresh, signed sleep
@@ -346,13 +353,14 @@ Rotating `OWNER_KEY` invalidates the edge login cookie. A changed
 `EXPORT_KEY` must match operator maintenance and export access. Treat the
 runtime token and Boat port credential as paired with their live origin.
 Preserve the stock bootstrap identity across a restore and retain the Vault
-key for old generations. The reviewed operator preserves owner and export
-keys across replacement and exposes no same-machine scoped-key rotation
-or in-place binary upgrade. `bindings` will refuse a second key import for
-that incarnation, and `install` refuses changed binary hashes. Plan a
-reviewed credential-change procedure before expiry. A controlled replacement
-issues a new machine-scoped key and is the supported path for new runtime
-or Vault binaries, after old chain compatibility is proven.
+key for old generations. The operator on main issues 30-day Boat control
+keys and has no same-machine renewal command. `bindings` refuses a second
+key import for that incarnation. Record the expiration and schedule the
+approved change while the current key can still control the Home.
+A controlled replacement issues a fresh key and preserves owner and
+export access. It is also the supported path for upgrading runtime or
+Vault binaries after checking archive compatibility. `install` refuses
+changed binary hashes for an existing incarnation.
 
 If aborting before old-key revocation, with the original writer verified,
 retain its bindings. Use `POST /_omb/pause` through the authenticated
@@ -386,6 +394,7 @@ before reopening access.
 | No alarm, missed wake or rejected stop | Compare the alarm and UTC clock with the final consent deadline, the Worker's stored state and provider wake and stop receipts. A null deadline has no scheduled workload wake. Check account limits and any paused state, then let the control loop reconcile. Keep the release hold if the unattended workload has no persisted receipt. |
 | Archive too large, interrupted transfer, or restore reply lost | Keep earlier pins, ciphertext, private staging and the journal. Retry an export in the same operator directory. Retry a lost restore or publication reply with the same journal and binaries. The operator can reconcile a completed tree against the recorded staging identity and final device and inode. Keep the target offline until that readback succeeds. |
 | Worker rejects a key or the port | Check the exact current bindings, expiry, scoped key rights and the issued private-port cookie. The Boat cookie alone is expected to reach the runtime and still receive 401 without the runtime credential. For a lost key-creation reply, an owner can inspect the exact key name and retire a confirmed orphan before reissuing. Never substitute an account-wide key. |
+| Owner form loads, but submitting it returns 403 | Check the Worker revision and the owner's actual bookmark origin. On the candidate with the form fix, the login page sends `Referrer-Policy: same-origin` and a successful same-origin POST returns 303. An HTTP script with an explicit Origin header does not prove that the browser form works. |
 
 ## Release checks
 
@@ -404,10 +413,22 @@ the exact config described in the acceptance README at the revision below.
 Use an owner-only file and independent state with the read-only Boat key,
 exact sandbox ID, project and task labels, and `boatIncarnationLabel` from
 the machine's `omb-incarnation` label. Include the local hold file, owner
-address, bookmark, and active owner and export credentials. The first
-capacity check needs an hour of included headroom. Start with one default
-bot, no routines, no external messaging or model credentials, no pending
-workload alarm and a confirmed normal stop with a retained snapshot.
+address, bookmark, and active owner and export credentials. Start with
+one default bot, no external messaging or model credentials, and a
+confirmed normal stop with a retained snapshot. The first capacity check
+needs a free slot, a zero-dollar next start and an hour of included
+headroom. The later check on a verified running target can accept a full
+account with an explicit null price if Boat refuses new starts. A
+positive price is rejected. This exception is for observing the
+running target. The Worker still checks capacity on every actual resume.
+
+The acceptance CLI allows an empty routine list or the single
+unchanged stock starter, **Keep an eye on my day**, for the default bot.
+It verifies the starter's configuration and preserves it through the
+exercise and recovery. Leave it untouched. Changed or additional
+routines fail the baseline check. Use the signed native power deadline
+for wake planning. The starter's displayed interval alone does not
+establish that deadline.
 
 ```sh
 product/acceptance/target/release/omb-acceptance exercise \
@@ -416,30 +437,48 @@ product/acceptance/target/release/omb-acceptance recovery \
   "$replacement_config" "$drill_state" --confirm-owned-synthetic
 ```
 
-Run `exercise` with empty private state and allow about 55 minutes. Two
-concurrent authenticated visits must share one cold resume. The drill
-checks a native once-only routine during an unattended interval, with a
-persisted effect before the first post-wake app read. For each wake,
-match one Boat period to the Worker's dispatch and acceptance counters.
+Run `exercise` with empty private state and allow about 55 minutes.
+The drill fixes a 65-minute deadline at startup. Before the cold visit
+and after the final stop, a background alarm is allowed only if it is
+absent or scheduled strictly after that deadline. Two concurrent
+authenticated visits must share one cold resume. The drill checks a
+native once-only routine during an unattended interval. It requires the
+alarm for that routine at its due time minus the Worker's seven-minute
+wake lead and a persisted effect before the first post-wake app read.
+For each wake, match one Boat period to the Worker's dispatch and
+acceptance counters.
 For each shutdown, capture the exact stop ID from CLI info while the
 machine is off and verify its distinct completed, unforced provider
 receipt. The stop request must follow the write acknowledgement and be
 at or after the last pre-dispatch observation. Stop completion must be
-at or before the off observation. A period can omit the stop ID. The separate receipt and edge
-counter are still required, and any stop metadata present in the period
-must agree. The drill allows the billed period to close up to 250 ms before
-the stop request. That tolerance applies only to billing order.
+at or before the off observation. A period can omit the stop ID. The
+separate receipt and edge counter are still required. Any stop metadata
+present in the period must agree. The drill allows the billed period to
+close up to 250 ms before the stop request. That tolerance applies only
+to billing order.
 
 Verify the reported backup pin off-Boat. Between the two commands, fence
-and replace the machine through this runbook. For `recovery`, reuse the original
-checkpoint with a new protected config for the already active replacement
-and its new Boat ID, incarnation and read-only key. Keep the same project,
-task, and active owner and export credentials. Confirm the same bookmark,
-old receipt and a distinct new write. If the recovery write reply is lost, repeat
-the readback against that same replacement. An interrupted exercise needs
-a fresh disposable target and empty state. `INCOMPLETE` leaves the drill
-unproven. Separately test a real browser session and WebSocket traffic,
-active-work sleep refusal, delayed alarms, and the recovery loss window.
+and replace the machine through this runbook. For `recovery`, reuse the
+successful exercise checkpoint with a new protected config for the
+already active replacement and its new Boat ID, incarnation and
+read-only key. Keep the same project, task, and active owner and export
+credentials. Recovery has its own fixed ten-minute window and rejects
+alarms due at or before its deadline. Confirm the same bookmark, old
+receipt, unchanged starter if present, and a distinct new write.
+If the recovery write reply is lost, repeat the readback against that
+same replacement.
+
+An interrupted exercise ordinarily needs a fresh disposable target and
+empty state. The original `the synthetic Home already has routines`
+failure and the new `exercise.prewrite-rejected` record explicitly show
+baseline rejection before the first acceptance routine POST. Preserve
+the failed run's output and state. If you have verified that specific
+outcome on the exact target, you can reuse that disposable Home once it
+returns to a cold baseline with zero acceptance routines. Start with a
+new empty state directory. A timeout, lost response, or unknown result is
+insufficient evidence for reuse. `INCOMPLETE` leaves acceptance unproven.
+Separately test browser login and WebSocket traffic, active-work sleep
+refusal, delayed alarms, and the recovery loss window.
 
 **Integration checks.** Read authenticated `GET /_omb/status` before and
 after cutover. Check the exact `boatMachineId` and the saved activation
@@ -450,30 +489,34 @@ was recorded for the last dispatch or no dispatch was made. A lost
 response can leave a provider start uncounted. Reconcile with Boat periods
 before retrying. Keep the acceptance check and private evidence intact.
 
-**Observed scope.** The pilot recorded native busy refusal, pairing and
-owner readback, three encrypted generations with off-VM digest checks, and
-a completed normal Boat stop. The corrected runtime reached authenticated
-owner access 45 seconds after a CLI resume on the same sandbox ID without
-a manual pull. The routine pilot used a timer inside a running VM, and
-the restore used a separate directory on the same VM. The operator
-installed a separate disposable Home, reached private authenticated
-health after the SCP path fix, and imported Boat's scoped UUID key with
-the corrected operator. Two real cold login sessions reached that Home
-through Cloudflare. The initial Worker revision lacked the expected rise
-in `resumeAccepted` during that exercise. Its cause and verification on
-the corrected revision are still open. There is no live acceptance PASS.
-Keep deployment held until the exact integrated release has independent
-evidence for the shared wake, unattended routine, and recovery on a
-replacement using the separately held key and verified chain.
+**Observed scope.** The operator installed a separate disposable Home and
+imported Boat's scoped UUID key. Cloudflare later triggered a normal
+automatic stop with a background alarm. The operator exported and
+verified the encrypted generation off Boat, and Vault restored it to a
+private temporary filesystem. A live replacement was outside that test.
+
+The first deployed shared wake obtained two owner sessions and one Boat
+period, but the Worker missed the acceptance count. The cause of that
+first discrepancy remains unknown. On the 05:18:58 UTC cold trial, two
+clients obtained distinct owner sessions. The Worker recorded one resume
+request, HTTP 202 and one acceptance, and Boat recorded one new period.
+The older drill explicitly rejected the nonempty routine baseline
+before its routine POST. A subsequent read-only check matched the
+unmodified stock starter.
+
+In the separate warm browser trial, Chrome 151 received 403 from the
+original owner form POST and 303 with the PR #22 candidate. Two tabs
+rendered the app, read the session and bots, and upgraded WebSockets
+with HTTP 101 and received frames. The test did not cover model or
+external integrations. Keep live exercise and recovery acceptance
+pending until the exact release has independent proof for the complete
+unattended routine and replacement restore. [Redacted pilot record](https://github.com/TogetherWeOwn/omb-boat/blob/3f242e04695de9943ba30f3571d6269211ab3014/docs/boat-pilot.md)
 
 ### Source revisions used for this runbook
 
-| Remote branch | Revision | Source |
+| Reference | Revision | Source |
 | --- | --- | --- |
-| `origin/t3/operator` | `de1d200` | `product/operator` |
-| `origin/t3/home-bridge` | `6089660` | `product/home` |
-| `origin/t3/edge-lifecycle` | `354eee8` | `product/edge` |
-| `origin/t3/runtime` | `be947b9` | `product/runtime` |
-| `origin/t3/acceptance` | `e2ce66f` | `product/acceptance` |
-| `origin/main` | `4c465e3` | `product/vault` |
-| `origin/docs/operational-evidence` | `666ddd8` | `docs/boat-pilot.md` |
+| `origin/main` | `436defe` | Merged Worker, Home adapter, runtime, Vault, operator and acceptance CLI |
+| PR #16 merged head | `7171d1fa` | `product/acceptance` |
+| PR #22 candidate | `d3dda0ab` | `product/edge/worker.mjs` |
+| `origin/docs/operational-evidence` | `3f242e0` | Redacted `docs/boat-pilot.md` |
