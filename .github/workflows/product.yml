@@ -23,3 +23,13 @@ jobs:
         run: scripts/test-check-product
       - name: Check each product crate with its committed lockfile
         run: scripts/check-product
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: hashFiles('product/edge/Cargo.toml') != ''
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install the pinned wasm-bindgen CLI
+        if: hashFiles('product/edge/Cargo.toml') != ''
+        run: cargo install wasm-bindgen-cli --version '=0.2.130' --locked
+      - name: Test the compiled edge Worker on workerd
+        run: scripts/check-edge-runtime

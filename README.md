@@ -51,6 +51,9 @@ The **Rust product** workflow runs on pull requests and pushes to main. It
 lists each crate, checks formatting, runs locked workspace tests, and runs
 Clippy on all native targets with warnings treated as errors. It also builds
 the edge workspace for `wasm32-unknown-unknown` when the edge crate exists.
+The workflow uses Node 24 and the matching wasm-bindgen CLI to build the
+Worker module and run the edge tests on workerd. Run `scripts/check-edge-runtime`
+to run the same suite locally with those tools installed.
 
 To run the same checks, install Git, jq, and the Rust components below. The
 first script uses temporary offline crates and covers empty discovery, invalid
