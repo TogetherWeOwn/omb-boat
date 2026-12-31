@@ -9,7 +9,10 @@ verified backups. See the [live acceptance record](live-acceptance.md)
 for the scope, failure cases and limitations of the December 31 trials.
 
 Use an integrated release that includes the quick resume fix in PR #23,
-key renewal in PR #24 and structured Boat execution receipts in PR #26.
+key renewal in PR #24, structured Boat execution receipts in PR #26 and
+the confirmed maintenance pause behavior in PR #28. For Boat CLI 1.0.210
+use the compatible inventory reader described under
+[same-machine key renewal](#same-machine-key-renewal).
 
 Your permanent bookmark is a Cloudflare Worker. It admits the owner, wakes
 one Boat sandbox, and sends requests to a private supervisor on that sandbox.
@@ -343,6 +346,10 @@ in place while resolving the gap.
    The operator saves the returned `pauseId` in its private journal.
    Confirm the exact Worker and namespace. Pause blocks new Worker traffic.
    Account for existing streams and any other writers or control clients.
+   During a confirmed pause, cron and alarm deliveries skip reconciliation.
+   The status and backup endpoints remain available to the operator.
+   A successful cron invocation during maintenance does not mean work
+   ran on Home. Check for overdue work after activation.
 2. Run `op export --vault "$vault_bin"` and verify that the independent
    pin matches the paused Worker's final generation and SHA-256. If either
    record or a required ancestor is unavailable, preserve the available
@@ -702,4 +709,5 @@ Repeat the release checks when changing code or the deployment environment.
 | PR #22 merged on main | `18f6788` | `product/edge/worker.mjs` |
 | PR #24 | `3cb054647d2aa211153c1ec36c10530a2f0c2aa7` | Key renewal and pause reconciliation required by this guide |
 | PR #26 merged on main | `27243ad0a1771928545dc3ec9762e8dd48f3f556` | Read official Boat execution receipts during restore |
+| PR #28 merged on main | `3c79ae72160da79cab1b7d98634779aae0843847` | Suppress background reconciliation during a confirmed pause |
 | `origin/docs/operational-evidence` | `3f242e0` | Redacted `docs/boat-pilot.md` |

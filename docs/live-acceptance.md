@@ -237,3 +237,18 @@ exercised six Rust workspaces. Independent replay of the exact resulting
 tree for [PR #11](https://github.com/TogetherWeOwn/omb-boat/pull/11)
 passed 85 native, 19 probe and 50 workerd tests. The hosted merge reference
 predated two documentation files. The final replay included both.
+
+The operator initially rejected the personal inventory supplied by Boat
+CLI 1.0.210 during key renewal. The command stopped before recording a
+renewal request or issuing a new key. The CLI returned an `apiKeys`
+list without the optional catalog.
+
+For [PR #27](https://github.com/TogetherWeOwn/omb-boat/pull/27), the
+original operator reviewer tested revision `81252d15` against `3c79ae72`.
+The resulting tree was `deead56d51fd6649ff49093738199e541d4c987c`.
+The independent offline suite passed 97 product tests, 19 probe tests
+and 53 workerd tests. The fixtures covered the interrupted recovery and
+incomplete inventory cases found in two earlier reviews. They also
+exercised renewal, cancellation, restore, activation and rollback.
+The reviewer left live key renewal and manual reconciliation as separate
+operator checks.
