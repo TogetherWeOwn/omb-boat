@@ -1,0 +1,1102 @@
+import { createHash, createHmac } from "node:crypto"
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { Miniflare, convertV4MiniflareOptions, Response, WebSocketPair } from "miniflare"
+import { mkdtemp } from "node:fs/promises"
+import { tmpdir } from "node:os"
+
+const pilotBytes=13_408_459
+const maxBytes=32*1024*1024
+const origin = "https://fixture.example.workers.dev"
+const boat = "https://fixture-8787.on.boat.dev"
+const key = Buffer.alloc(32, 1).toString("base64url")
+const bindings = {
+  OMB_CLOUD_BOOTSTRAP_SECRET:Buffer.alloc(32,4).toString("base64url"),
+  OMB_CLOUD_MACHINE_ID:"fixture-home", OWNER_EMAIL:"owner@example.invalid",
+  PUBLIC_ORIGIN:origin, BOAT_ORIGIN:boat, BOAT_MACHINE_ID:"bx_23456789",
+  BOAT_PORT_AUTH:"synthetic-port", BOAT_API_KEY:"synthetic-boat",
+  EXPORT_KEY:Buffer.alloc(32,3).toString("base64url"), OWNER_KEY:key, RUNTIME_TOKEN:Buffer.alloc(32,2).toString("base64url"),
+}
+const limits = () => ({
+  ok:true, canStart:true, activeSandboxes:0, maxActiveSandboxes:1, nextStartDollars:0,
+  planIncluded:{vmHoursRemaining:1, periodEnd:new Date(Date.now()+3600000).toISOString()},
+  keepGoing:{enabled:false,mode:"wallet"}, wallet:{balanceDollars:9},subscriptionRemainingSeconds:3600,
+  starts:{hour:{remaining:3},minute:{remaining:3},day:{remaining:3}},
+})
+
+async function fixture(t,{metrics=false}={}) {
+  const calls = []
+  const machine = {
+    id:bindings.BOAT_MACHINE_ID, team:null, subdomain:"fixture", type:"default", billingMultiplier:1,
+    state:"archived", snapshotAvailable:true, stoppedAt:new Date().toISOString(),
+    archiveAfter:new Date(Date.now()+900000).toISOString(),
+  }
+  const lab = {machine, calls, capacity:limits(), health:{app:"openmausbot"}}
+  lab.data=Buffer.alloc(131073,3)
+  const nonces=new Set()
+  const session={id:"test",owner:bindings.OWNER_EMAIL,scopes:["admin","client"],expiresAt:Date.now()+3600000}
+  const pair="omb_pair_"+"A".repeat(43)
+  lab.session="omb_session_8799_test=omb_sess_"+"B".repeat(43)
+  const persist = await mkdtemp(tmpdir()+"/edge-")
+  const launch = (offset=0) => new Miniflare(convertV4MiniflareOptions({
+    compatibilityDate:"2026-07-01", bindings:{...bindings,BOAT_MACHINE_ID:machine.id},
+    modules:[
+      {type:"ESModule",path:"test-clock.mjs",contents:`
+        import worker, {Home as Base} from "./worker.mjs"
+        import {initSync} from "./pkg/omb_edge.js"
+        export default worker
+        export class Home extends Base {
+          constructor(ctx,env) {
+            super(ctx,env)
+            if (${!!lab.legacyPause})this.write("paused",${JSON.stringify(lab.legacyPause)})
+            const oldActivation=${JSON.stringify(lab.oldActivation)}
+            if (oldActivation) this.write("activation",JSON.stringify(oldActivation))
+            const legacy=${JSON.stringify(lab.legacy)}
+            if (legacy && !this.read("head")) {
+              this.write("head",JSON.stringify(legacy))
+              this.write("pin/1",JSON.stringify(legacy))
+              this.storage.kv.put("archive/"+legacy.lease+"/0",new Uint8Array(legacy.bytes).fill(41))
+            }
+          }
+          async fetch(req) {
+            const response=await super.fetch(req)
+            const origin=new URL(req.url).origin
+            if (origin==="https://activate.invalid" && ${!!lab.loseReply} && response.ok) {
+              return new Response(null,{status:503})
+            }
+            if (!${metrics} || origin!=="https://status.invalid")return response
+            return Response.json({
+              ...await response.json(),
+              wasmBytes:initSync().memory.buffer.byteLength,
+              dbBytes:super.storage_bytes(),
+              committed:this.read("committed"),
+              budget:this.read("archiveBudget"),
+            })
+          }
+          async arm(at) {
+            if (${!!lab.noWrites})throw new Error("unexpected alarm change")
+            if (${!!lab.armGate})await fetch("https://gate.invalid/")
+            if (${!!lab.changeHead}) {
+              const head=JSON.parse(this.read("head"))
+              this.write("head",JSON.stringify({...head,generation:head.generation+1}))
+            }
+            return super.arm(at)
+          }
+          write(key,value) {
+            if (${!!lab.noWrites} || (${!!lab.failCommit} && key==="paused" && value==="no"))throw new Error("blocked write")
+            super.write(key,value)
+          }
+          storage_bytes(){return ${lab.usedBytes??"super.storage_bytes()"}}
+          read(key){
+            if (key==="archiveBudget" && ${!!lab.exhausted})return JSON.stringify([Math.floor(this.now()/86400000),16384])
+            return super.read(key)
+          }
+          now(){return Date.now()+${offset}}
+          async alarm_time(){return ${lab.badAlarm?"null":"super.alarm_time()"}}
+          chunk(key){
+            if (key===${JSON.stringify(lab.missing)}) return undefined
+            const bytes=super.chunk(key)
+            if(bytes && ${!!lab.badRead})bytes[0]^=1
+            return bytes
+          }
+        }
+      `},
+      {type:"ESModule",path:"worker.mjs"},
+      {type:"ESModule",path:"pkg/omb_edge.js"},
+      {type:"CompiledWasm",path:"pkg/omb_edge_bg.wasm"},
+    ],
+    durableObjects:{HOME:{className:"Home",useSQLite:true}}, resourcePersistencePath:persist,
+    outboundService:async req=>{
+      const url = new URL(req.url)
+      if (url.origin==="https://gate.invalid" && lab.armGate) {
+        await lab.armGate()
+        return new Response(null,{status:204})
+      }
+      const body = await req.text()
+      calls.push({path:url.pathname, method:req.method, headers:req.headers, body})
+      if (url.origin === "https://boat.dev") {
+        assert.equal(req.headers.get("authorization"),"Bearer synthetic-boat")
+        if (url.pathname === "/api/v1/limits") return Response.json(lab.capacity)
+        const base="/api/v1/sandboxes/"+machine.id
+        if (url.pathname === base && req.method==="GET") {
+          if (lab.afterStop && machine.state==="archived") lab.afterStop()
+          return Response.json({ok:true,sandbox:machine})
+        }
+        if (url.pathname === base+"/resume") {
+          assert.deepEqual(JSON.parse(body),{ttlSeconds:900})
+          return new Response(lab.resumeBody ?? null,{status:lab.resumeStatus || 202})
+        }
+        if (url.pathname === base+"/stop") {
+          if (lab.onStop) await lab.onStop()
+          machine.state="archived"
+          machine.stoppedAt=new Date().toISOString()
+          return new Response(null,{status:lab.stopStatus || 202})
+        }
+        if (url.pathname === base+"/commands") return Response.json({ok:!lab.commandStatus},{status:lab.commandStatus||200})
+        if (url.pathname === base && req.method==="PATCH") {
+          machine.archiveAfter=new Date(Date.now()+900000).toISOString()
+          return new Response(null,{status:502})
+        }
+        throw new Error("unexpected Boat request")
+      }
+      assert.equal(url.origin, boat)
+      if (url.pathname.startsWith("/_omb/")){
+        assert.equal(req.headers.get("authorization"),"Bearer "+bindings.RUNTIME_TOKEN)
+        assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+        if (url.pathname==="/_omb/prepare"){
+          const {lease,generation,expiresAt,parentSha256}=JSON.parse(body)
+          lab.lease=lease
+          lab.parent=parentSha256
+          lab.sha=createHash("sha256").update(lab.data).digest("hex")
+          return Response.json({lease,generation,expiresAt,bytes:lab.data.length,sha256:lab.sha,...lab.receipt})
+        }
+        if (url.pathname==="/_omb/thaw"){
+          assert.equal(JSON.parse(body).lease,lab.lease)
+          lab.lease=null
+          return Response.json({ok:true})
+        }
+        assert.equal(req.headers.get("x-omb-lease"),lab.lease)
+        const headers={"content-type":"application/octet-stream","cache-control":"no-store"}
+        if(req.method==="HEAD")return new Response(null,{status:lab.frozen || 200,headers:{...headers,"content-length":String(lab.data.length)}})
+        if(lab.onArchive)await lab.onArchive()
+        if(lab.stream)return new Response(lab.stream(),{headers})
+        return new Response(lab.corrupt?Buffer.alloc(lab.data.length):lab.data,{headers})
+      }
+      assert.equal(req.headers.get("x-omb-runtime"),bindings.RUNTIME_TOKEN)
+      assert.match(req.headers.get("cookie"),/_port_auth=synthetic-port/)
+      if (url.pathname.startsWith("/api/cloud/")) {
+        const stamp=req.headers.get("x-omb-cloud-timestamp")
+        const nonce=req.headers.get("x-omb-cloud-nonce")
+        assert.ok(!nonces.has(nonce))
+        nonces.add(nonce)
+        const digest=createHash("sha256").update(body).digest("base64url")
+        const canonical=["v1",stamp,nonce,req.method,url.pathname+url.search,digest].join("\n")
+        const mac=createHmac("sha256",bindings.OMB_CLOUD_BOOTSTRAP_SECRET).update(canonical).digest("base64url")
+        assert.equal(req.headers.get("x-omb-cloud-signature"),"v1="+mac)
+        assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+        if (url.pathname==="/api/cloud/pairing") {
+          assert.deepEqual(JSON.parse(body),{owner:session.owner,purpose:"browser"})
+          return Response.json({purpose:"browser",credential:pair,expiresAt:Date.now()+120000})
+        }
+        if(url.pathname==="/api/cloud/power/sleep"){
+          if(lab.refuse)return Response.json({ok:false,busy:["work"]},{status:409})
+          return Response.json({ok:true,nextDueAt:lab.due??null})
+        }
+        const now=Date.now()+offset
+        return Response.json({v:1,at:now,bootedAt:now-600000,wokeAt:now-600000,idle:false,busy:["work"],
+          lastActivityAt:null,lastWorkAt:null,nextDueAt:null,sleeping:false,wokeBy:null,...lab.power})
+      }
+      if (url.pathname==="/api/auth/pair"){
+        assert.deepEqual(JSON.parse(body),{code:pair,browser:true,cookie:true})
+        return Response.json({session},{headers:{"set-cookie":lab.session+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600"}})
+      }
+      if (url.pathname==="/api/auth/session"){
+        assert.ok(req.headers.get("cookie").includes(lab.session))
+        return Response.json({...session,kind:"session",via:"cookie",cloudHome:true,...lab.readback})
+      }
+      if (url.pathname === "/api/health") {
+        if (lab.delay) await new Promise(resolve=>setTimeout(resolve,lab.delay))
+        return Response.json(lab.health)
+      }
+      if (url.pathname === "/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("first"))
+            lab.finish=()=>controller.close()
+          }
+        }),{headers:{"content-type":"text/event-stream","cache-control":"no-transform"}})
+      }
+      if (url.pathname === "/ws") {
+        const [client,server]=Object.values(new WebSocketPair())
+        server.accept()
+        server.addEventListener("message",e=>server.send(e.data))
+        return new Response(null,{status:101,webSocket:client})
+      }
+      if (url.pathname === "/redirect") return Response.redirect("https://elsewhere.invalid/")
+      return new Response("app:"+url.pathname+url.search+body,{headers:[
+        ["set-cookie","_port_auth=private"],["set-cookie","app=kept; Secure"],
+      ]})
+    },
+  }))
+  let mf = launch()
+  t.after(()=>mf.dispose())
+  lab.restart = async(offset=0)=>{await mf.dispose(); mf=launch(offset)}
+  lab.send = (path="/",opts={})=>mf.dispatchFetch(origin+path,opts)
+  lab.tick=async()=>await (await mf.getWorker()).scheduled({cron:"*/5 * * * *"})
+  lab.admin=(path,body)=>lab.send("/_omb/"+path,{method:body?"POST":"GET",body:body&&JSON.stringify(body),headers:{authorization:"Bearer "+bindings.EXPORT_KEY}})
+  lab.status=async()=>await (await lab.admin("status")).json()
+  lab.idle=async()=>{
+    lab.machine.state="idle"
+    await lab.login()
+    assert.equal((await lab.visit("/app")).status,200)
+    lab.power={idle:true,busy:[],nextDueAt:Date.now()+900000}
+    lab.due=Date.now()+780000
+  }
+  lab.login = async()=>{
+    const r=await lab.send("/_omb/login",{method:"POST",body:"key="+key,
+      headers:{origin,"content-type":"application/x-www-form-urlencoded"},redirect:"manual"})
+    assert.equal(r.status,303)
+    assert.equal(r.headers.get("cache-control"),"no-store")
+    const cookie=r.headers.get("set-cookie")
+    assert.match(cookie,/HttpOnly; Secure; SameSite=Strict/)
+    lab.visit=(path="/",opts={})=>lab.send(path,{...opts,headers:{cookie:cookie.split(";")[0]+"; app=active; _port_auth=untrusted",accept:"text/html",...opts.headers}})
+  }
+  return lab
+}
+
+for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TTL"]]) {
+  test(action+" requires a personal sandbox and personal limits", async t=>{
+    const lab=await fixture(t)
+    await lab.login()
+    const sandbox=lab.machine
+    sandbox.state=state
+    sandbox.archiveAfter=new Date(Date.now()+60000).toISOString()
+    const organization={id:"synthetic-team",name:"Example"}
+    const cases=[
+      [{team:organization},{}],
+      [{team:undefined},{}],
+      [{team:{}},{}],
+      [{team:"personal"},{}],
+      [{team:null,teamId:organization.id},{}],
+      [{team:null,visibility:"shared"},{}],
+      [{team:null,access:"use"},{}],
+      [{team:null},{teamId:organization.id}],
+      [{team:null},{team:organization}],
+      [{team:null},{teamRole:"owner"}],
+      [{team:null},{keepGoing:undefined}],
+      [{team:null},{keepGoing:null}],
+      [{team:null},{keepGoing:{enabled:true}}],
+      [{team:null},{subscriptionRemainingSeconds:1199}],
+      [{team:null},{planIncluded:{vmHoursRemaining:0.31,periodEnd:new Date(Date.now()+3600000).toISOString()}}],
+      ...(state==="archived" ? ["minute","hour","day"].map(window=>[
+        {team:null},{starts:{...limits().starts,[window]:{remaining:2}}},
+      ]):[]),
+      [{team:null},{teamRole:""}],
+      [{team:null},{teamRole:42}],
+      [{team:null},{linearSeats:1}],
+      [{team:null},{nextSeat:{}}],
+      [{team:null,teamRole:"member"},{}],
+    ]
+    for (const [ownership,wallet] of cases) {
+      Object.assign(sandbox,{teamId:undefined,teamRole:undefined,visibility:null,access:"owner"},ownership)
+      lab.capacity={...limits(),...wallet}
+      const start=lab.calls.length
+      const response=await lab.visit("/app")
+      const received=lab.calls.slice(start)
+      assert.deepEqual(received.filter(c=>c.method!=="GET").map(c=>c.method+" "+c.path),[])
+      assert.equal(response.status,503)
+      assert.equal(received[0].path,"/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID)
+      assert.ok(received.every(c=>c.path.startsWith("/api/v1/")))
+    }
+    delete sandbox.teamRole
+    lab.capacity={...limits(),hasSeatPlan:true,linearSeats:0,nextSeat:null}
+    const result=await lab.visit("/app")
+    const mutations=lab.calls.filter(c=>c.method!=="GET")
+    assert.equal(mutations.length,1)
+    assert.equal(mutations[0].method,state==="archived"?"POST":"PATCH")
+    assert.equal(mutations[0].path,"/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID+(state==="archived"?"/resume":""))
+    assert.equal(result.status,state==="archived"?503:200)
+  })
+}
+
+test("completed stopped snapshot resumes once with personal seat-plan limits",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  Object.assign(lab.machine,{state:"stopped",stop:{status:"completed"},archiveAfter:null,access:"owner"})
+  lab.capacity.hasSeatPlan=true
+  await lab.visit("/app")
+  await lab.visit("/app")
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+})
+
+test("no control or app traffic before authentication or on invalid origins",async t=>{
+  const lab=await fixture(t)
+  assert.equal((await lab.send()).status,401)
+  assert.equal((await lab.send("/?key="+key)).status,403)
+  await lab.login()
+  for (const path of ["/_omb/prepare","/%5fomb/archive","/api/cloud/power","/?_token=bad"]) {
+    assert.equal((await lab.visit(path)).status,403)
+  }
+  assert.equal((await lab.visit("/",{headers:{origin:"https://other.invalid"}})).status,403)
+  assert.equal((await lab.visit("/",{method:"POST"})).status,403)
+  assert.equal(lab.calls.length,0)
+})
+
+test("concurrent visits, ambiguous resume, eviction and delayed health",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.resumeStatus=502
+  for(const r of await Promise.all([lab.visit(),lab.visit()])) {
+    assert.equal(r.status,503)
+    assert.equal(r.headers.get("refresh"),"3")
+  }
+  await lab.restart()
+  assert.equal((await lab.visit()).status,503)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  lab.machine.state="ready"
+  lab.health={app:"openmausbot",ok:false}
+  assert.equal((await lab.visit()).status,503)
+  const command=lab.calls.find(c=>c.path.endsWith("/commands"))
+  assert.deepEqual(JSON.parse(command.body),{command:"/home/user/omb/bin/omb-runtime start",detached:true})
+  lab.health={app:"openmausbot"}
+  for (const r of [await lab.visit("/app"),await lab.visit("/app")]) assert.equal(await r.text(),"app:/app")
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+})
+
+test("proxy preserves traffic and isolates control cookies and headers",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.machine.state="running"
+  lab.machine.archiveAfter=new Date(Date.now()+60000).toISOString()
+  const r=await lab.visit("/api/write?q=1",{method:"POST",body:"hello",headers:{origin,"x-omb-cloud-signature":"bad","x-forwarded-host":"bad"}})
+  assert.equal(await r.text(),"app:/api/write?q=1hello")
+  assert.equal(r.headers.get("set-cookie"),"app=kept; Secure")
+  const {headers}=lab.calls.at(-1)
+  assert.equal(headers.get("origin"),boat)
+  assert.equal(headers.get("cookie").trim(),"app=active; _port_auth=synthetic-port")
+  assert.equal(headers.get("x-omb-cloud-signature"),null)
+  assert.equal(headers.get("x-forwarded-host"),null)
+  assert.equal(lab.calls.filter(c=>c.method==="PATCH").length,1)
+  assert.ok(!lab.calls.some(c=>c.path.endsWith("/resume")))
+})
+
+test("no mutation on identity or capacity failure",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.capacity.nextStartDollars=1
+  assert.equal((await lab.visit()).status,503)
+  lab.machine.id="other"
+  lab.capacity=limits()
+  assert.equal((await lab.visit()).status,503)
+  assert.ok(lab.calls.length>0 && lab.calls.every(c=>c.method==="GET"))
+})
+
+test("the first response chunk arrives before EOF and external redirects stay private",{timeout:5000}, async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.machine.state="ready"
+  const r=await lab.visit("/events")
+  const reader=r.body.getReader()
+  assert.equal(new TextDecoder().decode((await reader.read()).value),"first")
+  lab.finish()
+  assert.ok((await reader.read()).done)
+  assert.equal((await lab.visit("/redirect")).status,403)
+})
+
+test("an authorized same-origin WebSocket carries frames",{timeout:5000},async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.machine.state="ready"
+  const r=await lab.visit("/ws",{headers:{origin, upgrade:"websocket"}})
+  assert.equal(r.status,101)
+  const ws=r.webSocket
+  const received=new Promise(resolve=>ws.addEventListener("message",e=>resolve(e.data)))
+  ws.accept()
+  ws.send("synthetic")
+  assert.equal(await received,"synthetic")
+  ws.close()
+})
+
+test("late health cannot authorize traffic",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.machine.state="ready"
+  lab.delay=3200
+  assert.equal((await lab.visit()).status,503)
+  assert.ok(!lab.calls.some(c=>c.path==="/"))
+})
+
+test("a resume keeps its HTTP status even when the unused body exceeds the control limit",async t=>{
+  for(const status of [202,503]) {
+    const lab=await fixture(t)
+    await lab.login()
+    lab.resumeStatus=status
+    lab.resumeBody=new Uint8Array(300_000)
+    await lab.visit()
+    await lab.restart()
+    const report=await lab.status()
+    assert.equal(report.resumeRequests,1)
+    assert.equal(report.lastResumeHttpStatus,status)
+    assert.equal(report.resumeAccepted,status===202 ? 1 : 0)
+    assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  }
+})
+
+test("read-only evidence and bounded reconciliation after an interrupted dispatch",async t=>{
+  const lab=await fixture(t)
+  const status=async()=>await (await lab.send("/_omb/status",{headers:{authorization:"Bearer "+bindings.EXPORT_KEY}})).json()
+  assert.equal((await status()).resumeRequests,0)
+  assert.equal(lab.calls.length,0)
+  await lab.login()
+  assert.equal((await lab.visit("/_omb/status")).status,403)
+  lab.resumeStatus=502
+  await lab.visit()
+  const before=lab.calls.length
+  assert.equal((await status()).resumeRequests,1)
+  assert.equal(lab.calls.length,before)
+  await lab.restart(91000)
+  const waiting=await lab.visit()
+  assert.equal(waiting.status,503)
+  assert.equal(waiting.headers.get("refresh"),"3")
+  await lab.visit()
+  assert.equal((await status()).resumeRequests,1)
+  await lab.restart(97000)
+  lab.resumeStatus=202
+  await lab.visit()
+  const stats=await status()
+  assert.equal(stats.resumeRequests,2)
+  assert.equal(stats.resumeAccepted,1)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,2)
+})
+
+test("signed browser pairing releases only a verified cookie", async t=>{
+  const lab=await fixture(t)
+  lab.machine.state="idle"
+  await lab.login()
+  lab.readback={owner:"wrong@example.invalid"}
+  const refused=await lab.visit("/",{redirect:"manual"})
+  assert.equal(refused.status,503)
+  assert.equal(refused.headers.get("set-cookie"),null)
+  lab.readback={}
+  const r=await lab.visit("/",{redirect:"manual"})
+  assert.equal(r.status,303)
+  assert.equal(r.headers.get("location"),"/")
+  assert.equal(r.headers.get("set-cookie").split(";")[0],lab.session)
+  assert.doesNotMatch(await r.text(),/omb_pair_/)
+  const owner=await lab.send("/_omb/login",{method:"POST",body:"key="+key,
+    headers:{origin,"content-type":"application/x-www-form-urlencoded"},redirect:"manual"})
+  const cookie=owner.headers.get("set-cookie").split(";")[0]+"; "+lab.session
+  const next=await lab.visit("/",{headers:{cookie}})
+  assert.equal(await next.text(),"app:/")
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/pairing")).length,2)
+})
+
+test("frozen multi-chunk backup, lost stop reply and missed wake across restarts",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.stopStatus=502
+  await lab.tick()
+  const asleep=await lab.status()
+  assert.equal(asleep.generation,1)
+  assert.equal(asleep.stopRequests,1)
+  assert.equal(asleep.wakeAt,lab.due-420000)
+  assert.equal((await lab.visit("/_omb/export/1")).status,403)
+  const head=await (await lab.admin("export/head")).json()
+  assert.deepEqual(head,{generation:1,bytes:lab.data.length,sha256:lab.sha})
+  assert.deepEqual(Buffer.from(await (await lab.admin("export/1")).arrayBuffer()),lab.data)
+  await lab.restart(30000)
+  await lab.tick()
+  assert.equal((await lab.status()).resumeRequests,0)
+  await lab.restart(370000)
+  await lab.tick()
+  await lab.tick()
+  assert.equal((await lab.status()).resumeRequests,1)
+  lab.machine.state="ready"
+  await lab.tick()
+  assert.equal(lab.lease,null)
+  assert.equal((await lab.status()).stopRequests,1)
+})
+
+test("busy, refusal, corrupt bytes and stale freeze all prevent stop",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.refuse=true
+  await lab.tick()
+  assert.ok(!lab.calls.some(c=>c.path==="/_omb/prepare"))
+  lab.refuse=false
+  lab.corrupt=true
+  await lab.tick()
+  assert.equal(lab.lease,null)
+  assert.equal((await lab.status()).generation,0)
+  lab.corrupt=false
+  lab.frozen=409
+  await lab.tick()
+  assert.equal((await lab.status()).generation,0)
+  assert.equal(lab.lease,null)
+  assert.equal((await lab.status()).stopRequests,0)
+  assert.ok(!lab.calls.some(c=>c.path.endsWith("/stop")))
+})
+
+test("a visit during archive transfer cancels shutdown even on backup error",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  for (const corrupt of [true,false]){
+    lab.corrupt=corrupt
+    let finish, started
+    const gate=new Promise(resolve=>finish=resolve)
+    const transfer=new Promise(resolve=>started=resolve)
+    lab.onArchive=async()=>{started();await gate}
+    const tick=lab.tick()
+    await transfer
+    const visit=await lab.visit("/app")
+    finish()
+    await tick
+    assert.equal(visit.status,503)
+    assert.equal(lab.lease,null)
+    assert.equal((await lab.status()).stopRequests,0)
+    assert.equal((await lab.visit("/app")).status,200)
+  }
+})
+
+test("private maintenance retains both generations across cutover and rejects stale pins",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.badAlarm=true
+  await lab.restart()
+  const previous=lab.data
+  await lab.tick()
+  const first=await (await lab.admin("export/head")).json()
+  lab.data=Buffer.alloc(9000,7)
+  await lab.tick()
+  assert.equal(lab.parent,first.sha256)
+  const head=await (await lab.admin("export/head")).json()
+  assert.equal(head.generation,2)
+  const pause=await lab.admin("pause",{})
+  assert.equal(pause.status,200)
+  const {pauseId}=await pause.json()
+  const n=lab.calls.length
+  assert.equal((await lab.visit("/app")).status,503)
+  assert.equal(lab.calls.length,n)
+  const boatMachineId="bx_87654322"
+  assert.notEqual((await lab.admin("activate",{...head,boatMachineId,pauseId})).status,200)
+  lab.machine.id=boatMachineId
+  await lab.restart()
+  assert.notEqual((await lab.admin("activate",{...first,boatMachineId,pauseId})).status,200)
+  assert.deepEqual(await (await lab.admin("activate",{...head,boatMachineId,pauseId})).json(),{paused:false,boatMachineId})
+  assert.deepEqual(Buffer.from(await (await lab.admin("export/1")).arrayBuffer()),previous)
+  assert.equal((await lab.status()).generation,2)
+})
+
+test("failed storage readback, excess size, clock skew and unconfirmed alarm prevent stopping", async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.badRead=true
+  await lab.restart()
+  await lab.tick()
+  assert.equal((await lab.status()).generation,0)
+  lab.badRead=false
+  lab.badAlarm=true
+  await lab.restart()
+  lab.receipt={bytes:maxBytes+1}
+  await lab.tick()
+  assert.equal((await lab.status()).generation,0)
+  lab.receipt={}
+  await lab.tick()
+  assert.equal((await lab.status()).generation,1)
+  assert.equal(lab.lease,null)
+  lab.power.at=Date.now()-40000
+  await lab.tick().catch(()=>{})
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/sleep")).length,3)
+  assert.equal((await lab.status()).stopRequests,0)
+})
+
+test("visit after dispatch wakes once, even with no next scheduled deadline",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.due=null
+  let release,started
+  const stop=new Promise(resolve=>started=resolve)
+  const gate=new Promise(resolve=>release=resolve)
+  lab.onStop=async()=>{started();await gate}
+  const tick=lab.tick()
+  await stop
+  assert.equal((await lab.status()).wakeAt,null)
+  const visit=await lab.visit("/app")
+  release()
+  await tick
+  assert.equal(visit.status,503)
+  await lab.restart()
+  await lab.tick()
+  await lab.tick()
+  assert.equal((await lab.status()).resumeRequests,1)
+  assert.equal((await lab.status()).stopRequests,1)
+})
+
+test("workerd alarm reconciles a committed stop with no browser or cron delivery",{timeout:12000},async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  const reconciled=new Promise(resolve=>lab.afterStop=resolve)
+  await lab.tick()
+  await reconciled
+  const status=await lab.status()
+  assert.equal(status.resumeRequests,0)
+  assert.equal(status.wakeAt,lab.due-420000)
+})
+
+function fragmented(data) {
+  let n=0
+  return new ReadableStream({
+    pull(controller) {
+      if(n===data.length)return controller.close()
+      const end=Math.min(n+17011,data.length)
+      controller.enqueue(data.subarray(n,end))
+      n=end
+    },
+  })
+}
+
+async function exported(lab,generation,expected) {
+  const response=await lab.admin("export/"+generation)
+  assert.equal(response.status,200)
+  assert.equal(response.headers.get("content-length"),String(expected.length))
+  const hash=createHash("sha256")
+  for await (const chunk of response.body) hash.update(chunk)
+  assert.equal(hash.digest("hex"),createHash("sha256").update(expected).digest("hex"))
+}
+
+for(const bytes of [pilotBytes-1,pilotBytes,pilotBytes+1,maxBytes-1,maxBytes]) {
+  test("pilot and cap round-trip "+bytes+" encrypted bytes after restart",async t=>{
+    const lab=await fixture(t,{metrics:true})
+    lab.data=Buffer.alloc(bytes,23)
+    lab.data[bytes-1]=79
+    if(bytes===pilotBytes)lab.stream=()=>fragmented(lab.data)
+    await lab.idle()
+    assert.notEqual(lab.power.nextDueAt,lab.due)
+    const start=lab.calls.length
+    await lab.tick()
+    const requests=lab.calls.slice(start)
+    const state=await lab.status()
+    assert.equal(state.stopRequests,1)
+    assert.equal(state.wakeAt,lab.due-420000)
+    assert.equal(requests.filter(c=>c.method==="GET"&&c.path==="/_omb/archive").length,1)
+    assert.ok(requests.length<50)
+    assert.equal(Number(state.committed),Math.ceil(bytes/65536))
+    assert.equal(JSON.parse(state.budget)[1],Math.ceil(bytes/65536))
+    assert.ok(state.wasmBytes<4*1024*1024)
+    await lab.restart()
+    await exported(lab,1,lab.data)
+    const after=await lab.status()
+    assert.ok(after.wasmBytes<4*1024*1024)
+    t.diagnostic(JSON.stringify({bytes,requests:requests.length,sqlite:state.dbBytes,backupWasm:state.wasmBytes,exportWasm:after.wasmBytes}))
+  })
+}
+
+test("refuse before download on empty or excessive receipt, insufficient storage or exhausted daily writes",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.data=Buffer.alloc(maxBytes+1,19)
+  for(const [bytes,usedBytes,exhausted] of [[maxBytes+1,0,false],[0,0,false],[maxBytes,790_000_000,false],[pilotBytes,800_000_000,false],[pilotBytes,0,true]]) {
+    Object.assign(lab,{receipt:{bytes},usedBytes,exhausted})
+    await lab.restart()
+    await lab.tick()
+    assert.equal(lab.lease,null)
+    assert.equal((await lab.status()).generation,0)
+  }
+  assert.equal(lab.calls.filter(c=>c.path==="/_omb/thaw").length,3)
+  assert.ok(!lab.calls.some(c=>c.path==="/_omb/archive"||c.path.endsWith("/stop")))
+})
+
+test("short, trailing and corrupted pilot transfers reuse only uncommitted chunks",async t=>{
+  const lab=await fixture(t,{metrics:true})
+  await lab.idle()
+  lab.badAlarm=true
+  await lab.restart()
+  const previous=lab.data
+  await lab.tick()
+  const pin=await (await lab.admin("export/head")).json()
+  lab.data=Buffer.alloc(pilotBytes,57)
+  let highWater
+  for(const delta of [-1,1,0]){
+    const body=Buffer.alloc(pilotBytes+delta,57)
+    if(!delta)body[body.length-1]^=1
+    lab.stream=()=>fragmented(body)
+    await lab.tick()
+    assert.equal(lab.lease,null)
+    const state=await lab.status()
+    assert.equal(state.generation,1)
+    assert.equal(state.stopRequests,0)
+    assert.deepEqual(await (await lab.admin("export/head")).json(),pin)
+    assert.equal(Number(state.committed),3)
+    highWater??=state.dbBytes
+    assert.ok(state.dbBytes<highWater+1024*1024)
+    await lab.restart()
+  }
+  lab.stream=null
+  lab.badAlarm=false
+  lab.missing="chunk/207"
+  await lab.restart()
+  await lab.tick()
+  assert.equal((await lab.status()).generation,1)
+  assert.equal(lab.lease,null)
+  lab.missing=undefined
+  await lab.restart()
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
+  assert.equal(lab.parent,pin.sha256)
+  await exported(lab,1,previous)
+  await exported(lab,2,lab.data)
+  lab.badRead=true
+  await lab.restart()
+  assert.notEqual((await lab.admin("export/2")).status,200)
+})
+
+test("signed sleep consent moves, cancels or brings the power deadline too close",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  for (const delay of [180000,400000,535000]) {
+    lab.due=Date.now()+delay
+    await lab.tick()
+    assert.ok(!lab.calls.some(c=>c.path==="/_omb/prepare"||c.path.endsWith("/stop")))
+  }
+  lab.due=lab.power.nextDueAt+3600000
+  await lab.tick()
+  assert.equal((await lab.status()).wakeAt,lab.due-420000)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/sleep")&&c.method==="POST").length,4)
+})
+
+
+test("legacy lease pins stay readable before and after the first streamed generation",async t=>{
+  const lab=await fixture(t)
+  const data=Buffer.alloc(512,41)
+  const sha256=createHash("sha256").update(data).digest("hex")
+  lab.legacy={generation:1,lease:"a".repeat(32),bytes:data.length,sha256,expiresAt:1}
+  await lab.restart()
+  await lab.idle()
+  await exported(lab,1,data)
+  await lab.tick()
+  assert.equal(lab.parent,sha256)
+  assert.equal((await lab.status()).stopRequests,1)
+  await lab.restart()
+  await exported(lab,1,data)
+  await exported(lab,2,lab.data)
+})
+
+for(const status of [200,502])test("cold recovery probes independently and holds a "+status+" start for five minutes",async t=>{
+  const lab=await fixture(t)
+  lab.commandStatus=status===200?undefined:status
+  const count=path=>lab.calls.filter(c=>c.path.endsWith(path)).length
+  await lab.login()
+  await lab.visit()
+  lab.machine.state="idle"
+  lab.health={}
+  await lab.restart(60000)
+  await lab.tick()
+  assert.equal(count("/commands"),1)
+  await lab.restart(174000)
+  const waiting=await lab.visit("/app")
+  assert.equal(waiting.status,503)
+  assert.equal(waiting.headers.get("refresh"),"3")
+  await lab.restart(350000)
+  await lab.tick()
+  assert.equal(count("/commands"),1)
+  assert.equal(count("/api/health"),3)
+  assert.equal(count("/app"),0)
+  assert.equal(count("/api/cloud/power"),0)
+  await lab.restart(365000)
+  await lab.tick()
+  assert.equal(count("/commands"),2)
+  lab.health={app:"openmausbot"}
+  await lab.restart(410000)
+  await lab.tick()
+  assert.equal(count("/api/cloud/power"),1)
+  assert.equal(await (await lab.visit("/app")).text(),"app:/app")
+  assert.equal(count("/resume"),1)
+})
+
+test("rejected start retries in a minute and the automatic wait ends after seven minutes",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.machine.state="ready"
+  lab.health={}
+  lab.commandStatus=409
+  await lab.visit()
+  await lab.restart(61000)
+  await lab.tick()
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/commands")).length,2)
+  await lab.restart(421000)
+  const expired=await lab.visit()
+  assert.equal(expired.status,503)
+  assert.equal(expired.headers.get("refresh"),null)
+  assert.ok(!lab.calls.some(c=>c.path==="/"))
+})
+
+test("a fresh deadline just outside the wake and stop budget permits sleep",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.due=Date.now()+540000
+  await lab.tick()
+  const state=await lab.status()
+  assert.equal(state.wakeAt,lab.due-420000)
+  assert.equal(state.stopRequests,1)
+})
+
+const replacement="bx_87654322"
+async function maintenance(t) {
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.badAlarm=true
+  await lab.restart()
+  await lab.tick()
+  const {generation,sha256}=await (await lab.admin("export/head")).json()
+  const auth={authorization:"Bearer "+bindings.EXPORT_KEY}
+  lab.activationReceipt=(pauseId=lab.pauseId)=>({generation,sha256,boatMachineId:lab.machine.id,pauseId})
+  lab.pause=()=>lab.send("/_omb/pause",{method:"POST",headers:auth})
+  lab.beginPause=async()=>{
+    const reply=await lab.pause()
+    assert.equal(reply.status,200)
+    assert.equal(reply.headers.get("cache-control"),"no-store")
+    const body=await reply.json()
+    assert.deepEqual(body,{paused:true,pauseId:body.pauseId})
+    assert.match(body.pauseId,/^[0-9a-f]{32}$/)
+    assert.notEqual(body.pauseId,lab.pauseId)
+    lab.pauseId=body.pauseId
+    return body.pauseId
+  }
+  lab.activate=(changes={})=>lab.admin("activate",{generation,sha256,boatMachineId:lab.machine.id,pauseId:lab.pauseId,...changes})
+  lab.replace=async()=>{
+    await lab.beginPause()
+    lab.machine.id=replacement
+    await lab.restart()
+  }
+  return lab
+}
+
+test("a lost activation receipt survives a newer backup without replaying the old write",async t=>{
+  const lab=await maintenance(t)
+  lab.loseReply=true
+  await lab.replace()
+  assert.equal((await lab.activate()).status,503)
+  lab.loseReply=false
+  await lab.tick()
+  await lab.restart()
+  const advanced=await lab.status()
+  assert.equal(advanced.generation,2)
+  assert.deepEqual(advanced.lastActivation,lab.activationReceipt())
+  assert.notEqual((await lab.activate()).status,200)
+  await lab.beginPause()
+  assert.equal((await lab.status()).lastActivation,null)
+})
+
+test("status identifies the initial target before any visit without binding or waking",async t=>{
+  const lab=await fixture(t)
+  lab.noWrites=true
+  await lab.restart()
+  const response=await lab.admin("status")
+  assert.equal(response.status,200)
+  assert.equal(response.headers.get("cache-control"),"no-store")
+  assert.deepEqual(await response.json(),{
+    boatMachineId:bindings.BOAT_MACHINE_ID,paused:false,generation:0,wakeAt:null,
+    lastActivation:null,lastResumeHttpStatus:null,
+    resumeRequests:0,resumeAccepted:0,stopRequests:0,
+  })
+  lab.noWrites=false
+  lab.machine.id=replacement
+  await lab.restart()
+  assert.equal((await lab.status()).boatMachineId,replacement)
+  await lab.login()
+  assert.equal((await lab.visit("/_omb/status")).status,403)
+  assert.equal(lab.calls.length,0)
+})
+
+test("status follows the committed binding across deployment and activation",async t=>{
+  const lab=await maintenance(t)
+  const before=await lab.status()
+  assert.equal(before.boatMachineId,bindings.BOAT_MACHINE_ID)
+  const n=lab.calls.length
+  await lab.replace()
+  assert.deepEqual(await lab.status(),{...before,paused:true})
+  const reply=await lab.activate()
+  assert.equal(reply.status,200)
+  assert.deepEqual(await reply.json(),{paused:false,boatMachineId:replacement})
+  assert.deepEqual(await lab.status(),{...before,boatMachineId:replacement,lastActivation:lab.activationReceipt()})
+  assert.equal(lab.calls.length,n)
+})
+
+test("activation retries confirm the same success after a lost response and eviction without writes",async t=>{
+  const lab=await maintenance(t)
+  lab.loseReply=true
+  await lab.replace()
+  assert.equal((await lab.activate()).status,503)
+  assert.equal((await lab.status()).boatMachineId,replacement)
+  const n=lab.calls.length
+  lab.loseReply=false
+  lab.noWrites=true
+  await lab.restart()
+  for(let i=0;i<2;i++){
+    const response=await lab.activate()
+    assert.equal(response.status,200)
+    assert.deepEqual(await response.json(),{paused:false,boatMachineId:replacement})
+  }
+  assert.equal(lab.calls.length,n)
+})
+
+test("activation rejects an unrecorded success, wrong pin, wrong machine and superseded head",async t=>{
+  const lab=await maintenance(t)
+  assert.notEqual((await lab.activate({pauseId:"e".repeat(32)})).status,200)
+  await lab.replace()
+  const wrong=[
+    {pauseId:undefined},
+    {pauseId:null},
+    {pauseId:"e".repeat(32)},
+    {boatMachineId:bindings.BOAT_MACHINE_ID},
+    {generation:0},
+    {generation:2},
+    {sha256:"0".repeat(64)},
+    {bytes:1},
+    {unexpected:"value"},
+  ]
+  for(const body of wrong)assert.notEqual((await lab.activate(body)).status,200)
+  assert.equal((await lab.status()).paused,true)
+  assert.equal((await lab.activate()).status,200)
+  for(const body of wrong)assert.notEqual((await lab.activate(body)).status,200)
+  assert.equal((await lab.status()).paused,false)
+  await lab.tick()
+  assert.equal((await lab.status()).generation,2)
+  assert.notEqual((await lab.activate()).status,200)
+  const {generation,sha256}=await (await lab.admin("export/head")).json()
+  assert.notEqual((await lab.activate({generation,sha256})).status,200)
+  lab.machine.id=bindings.BOAT_MACHINE_ID
+  await lab.restart()
+  assert.notEqual((await lab.admin("status")).status,200)
+  assert.notEqual((await lab.activate({generation,sha256})).status,200)
+  await lab.beginPause()
+  assert.notEqual((await lab.activate({generation,sha256})).status,200)
+  assert.equal((await lab.status()).boatMachineId,replacement)
+})
+
+test("a delayed replacement activation cannot clear a newer pause without its ID",async t=>{
+  const lab=await maintenance(t)
+  let arms=0
+  lab.armGate=()=>{arms++}
+  await lab.replace()
+  const prior=lab.pauseId
+  await lab.beginPause()
+  await lab.restart()
+  const paused=await lab.status()
+  assert.equal(paused.paused,true)
+  assert.equal(paused.boatMachineId,bindings.BOAT_MACHINE_ID)
+  const calls=lab.calls.length
+  for(const pauseId of [prior,"e".repeat(32),"",undefined,null]) {
+    const response=await lab.activate({pauseId})
+    const after=await lab.status()
+    assert.deepEqual({
+      accepted:response.status===200, paused:after.paused, switched:after.boatMachineId===replacement, arms,
+    },{accepted:false,paused:true,switched:false,arms:0},pauseId===undefined?"missing pauseId":"invalid pauseId")
+    assert.deepEqual(after,paused)
+  }
+  assert.equal((await lab.activate()).status,200)
+  assert.notEqual((await lab.activate({pauseId:prior})).status,200)
+  assert.equal((await lab.activate()).status,200)
+  assert.equal(arms,1)
+  assert.equal(lab.calls.length,calls)
+  assert.deepEqual(await lab.status(),{...paused,paused:false,boatMachineId:replacement,lastActivation:lab.activationReceipt()})
+})
+
+test("legacy activation receipts keep status available without authorizing a retry",async t=>{
+  const lab=await maintenance(t)
+  await lab.replace()
+  assert.equal((await lab.activate()).status,200)
+  const before=await lab.status()
+  assert.deepEqual(before.lastActivation,lab.activationReceipt())
+  for (const pauseId of [undefined,null]) {
+    lab.oldActivation={...lab.activationReceipt(),bytes:null,pauseId}
+    await lab.restart()
+    assert.deepEqual(await lab.status(),{...before,lastActivation:null})
+    assert.notEqual((await lab.activate({pauseId})).status,200)
+    assert.notEqual((await lab.activate()).status,200)
+    assert.equal((await lab.admin("export/head")).status,200)
+  }
+  lab.oldActivation=undefined
+  await lab.beginPause()
+  assert.equal((await lab.activate()).status,200)
+  assert.deepEqual((await lab.status()).lastActivation,lab.activationReceipt())
+})
+
+test("legacy pause markers require a fresh pause before replacement activation",async t=>{
+  const lab=await maintenance(t)
+  lab.machine.id=replacement
+  for(const marker of ["yes","draining","A".repeat(32)]) {
+    lab.legacyPause=marker
+    await lab.restart()
+    assert.notEqual((await lab.activate()).status,200)
+    assert.notEqual((await lab.activate({pauseId:marker})).status,200)
+    assert.equal((await lab.status()).paused,true)
+  }
+  lab.legacyPause=undefined
+  await lab.beginPause()
+  await lab.restart()
+  assert.equal((await lab.activate()).status,200)
+})
+
+test("a lost pause reply can be recovered before cancelling maintenance on the original machine",async t=>{
+  const lab=await maintenance(t)
+  const before=await lab.status()
+  await lab.pause()
+  await lab.restart()
+  assert.deepEqual(await lab.status(),{...before,paused:true})
+  await lab.beginPause()
+  assert.notEqual((await lab.activate({pauseId:undefined})).status,200)
+  assert.deepEqual(await lab.status(),{...before,paused:true})
+  assert.equal((await lab.activate()).status,200)
+  assert.deepEqual(await lab.status(),{...before,lastActivation:lab.activationReceipt()})
+})
+
+test("a new pause blocks prior activation retries and allows an explicit same-machine rollback",async t=>{
+  const lab=await maintenance(t)
+  const original=await lab.status()
+  await lab.replace()
+  assert.equal((await lab.activate()).status,200)
+  const first=await (await lab.pause()).json()
+  assert.equal(first.paused,true)
+  assert.notEqual((await lab.activate()).status,200)
+  const second=await (await lab.pause()).json()
+  assert.notEqual((await lab.activate({pauseId:first.pauseId})).status,200)
+  assert.equal((await lab.status()).paused,true)
+  assert.equal((await lab.activate({pauseId:second.pauseId})).status,200)
+  assert.notEqual((await lab.activate()).status,200)
+  assert.equal((await lab.activate({pauseId:second.pauseId})).status,200)
+  assert.deepEqual(await lab.status(),{...original,boatMachineId:replacement,lastActivation:lab.activationReceipt(second.pauseId)})
+})
+
+test("a failed activation transaction leaves the original binding paused through restart",async t=>{
+  const lab=await maintenance(t)
+  lab.failCommit=true
+  await lab.replace()
+  assert.notEqual((await lab.activate()).status,200)
+  lab.failCommit=false
+  await lab.restart()
+  const status=await lab.status()
+  assert.equal(status.paused,true)
+  assert.equal(status.boatMachineId,bindings.BOAT_MACHINE_ID)
+  assert.equal((await lab.activate()).status,200)
+  assert.equal((await lab.status()).boatMachineId,replacement)
+})
+
+test("pause during activation cancels the pending cutover and rejects competing activations",{timeout:8000},async t=>{
+  const lab=await maintenance(t)
+  let enter,release
+  const arming=new Promise(resolve=>enter=resolve)
+  const gate=new Promise(resolve=>release=resolve)
+  lab.armGate=()=>{enter();return gate}
+  await lab.replace()
+  const pending=lab.activate()
+  await arming
+  try {
+    assert.equal((await lab.status()).boatMachineId,bindings.BOAT_MACHINE_ID)
+    assert.notEqual((await lab.activate()).status,200)
+    assert.equal((await lab.pause()).status,409)
+  } finally { release() }
+  assert.notEqual((await pending).status,200)
+  assert.equal((await lab.status()).paused,true)
+  assert.notEqual((await lab.activate()).status,200)
+  const interrupted=lab.pauseId
+  await lab.beginPause()
+  assert.notEqual((await lab.activate({pauseId:interrupted})).status,200)
+  assert.equal((await lab.activate()).status,200)
+})
+
+test("an alarm failure or a head changed during arming leaves maintenance closed",async t=>{
+  const lab=await maintenance(t)
+  lab.noWrites=true
+  await lab.replace()
+  assert.notEqual((await lab.activate()).status,200)
+  assert.equal((await lab.status()).paused,true)
+  lab.noWrites=false
+  lab.changeHead=true
+  await lab.restart()
+  assert.notEqual((await lab.activate()).status,200)
+  const state=await lab.status()
+  assert.equal(state.generation,2)
+  assert.equal(state.paused,true)
+  assert.equal(state.boatMachineId,bindings.BOAT_MACHINE_ID)
+})

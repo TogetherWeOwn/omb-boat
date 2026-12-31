@@ -1,0 +1,219 @@
+import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
+import wasm from "./pkg/omb_edge_bg.wasm"
+
+initSync({ module: wasm })
+
+const page = (status, body, extra = {}) => new Response(
+  '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Home</title><main><h1>Home</h1>' + body + '</main>',
+  { status, headers: {
+    "content-type": "text/html;charset=UTF-8", "cache-control": "no-store",
+    "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    ...extra,
+  } },
+)
+const denied = () => page(403, "Access denied.")
+const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
+const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
+  ? page(503, 'Home is starting. This page will refresh in three seconds. <a href="/">Try now</a>.', {refresh:"3", "retry-after":"3"})
+  : unavailable()
+
+async function bounded(body, max) {
+  const chunks = []
+  let size = 0
+  if (body) for await (const chunk of body) {
+    size += chunk.length
+    if (size > max) throw new Error("Response too large")
+    chunks.push(chunk)
+  }
+  const bytes = new Uint8Array(size)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.length
+  }
+  return bytes
+}
+
+const settings = env => ({ setting:name=>env[name] ?? "", now:()=>Date.now() })
+const home = env => env.HOME.getByName("home")
+export default {
+  async fetch(req, env) {
+    try {
+      const url = new URL(req.url)
+      const h = req.headers
+      const route = ingress(settings(env),JSON.stringify({
+        site:url.origin, path:decodeURIComponent(url.pathname), query:!!url.search,
+        token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
+        cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
+        content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
+        authorization:h.get("authorization") || "",
+      }))
+      if (route === Route.Deny) return denied()
+      if (route === Route.Status) return await home(env).fetch("https://status.invalid/")
+      if (route === Route.Export) return await home(env).fetch("https://export.invalid/"+url.pathname.split("/").at(-1))
+      if (route === Route.Pause) return await home(env).fetch("https://pause.invalid/")
+      if (route === Route.Activate) return await home(env).fetch("https://activate.invalid/",{method:"POST",body:await bounded(req.body,512)})
+      if (route === Route.Login) {
+        const form = new URLSearchParams(new TextDecoder().decode(await bounded(req.body, 128)))
+        const cookie = login(env.OWNER_KEY, url.origin, form.get("key") || "", Date.now()/1000)
+        return cookie ? page(303, "", {location:"/", "set-cookie":cookie}) : denied()
+      }
+      if (route === Route.Prompt) {
+        return page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>')
+      }
+      return await home(env).fetch(req)
+    } catch { return unavailable() }
+  },
+  async scheduled(_, env) {
+    await home(env).fetch("https://clock.invalid/")
+  },
+}
+
+async function proxy(req, env) {
+  const url = new URL(req.url)
+  const headers = new Headers(req.headers)
+  for (const key of [...headers.keys()]) {
+    if (!forward_header(key)) headers.delete(key)
+  }
+  const cookies = (headers.get("cookie") || "").split(";").filter(v => !private_cookie(v))
+  headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
+  headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
+  if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
+  const response = await fetch(env.BOAT_ORIGIN + url.pathname + url.search, {
+    method:req.method, body:req.body, headers, redirect:"manual", cache:"no-store",
+  })
+  const out = new Headers(response.headers)
+  const location = out.get("location")
+  if (location) {
+    const target = new URL(location, req.url)
+    if (!allow_redirect(settings(env),target.origin,target.searchParams.has("_token"))) return denied()
+    out.set("location", env.PUBLIC_ORIGIN + target.pathname + target.search + target.hash)
+  }
+  out.delete("set-cookie")
+  for (const value of response.headers.getAll("set-cookie")) {
+    if (!private_cookie(value)) out.append("set-cookie", value)
+  }
+  out.set("cache-control", "no-store, no-transform")
+  return new Response(response.body, {status:response.status, headers:out, webSocket:response.webSocket})
+}
+
+export class Home {
+  constructor(ctx, env) {
+    this.storage = ctx.storage
+    this.env = env
+    this.controller = new Controller()
+  }
+
+  nonce() { return crypto.randomUUID().replaceAll("-","") }
+  now() { return Date.now() }
+  setting(name) { return this.env[name] ?? "" }
+  read(key) { return this.storage.kv.get(key) }
+  write(key, value) { this.storage.kv.put(key, value) }
+  delay(ms) { return new Promise(resolve=>setTimeout(resolve,ms)) }
+  storage_bytes() { return this.storage.sql.databaseSize }
+  chunk(key) { return this.storage.kv.get(key) }
+  stage(index, bytes) {
+    if (index < Number(this.read("committed") ?? 0)) throw new Error("Immutable chunk")
+    this.storage.kv.put("chunk/"+index, bytes)
+  }
+  publish(key, receipt, first, end) {
+    this.storage.transactionSync(()=>{
+      if (this.read(key) !== undefined || first !== Number(this.read("committed") ?? 0)) throw new Error("Immutable pin")
+      this.write("committed",String(end))
+      this.write(key,receipt)
+      this.write("head",receipt)
+    })
+  }
+  commit_activation(previous, id, receipt, initialState) {
+    this.storage.transactionSync(()=>{
+      if (previous !== id) {
+        this.write("retired/"+previous,"yes")
+        this.write("state",initialState)
+        this.write("machine",id)
+      }
+      this.write("activation",receipt)
+      this.write("paused","no")
+    })
+  }
+  alarm_time() { return this.storage.getAlarm() }
+  sync() { return this.storage.sync() }
+
+  async arm(at) {
+    await this.storage.setAlarm(at)
+    if (await this.storage.getAlarm() !== at) throw new Error("Alarm not confirmed")
+  }
+
+  async exchange(url, options, timeout, max) {
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), timeout)
+    try {
+      const r = await fetch(url, {...JSON.parse(options), signal:abort.signal, redirect:"manual", cache:"no-store"})
+      if (max === 0) {
+        r.body?.cancel().catch(()=>{})
+        return [r.status, new Uint8Array(), []]
+      }
+      return [r.status, await bounded(r.body, max), r.headers.getAll("set-cookie")]
+    } finally { clearTimeout(timer) }
+  }
+
+  async download(url, options, timeout, expected) {
+    const abort = new AbortController()
+    const timer = setTimeout(()=>abort.abort(), timeout)
+    const close = () => { clearTimeout(timer); abort.abort() }
+    try {
+      const r = await fetch(url, {...JSON.parse(options), signal:abort.signal, redirect:"manual", cache:"no-store"})
+      const length = r.headers.get("content-length")
+      if (r.status !== 200 || (length !== null && length !== String(expected))) throw new Error("Invalid archive")
+      const reader = r.body.getReader({mode:"byob"})
+      return {
+        close,
+        async take(size) {
+          const {value,done} = await reader.readAtLeast(size,new Uint8Array(size))
+          return done ? new Uint8Array() : value
+        },
+      }
+    } catch (error) {
+      close()
+      throw error
+    }
+  }
+
+  async alarm() { await this.controller.cycle(this,false) }
+
+  async fetch(req) {
+    const origin = new URL(req.url).origin
+    const json = (body,status=200)=>new Response(body,{status,headers:{"content-type":"application/json","cache-control":"no-store"}})
+    if (origin === "https://pause.invalid") {
+      const pauseId = this.controller.pause(this)
+      return json(JSON.stringify({paused:true,pauseId}),pauseId ? 200 : 409)
+    }
+    if (origin === "https://activate.invalid") return json(await this.controller.activate(this,await req.text()))
+    if (origin === "https://export.invalid") {
+      const target = new URL(req.url).pathname.slice(1)
+      if (target==="head") return json(export_head(this))
+      const archive = export_archive(this,target)
+      const {readable,writable} = new FixedLengthStream(archive.bytes)
+      const source = new ReadableStream({
+        pull(controller) {
+          const chunk = archive.next_chunk()
+          if (chunk) controller.enqueue(chunk)
+          else controller.close()
+        },
+      })
+      source.pipeTo(writable).finally(()=>archive.free()).catch(()=>{})
+      return new Response(readable,{headers:{"content-type":"application/octet-stream","cache-control":"no-store, no-transform"}})
+    }
+    if (origin === "https://status.invalid") {
+      return new Response(this.controller.status(this), {headers:{"content-type":"application/json","cache-control":"no-store"}})
+    }
+    if (origin === "https://clock.invalid") {
+      await this.alarm()
+      return new Response(null, {status:204})
+    }
+    if (!await this.controller.cycle(this,true)) return waiting(req)
+    const cookie = await session(this,req.method,new URL(req.url).pathname,req.headers.get("cookie") || "",req.headers.has("upgrade"))
+    if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
+    return proxy(req, this.env)
+  }
+}
