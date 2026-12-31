@@ -149,10 +149,10 @@ impl State {
         }
         let request = counter(io, "resumeRequests")?;
         if request > counter(io, "lastConfirmedQuickResume")? {
-            // Record the dispatch first so repeated ready observations, including
-            // those after an eviction or delayed Home startup, cannot recount it.
-            io.write("lastConfirmedQuickResume", &request.to_string())?;
-            increment(io, "resumeAccepted")?;
+            let accepted = counter(io, "resumeAccepted")?
+                .checked_add(1)
+                .ok_or(JsValue::NULL)?;
+            io.confirm_resume(&request.to_string(), &accepted.to_string())?;
         }
         Ok(())
     }

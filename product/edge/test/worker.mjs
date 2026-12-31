@@ -83,6 +83,7 @@ async function fixture(t,{metrics=false}={}) {
             return super.arm(at)
           }
           write(key,value) {
+            if (${!!lab.failQuickCount} && key==="resumeAccepted") throw new Error("interrupted resume count")
             if (${!!lab.noWrites} || (${!!lab.failCommit} && key==="paused" && value==="no"))throw new Error("blocked write")
             super.write(key,value)
           }
@@ -437,6 +438,24 @@ test("a quick 200 resume needs a fresh matching ready machine before it counts",
   await lab.restart()
   const visits=await Promise.all([lab.visit("/app"),lab.visit("/app")])
   for (const visit of visits) assert.equal(await visit.text(),"app:/app")
+  assert.equal((await lab.status()).resumeAccepted,1)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+})
+
+test("an interrupted quick resume count survives restart without another dispatch",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.resumeStatus=200
+  lab.onResume=()=>Object.assign(lab.machine,{state:"running",stoppedAt:null})
+  lab.failQuickCount=true
+  await lab.restart()
+  assert.equal((await lab.visit()).status,503)
+  assert.equal((await lab.status()).resumeAccepted,0)
+  lab.failQuickCount=false
+  await lab.restart()
+  assert.equal(await (await lab.visit("/app")).text(),"app:/app")
+  await lab.restart()
+  assert.equal((await lab.status()).resumeRequests,1)
   assert.equal((await lab.status()).resumeAccepted,1)
   assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
 })
