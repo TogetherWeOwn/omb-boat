@@ -95,10 +95,11 @@ mod native {
         fn ready(&self) -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(90);
             loop {
-                if let Ok(reply) = self.send(&readiness()) {
-                    if parse_readiness(reply.status, &reply.body).is_ok() {
-                        return Ok(());
-                    }
+                if self
+                    .send(&readiness())
+                    .is_ok_and(|reply| parse_readiness(reply.status, &reply.body).is_ok())
+                {
+                    return Ok(());
                 }
                 check(
                     Instant::now() + HTTP_TIMEOUT < deadline,
