@@ -364,11 +364,7 @@ struct Activation<PauseId = String> {
 impl Activation {
     fn validate(&self, io: &Io) -> Result<()> {
         let head = pin(io, "head")?.ok_or(JsValue::NULL)?;
-        if self.pause_id.len() != 32
-            || !self
-                .pause_id
-                .bytes()
-                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        if !valid_pause_id(&self.pause_id)
             || self.boat_machine_id != io.setting("BOAT_MACHINE_ID")
             || io
                 .read(&format!("retired/{}", self.boat_machine_id))?
@@ -399,8 +395,17 @@ impl Controller {
     }
 
     pub async fn cycle(&self, io: Io, visit: bool) -> Result<bool> {
-        if !crate::http::configured(&io) || paused(&io)? {
+        if !crate::http::configured(&io) {
             return Err(JsValue::NULL);
+        }
+        if let Some(marker) = io.read("paused")?
+            && marker != "no"
+        {
+            return if !visit && valid_pause_id(&marker) {
+                Ok(false)
+            } else {
+                Err(JsValue::NULL)
+            };
         }
         let id = io.setting("BOAT_MACHINE_ID");
         match io.read("machine")? {
@@ -548,6 +553,10 @@ fn increment(io: &Io, key: &str) -> Result<()> {
 
 fn paused(io: &Io) -> Result<bool> {
     Ok(io.read("paused")?.is_some_and(|v| v != "no"))
+}
+
+fn valid_pause_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn can_stop(now: i64, expires: i64, alarm: i64) -> bool {
