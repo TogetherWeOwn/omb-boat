@@ -54,6 +54,12 @@ impl Io {
         ))
     }
 
+    pub async fn sleep(&self, until: i64) -> Result<home::SleepDecision> {
+        let req = self.signed(|signer, s| signer.sleep(None, s))?;
+        let r = self.app(req, until).await?;
+        valid(home::parse_sleep(r.status, &r.body))
+    }
+
     pub async fn power(&self, until: i64) -> Result<PowerReport> {
         let req = self.signed(|signer, s| signer.power(None, s))?;
         let r = self.app(req, until).await?;

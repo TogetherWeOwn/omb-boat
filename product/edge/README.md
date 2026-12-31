@@ -1,10 +1,9 @@
 # Private Home bookmark
 
-This first stage wakes one preconfigured small or default Boat sandbox.
-It has no provisioning route. Use disposable fixtures only. Do not deploy
-this stage. Signed Home sessions and consent, backup and sleep still need
-the Home protocol crate. Until then, the alarm keeps checking a running VM
-and can keep extending its TTL.
+This Worker wakes one preconfigured small or default Boat sandbox.
+It has no provisioning route. Use disposable fixtures only. A deployment
+needs a separately approved personal account and an independent restore
+drill. Keep all existing hosting and release protections.
 
 ## Run locally
 
@@ -42,7 +41,10 @@ Worker secrets and out of Git, logs and build output.
 | BOAT_API_KEY | Key restricted to that sandbox, with sandbox.read, sandbox.update, sandbox.resume, sandbox.stop, exec and account.read for limits |
 | RUNTIME_TOKEN | Separate supervisor key |
 | OWNER_KEY | Separate personal bookmark key |
-| EXPORT_KEY | Separate administrator key for read-only evidence |
+| EXPORT_KEY | Administrator key for maintenance, status and encrypted exports |
+| OWNER_EMAIL | Personal Home owner address |
+| OMB_CLOUD_MACHINE_ID | Stable stock Home identity across Boat replacements |
+| OMB_CLOUD_BOOTSTRAP_SECRET | Stock Home signing secret, separate from the other keys |
 
 Generate each personal, administrator and supervisor key from 32 random bytes, encoded as
 unpadded base64url. Authenticate at the root with a form POST. The signed
@@ -85,6 +87,55 @@ serve concurrent requests for ten seconds. An alarm checks the TTL every
 minute. A five-minute cron reconciles a missed alarm. The Worker requests
 only an extension within included time and verifies the new expiry. It
 cannot prevent provider auto-stop if quota or connectivity runs out.
+
+## Signed access and sleep
+
+The Worker uses `omb-home` to validate the public health response and
+sign a fresh power read. Opening the root with an authenticated owner
+cookie also checks the stock session. For a new session the Worker
+redeems a signed pairing window and confirms the owner, scopes and
+session ID before sending the stock cookie to the browser.
+
+On an idle power report, an alarm requests native consent. A refusal,
+a malformed reply or a clock difference greater than 30 seconds keeps
+Home running. Only the consent deadline determines wake time. The
+Worker targets two minutes before it. A null deadline has no scheduled
+wake. An early alarm rechecks the durable plan. A late alarm or cron
+delivery acts on the current plan. A missed alarm can delay work until
+the next five-minute cron. Each visit increments a durable counter.
+A change during freeze cancels stop. A visit after dispatch requests a
+wake as soon as Boat confirms archival. The Worker never retries a stop
+from an earlier consent.
+
+The runtime must fence writers on consent and support prepare, archive,
+HEAD verification and thaw. The lease lasts at most 85 seconds.
+The object checks SHA-256 against the runtime receipt before storage and
+after reading back the 64 KiB chunks. It publishes the pin and head
+together, keeps earlier generations, and rechecks the alarm, pause and
+visit counter before stop. It refuses snapshots over 8 MiB and new
+transfers above 800 million bytes of SQLite storage. Failed transfers
+can leave unreachable chunks. Storage exhaustion prevents further
+protected stops. A sudden disk loss can lose all changes since the last
+accepted snapshot.
+
+## Maintenance and recovery
+
+Send the administrator bearer token only in the Authorization header,
+without an Origin header. Use a private client and keep all output
+private. Use the same Worker name and SQLite namespace after replacement.
+
+1. POST `/_omb/pause`. Retry HTTP 409 until 200. This blocks new Worker
+   traffic. Fence the old VM and revoke its control separately. Existing
+   streams and writers require external fencing.
+2. GET `/_omb/export/head` for generation, sha256 and bytes. Download
+   `/_omb/export/N` for every generation from 1 through that pin. Keep
+   the independently held key and pin apart from the old disk.
+3. Verify and restore with `omb-vault`. Stage its accepted chain on the
+   replacement. Keep the same Home identity and update the Boat bindings.
+4. POST `/_omb/activate` with a JSON object containing generation, sha256
+   and boatMachineId. Only the current stored pin and deployed sandbox
+   can activate. Activation schedules reconciliation. Check status and
+   signed Home power before reopening access.
 
 For rollback, disable the public entry point and cron, preserve the
 namespace, and reconcile the VM and alarm before reverting the code.

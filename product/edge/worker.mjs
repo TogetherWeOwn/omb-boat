@@ -1,4 +1,4 @@
-import { initSync, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
+import { initSync, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -51,6 +51,9 @@ export default {
       }))
       if (route === Route.Deny) return denied()
       if (route === Route.Status) return await home(env).fetch("https://status.invalid/")
+      if (route === Route.Export) return await home(env).fetch("https://export.invalid/"+url.pathname.split("/").at(-1))
+      if (route === Route.Pause) return await home(env).fetch("https://pause.invalid/")
+      if (route === Route.Activate) return await home(env).fetch("https://activate.invalid/",{method:"POST",body:await bounded(req.body,512)})
       if (route === Route.Login) {
         const form = new URLSearchParams(new TextDecoder().decode(await bounded(req.body, 128)))
         const cookie = login(env.OWNER_KEY, url.origin, form.get("key") || "", Date.now()/1000)
@@ -108,6 +111,20 @@ export class Home {
   read(key) { return this.storage.kv.get(key) }
   write(key, value) { this.storage.kv.put(key, value) }
   delay(ms) { return new Promise(resolve=>setTimeout(resolve,ms)) }
+  storage_bytes() { return this.storage.sql.databaseSize }
+  chunk(key) { return this.storage.kv.get(key) }
+  append(key, bytes) {
+    if (this.chunk(key) !== undefined) throw new Error("Immutable chunk")
+    this.storage.kv.put(key, bytes.slice())
+  }
+  publish(key, receipt) {
+    this.storage.transactionSync(()=>{
+      if (this.read(key) !== undefined) throw new Error("Immutable pin")
+      this.write(key,receipt)
+      this.write("head",receipt)
+    })
+  }
+  alarm_time() { return this.storage.getAlarm() }
   sync() { return this.storage.sync() }
 
   async arm(at) {
@@ -128,6 +145,14 @@ export class Home {
 
   async fetch(req) {
     const origin = new URL(req.url).origin
+    const json = (body,status=200)=>new Response(body,{status,headers:{"content-type":"application/json","cache-control":"no-store"}})
+    if (origin === "https://pause.invalid") return json('{"paused":true}',this.controller.pause(this) ? 200 : 409)
+    if (origin === "https://activate.invalid") return json(await this.controller.activate(this,await req.text()))
+    if (origin === "https://export.invalid") {
+      const target = new URL(req.url).pathname.slice(1)
+      const bytes = export_archive(this,target)
+      return target==="head" ? json(bytes) : new Response(bytes,{headers:{"content-type":"application/octet-stream","cache-control":"no-store"}})
+    }
     if (origin === "https://status.invalid") {
       return new Response(this.controller.status(this), {headers:{"content-type":"application/json","cache-control":"no-store"}})
     }

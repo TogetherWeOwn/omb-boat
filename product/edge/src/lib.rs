@@ -1,4 +1,5 @@
 mod auth;
+mod backup;
 pub mod boat;
 mod home;
 mod http;

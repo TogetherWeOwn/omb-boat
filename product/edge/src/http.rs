@@ -10,6 +10,9 @@ pub enum Route {
     Login,
     Visit,
     Status,
+    Export,
+    Pause,
+    Activate,
 }
 
 fn domain(value: &str, suffix: &str) -> bool {
@@ -76,14 +79,18 @@ impl Request {
             return Route::Deny;
         }
         let path = self.path.to_ascii_lowercase();
-        if path == "/_omb/status"
-            && !self.query
+        if !self.query
             && !self.upgrade
             && self.origin.is_none()
-            && self.method == "GET"
             && auth::export_allowed(export, &self.authorization)
         {
-            return Route::Status;
+            return match (self.method.as_str(), path.as_str()) {
+                ("GET", "/_omb/status") => Route::Status,
+                ("GET", path) if path.starts_with("/_omb/export/") => Route::Export,
+                ("POST", "/_omb/pause") => Route::Pause,
+                ("POST", "/_omb/activate") => Route::Activate,
+                _ => Route::Deny,
+            };
         }
         let read = matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS") && !self.upgrade;
         if self

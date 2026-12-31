@@ -9,6 +9,16 @@ pub type Result<T> = std::result::Result<T, JsValue>;
 extern "C" {
     pub type Io;
     #[wasm_bindgen(method)]
+    pub fn storage_bytes(this: &Io) -> f64;
+    #[wasm_bindgen(method, catch)]
+    pub fn chunk(this: &Io, key: &str) -> Result<Uint8Array>;
+    #[wasm_bindgen(method, catch)]
+    pub fn append(this: &Io, key: &str, bytes: &[u8]) -> Result<()>;
+    #[wasm_bindgen(method, catch)]
+    pub fn publish(this: &Io, key: &str, receipt: &str) -> Result<()>;
+    #[wasm_bindgen(method, catch)]
+    pub async fn alarm_time(this: &Io) -> Result<JsValue>;
+    #[wasm_bindgen(method)]
     pub fn nonce(this: &Io) -> String;
     #[wasm_bindgen(method)]
     pub async fn delay(this: &Io, ms: u32);
