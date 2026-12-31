@@ -669,3 +669,78 @@ fn disconnected_start_caller_does_not_fail_the_startup_receipt() {
     crate::announce_ready(&mut output).unwrap();
     assert_eq!(output, b"runtime ready\n");
 }
+
+#[tokio::test]
+async fn cold_boot_reconciles_delayed_docker_and_lost_image_create_and_start_replies() {
+    let fixture = Fixture::new().await;
+    let root = fixture.temp.path();
+    fs::write(root.join("cold-daemon"), []).unwrap();
+    fs::write(root.join("data/survived"), b"retained Home data").unwrap();
+    write(
+        root,
+        "state/freeze.json",
+        &json!({
+            "request": {"lease": FIRST, "generation": 1, "parentSha256": null, "expiresAt": 1},
+            "artifact": null,
+        })
+        .to_string(),
+        0o600,
+    );
+
+    let runtime = fixture.start().await;
+    assert_eq!(runtime.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("pull-actions"), "pull\npull\n");
+    assert_eq!(fixture.trace("docker-actions"), "create\nstart\n");
+    assert_eq!(fixture.trace("data/survived"), "retained Home data");
+    assert!(!root.join("state/freeze.json").exists());
+    fixture.assert_start_is_idempotent(&runtime).await;
+    assert_eq!(fixture.trace("pull-actions"), "pull\npull\n");
+}
+
+#[tokio::test]
+async fn concurrent_start_waits_for_real_readiness() {
+    let fixture = Fixture::new().await;
+    let root = fixture.temp.path();
+    fs::write(root.join("block-list"), []).unwrap();
+    let config = Config::load(&root.join("runtime.json")).unwrap();
+    let docker = root.join("docker");
+    let home = fixture.home;
+    let listen = (Ipv4Addr::LOCALHOST, 0).into();
+    let (ready, receipt) = tokio::sync::oneshot::channel();
+    let first = tokio::spawn(async move {
+        crate::serve(config, listen, home, &docker, move |address| {
+            ready.send(address).unwrap();
+            Ok(())
+        })
+        .await
+    });
+    timeout(Duration::from_secs(3), async {
+        while !root.join("list-entered").exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let config = Config::load(&root.join("runtime.json")).unwrap();
+    let docker = root.join("docker");
+    let second =
+        tokio::spawn(async move { crate::serve(config, listen, home, &docker, |_| Ok(())).await });
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        !second.is_finished(),
+        "concurrent start reported ready before Docker completed"
+    );
+
+    fs::remove_file(root.join("block-list")).unwrap();
+    timeout(Duration::from_secs(5), receipt)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    first.abort();
+}
