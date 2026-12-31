@@ -59,8 +59,46 @@ The test Home received no model or messaging credentials.
 | 04:54:29 | Cloudflare accepted the test Worker with the [Home adapter](https://github.com/TogetherWeOwn/omb-boat/commit/6089660f691dfaee3554eed0ecf9c4167e0758e0) and a new SQLite Durable Object. The Wasm matched the local package. All 43 workerd tests passed. |
 | 04:54:36 | The deployed root returned 401 with the owner form. Anonymous status returned 403. Authenticated status returned 200, identified the correct test machine and reported zero resumes and stops. |
 
-These are warm-session and admission checks. They do not prove a shared
-cold wake, unattended execution or a replacement using a restored disk.
+## First deployed cold visit
+
+| Time | Observation |
+| --- | --- |
+| 04:57:07 | Boat stopped the pilot at its expiry time and retained a snapshot. The CLI did not expose a completed stop operation for this expiry. |
+| 04:58:02–04:58:08 | Two concurrent owner logins through the same Cloudflare bookmark obtained distinct stock sessions and loaded Home. Boat recorded one new period starting at 04:58:04.444. |
+| 04:58:08 | The Worker had recorded one resume request and zero acknowledgements. The trial stopped before creating a routine. |
+| 05:06:39 | The Worker extended the machine deadline to 05:21:39 while Home was still awake. |
+
+The two sessions and the provider period establish one shared wake. The
+missing acknowledgement keeps this trial incomplete. A controlled test
+showed that the Worker could discard a successful HTTP status while reading
+an oversized response body. The first deployment did not record the status,
+so the cause of the live discrepancy remains unknown.
+
+The [next Worker](https://github.com/TogetherWeOwn/omb-boat/commit/354eee878e8edbc81d243906b08851c0d272d21a)
+reads the resume status directly and reports it through the authenticated
+operator endpoint. All 45 workerd tests passed, including a large unused
+body and a retry after an activation reply was lost.
+
+## First automatic sleep through Cloudflare
+
+| Time | Observation |
+| --- | --- |
+| 05:08:42.057 | With both clients gone, the controller reported generation 1 and one stop request. It had scheduled a wake at 10:47:33.883. |
+| 05:08:52.105 | Boat completed a normal stop with a snapshot. CLI state was `stopped` and API state was `archived`. The info summary omitted the request time. The separate operation receipt supplied both timestamps and confirmed the stop was unforced. |
+| 05:08:58 | The operator exported 13,746,421 encrypted bytes. Vault verified the independent pin and contents on the control machine. |
+| 05:09:42 | Cloudflare sent all test traffic to the new Worker. The same Durable Object retained the generation, machine binding, counters and exact alarm. Anonymous access left the machine off. |
+| 05:10:35 | Vault restored 345 files totaling 13,678,263 bytes on a separate temporary filesystem. The volume root had owner and group 1001 and mode 0700. |
+
+Two ordinary-user restore attempts failed while restoring ownership.
+The successful test used a private mount namespace, a temporary in-memory
+filesystem and sufficient privileges to restore numeric owners. Keep the
+verified encrypted files, independent pin and key outside that filesystem.
+This check establishes file recovery. A replacement must still open Home
+and serve the restored state.
+
+An otherwise empty stock Home can supply a future wake deadline. Account
+for it when planning the drill. The test routine must still produce its
+own exact alarm and a single unattended provider wake.
 
 ## Checks for the next run
 
