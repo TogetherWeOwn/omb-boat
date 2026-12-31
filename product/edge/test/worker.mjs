@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { Miniflare, Response, WebSocketPair } from "miniflare"
+import { Miniflare, convertV4MiniflareOptions, Response, WebSocketPair } from "miniflare"
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 
@@ -27,7 +27,7 @@ async function fixture(t) {
   }
   const lab = {machine, calls, capacity:limits(), health:{app:"openmausbot"}}
   const persist = await mkdtemp(tmpdir()+"/edge-")
-  const launch = (offset=0) => new Miniflare({
+  const launch = (offset=0) => new Miniflare(convertV4MiniflareOptions({
     compatibilityDate:"2026-07-01", bindings,
     modules:[
       {type:"ESModule",path:"test-clock.mjs",contents:`
@@ -39,7 +39,7 @@ async function fixture(t) {
       {type:"ESModule",path:"pkg/omb_edge.js"},
       {type:"CompiledWasm",path:"pkg/omb_edge_bg.wasm"},
     ],
-    durableObjects:{HOME:{className:"Home",useSQLite:true}}, durableObjectsPersist:persist,
+    durableObjects:{HOME:{className:"Home",useSQLite:true}}, resourcePersistencePath:persist,
     outboundService:async req=>{
       const url = new URL(req.url)
       const body = await req.text()
@@ -86,7 +86,7 @@ async function fixture(t) {
         ["set-cookie","_port_auth=private"],["set-cookie","app=kept; Secure"],
       ]})
     },
-  })
+  }))
   let mf = launch()
   t.after(()=>mf.dispose())
   lab.restart = async(offset=0)=>{await mf.dispose(); mf=launch(offset)}

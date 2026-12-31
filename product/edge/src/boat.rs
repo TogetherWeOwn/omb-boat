@@ -82,9 +82,16 @@ struct Limits {
     active_sandboxes: u32,
     max_active_sandboxes: u32,
     team_id: Option<String>,
+    keep_going: Option<KeepGoing>,
     plan_included: Plan,
     next_start_dollars: Option<f64>,
     starts: Starts,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeepGoing {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +119,7 @@ pub fn included(body: &[u8], now: i64, resume: bool) -> bool {
     };
     let plan = l.plan_included;
     l.ok && l.team_id.is_none()
+        && !l.keep_going.is_some_and(|v| v.enabled)
         && plan.vm_hours_remaining * 3600.0 >= (TTL_SECONDS + 60) as f64
         && millis(&plan.period_end)
             .is_some_and(|end| end > now.saturating_add((TTL_SECONDS + 60) * 1000))
@@ -136,6 +144,10 @@ mod tests {
         "nextStartDollars":0,"starts":{"minute":{"remaining":1},"hour":{"remaining":1},"day":{"remaining":1}}});
         let allowed = |v: &serde_json::Value| included(v.to_string().as_bytes(), 0, true);
         assert!(allowed(&limits));
+        let mut paid = limits.clone();
+        paid["keepGoing"] = json!({"enabled":true});
+        assert!(!allowed(&paid));
+        assert!(!included(paid.to_string().as_bytes(), 0, false));
         for (path, value) in [
             ("/canStart", json!(false)),
             ("/activeSandboxes", json!(2)),

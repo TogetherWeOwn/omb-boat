@@ -58,6 +58,7 @@ Every cold check verifies the sandbox ID, subdomain, size, state and TTL.
 A resume requires a restorable archive, fresh personal wallet limits,
 an available concurrent slot and start in every window, a zero next start
 charge, and enough included time for the 15-minute TTL plus one minute.
+The Worker refuses starts and renewals if Boat reports keepGoing.enabled.
 Use only a personal sandbox billed to that same wallet. The API does
 not reserve capacity against other users of a shared account. Disable
 paid starts and overage at the account before live use.
