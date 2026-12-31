@@ -62,10 +62,9 @@ deployments during installation, key renewal, and recovery. Worker control
 requests, including pause and activation, use the operator's `publicOrigin`
 as `PUBLIC_ORIGIN`. Omit `appOrigin` to use the Worker origin for stock Home.
 
-The initial configuration is fixed in the operator journal. An existing Home
-needs a managed transition that coordinates the runtime, stock container, and
-Worker before its app origin can change. Keep the existing journal for recovery.
-An opted-in journal requires an operator version that supports `appOrigin`.
+Keep the operator journal for recovery. An existing Home can adopt an app
+origin when planning a fenced replacement with `recover --app-origin`. An
+opted-in journal requires an operator version that supports `appOrigin`.
 
 The commands below assume `operator_dir`, `config_file`, `boat_cli`,
 `runtime_bin`, and `vault_bin` contain absolute paths. Run them in a private
@@ -343,6 +342,14 @@ both before and after the Boat readback.
    checks the published device and inode before permitting startup.
    The original Home UUID and bootstrap secret remain bound to the restored
    data. The replacement gets a new VM, private port and runtime token.
+
+   To adopt an app origin for an existing Home, add `--app-origin "$app_origin"`
+   to the first recovery invocation that plans its replacement. Use the
+   reviewed custom origin on the same Worker. The operator records the
+   origin with the replacement after verifying the fence and pin. Retries
+   can omit the flag or repeat the recorded origin. For deployment and
+   rollback, follow the [custom bookmark runbook](../../docs/operations.md#add-a-custom-bookmark).
+
 7. Run `op start` and export replacement bindings using a new scoped key.
    Deploy them through the approved private flow to the same paused Worker.
    Then run `op activate --vault "$vault_bin"`. The Worker must confirm

@@ -1894,6 +1894,15 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
     lab.ok(&fence);
     assert_eq!(lab.provider()["machines"][0]["state"], "stopped");
     assert_eq!(lab.count("boat:stop"), 1);
+    let fenced = lab.settings();
+    let conflicting = [
+        recover.as_slice(),
+        &["--app-origin", "https://other.example.com"],
+    ]
+    .concat();
+    lab.fails(&conflicting, "does not match the journaled appOrigin");
+    assert_eq!(lab.settings(), fenced);
+    assert_eq!(lab.count("boat:new"), 1);
 
     lab.provider_change(|p| p["failRestore"] = json!(true));
     lab.fails(&recover, "restore did not publish");
@@ -1984,6 +1993,87 @@ fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
 }
 
 #[test]
+fn fenced_recovery_records_app_origin_before_install_and_reuses_it_on_retry() {
+    let lab = Lab::new();
+    lab.start_fixture();
+    let original = lab.settings();
+    let recover = lab.install_args("recover");
+    let opt_in = [recover.as_slice(), &["--app-origin", APP_ORIGIN]].concat();
+    lab.fails(&opt_in, "fence the old writer");
+    assert_eq!(lab.settings(), original);
+
+    let pin = lab.snapshot(1, None, "synthetic-write");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    lab.ok(&["fence", "--vault", lab.vault()]);
+    let fenced = lab.settings();
+    let invalid = [
+        recover.as_slice(),
+        &["--app-origin", "https://invalid.test"],
+    ]
+    .concat();
+    lab.fails(&invalid, "invalid appOrigin");
+    lab.provider_change(|p| p["hideStopReadback"] = json!(true));
+    lab.fails(&opt_in, "old writer fence is unconfirmed");
+    lab.provider_change(|p| p["hideStopReadback"] = json!(false));
+    let archive = lab.operator.join("archives/1.ombv");
+    let ciphertext = fs::read(&archive).unwrap();
+    fs::write(&archive, b"corrupted synthetic archive").unwrap();
+    lab.fails(
+        &opt_in,
+        "encrypted head payload does not match the independent pin",
+    );
+    fs::write(&archive, ciphertext).unwrap();
+    assert_eq!(lab.settings(), fenced);
+    assert_eq!(lab.count("boat:new"), 1);
+
+    lab.provider_change(|p| p["limits"]["canStart"] = json!(false));
+    lab.fails(&opt_in, "cannot confirm a zero-dollar personal start");
+    let planned = lab.settings();
+    assert_ne!(
+        planned["machine"]["incarnation"],
+        fenced["machine"]["incarnation"]
+    );
+    assert_eq!(planned["machine"]["phase"], "planned");
+    assert_eq!(planned["machine"]["restore"], pin);
+    let mut expected = fenced["settings"].clone();
+    expected["appOrigin"] = json!(APP_ORIGIN);
+    assert_eq!(planned["settings"], expected);
+    for field in ["home", "maintenance", "fenced"] {
+        assert_eq!(planned[field], fenced[field]);
+    }
+    assert_eq!(lab.count("boat:new"), 1);
+
+    let conflict = [
+        recover.as_slice(),
+        &["--app-origin", "https://other.example.com"],
+    ]
+    .concat();
+    lab.fails(&conflict, "does not match the journaled appOrigin");
+    assert_eq!(lab.settings(), planned);
+    lab.provider_change(|p| {
+        p["limits"]["canStart"] = json!(true);
+        p["failRestore"] = json!(true);
+    });
+    lab.fails(&opt_in, "restore did not publish");
+    lab.provider_change(|p| p["failRestore"] = json!(false));
+    lab.ok(&recover);
+    lab.ok(&opt_in);
+    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
+    assert_eq!(
+        lab.settings()["machine"]["incarnation"],
+        planned["machine"]["incarnation"]
+    );
+    assert_eq!(lab.count("boat:new"), 2);
+    lab.ok(&["start"]);
+    lab.ok(&["bindings", "--approved-private-deployment", "--issue-key"]);
+    let bindings = lab.bindings();
+    assert_eq!(bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
+    assert_eq!(bindings["BOOKMARK_ORIGIN"], APP_ORIGIN);
+    lab.provider_change(|p| p["workerMachine"] = bindings["BOAT_MACHINE_ID"].clone());
+    lab.ok(&["activate", "--vault", lab.vault()]);
+}
+
+#[test]
 fn pending_conflicting_and_snapshotless_stops_never_authorize_replacement() {
     let lab = Lab::new();
     lab.start_fixture();
@@ -2021,7 +2111,19 @@ fn pending_conflicting_and_snapshotless_stops_never_authorize_replacement() {
         machine["dataExpiredAt"] = Value::Null;
     });
     lab.ok(&fence);
-    lab.ok(&lab.install_args("recover"));
+    let recover = lab.install_args("recover");
+    lab.provider_change(|p| p["limits"]["canStart"] = json!(false));
+    lab.fails(&recover, "cannot confirm a zero-dollar personal start");
+    let planned = lab.settings();
+    let late = [recover.as_slice(), &["--app-origin", APP_ORIGIN]].concat();
+    lab.fails(&late, "select --app-origin before a replacement is planned");
+    assert_eq!(lab.settings(), planned);
+    assert_eq!(lab.count("boat:new"), 1);
+    lab.provider_change(|p| p["limits"]["canStart"] = json!(true));
+    lab.ok(&recover);
+    lab.ok(&recover);
+    lab.assert_app_config("bx_sample2", None);
+    assert!(lab.settings()["settings"].get("appOrigin").is_none());
     assert_eq!(lab.count("boat:new"), 2);
     assert_eq!(lab.count("boat:stop"), 1);
 }

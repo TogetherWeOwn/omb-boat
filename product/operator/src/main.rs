@@ -133,6 +133,9 @@ enum Action {
         runtime: PathBuf,
         #[arg(long)]
         vault: PathBuf,
+        /// Adopt one exact HTTPS bookmark origin when planning a fenced replacement.
+        #[arg(long)]
+        app_origin: Option<String>,
         /// Permit SCP from one explicit control-host IPv4 during installation.
         #[arg(long)]
         transfer_source_ipv4: Option<Ipv4Addr>,
@@ -171,11 +174,7 @@ impl Settings {
         http::https_origin(&self.public_origin)?;
         http::https_origin(&self.cloud_admin_url)?;
         if let Some(app_origin) = &self.app_origin {
-            ensure!(
-                http::bookmark_origin(app_origin) && app_origin != &self.public_origin,
-                "invalid appOrigin: expected a distinct exact HTTPS bookmark origin"
-            );
-            http::https_origin(app_origin).context("invalid appOrigin")?;
+            self.validate_app_origin(app_origin)?;
         }
         let (user, host) = self
             .owner_email
@@ -189,6 +188,15 @@ impl Settings {
                 && self.owner_email.bytes().all(|b| b.is_ascii_graphic()),
             "invalid owner email"
         );
+        Ok(())
+    }
+
+    fn validate_app_origin(&self, origin: &str) -> Result<()> {
+        ensure!(
+            http::bookmark_origin(origin) && origin != self.public_origin,
+            "invalid appOrigin: expected a distinct exact HTTPS bookmark origin"
+        );
+        http::https_origin(origin).context("invalid appOrigin")?;
         Ok(())
     }
 
@@ -1289,13 +1297,32 @@ impl Operator {
         self.save()
     }
 
-    fn recover(&mut self, runtime: &Path, vault: &Path, source: Option<Ipv4Addr>) -> Result<()> {
+    fn recover(
+        &mut self,
+        runtime: &Path,
+        vault: &Path,
+        source: Option<Ipv4Addr>,
+        app_origin: Option<String>,
+    ) -> Result<()> {
         self.check_fences()?;
         let replacing = self.machine().phase == Phase::Fenced;
         ensure!(
             replacing || self.machine().restore.is_some(),
             "fence the old writer before provisioning a replacement"
         );
+        if let Some(origin) = app_origin.as_deref() {
+            self.state.settings.validate_app_origin(origin)?;
+            match self.state.settings.app_origin.as_deref() {
+                Some(saved) => ensure!(
+                    origin == saved,
+                    "--app-origin does not match the journaled appOrigin"
+                ),
+                None => ensure!(
+                    replacing,
+                    "select --app-origin before a replacement is planned"
+                ),
+            }
+        }
         if !matches!(self.machine().phase, Phase::Installed | Phase::Ready) {
             self.state.maintenance.pause_id()?;
         }
@@ -1312,6 +1339,9 @@ impl Operator {
             );
             local.verify(&retired.pin)?;
             self.state.machine = Machine::new(Some(retired.pin.clone()))?;
+            if self.state.settings.app_origin.is_none() {
+                self.state.settings.app_origin = app_origin;
+            }
             self.save()?;
         }
         self.install(runtime, vault, source)
@@ -1576,9 +1606,15 @@ fn run(cli: Cli) -> Result<()> {
         Action::Recover {
             runtime,
             vault,
+            app_origin,
             transfer_source_ipv4,
         } => {
-            operator.recover(&binary(&runtime)?, &binary(&vault)?, transfer_source_ipv4)?;
+            operator.recover(
+                &binary(&runtime)?,
+                &binary(&vault)?,
+                transfer_source_ipv4,
+                app_origin,
+            )?;
             "Pinned backup restored and verified on a clean replacement. Run start to check readiness."
         }
         Action::Activate { vault } => {
