@@ -1,5 +1,7 @@
 # Private Boat runtime
 
+For a separate, bounded R2 working folder, follow the [optional files mount guide](../../docs/files.md) before starting Home.
+
 `omb-runtime` starts the pinned stock Cloud Home image and serves one private origin. It validates Worker traffic before forwarding to Home. When Home consents to sleep, the runtime holds local writers still while Vault creates an encrypted backup. The Worker owns the external backup pin, wake alarm and Boat stop.
 
 ## Provision a dedicated machine

@@ -1,0 +1,10 @@
+[files]
+type = s3
+provider = Cloudflare
+access_key_id = REPLACE_WITH_BUCKET_KEY_ID
+secret_access_key = REPLACE_WITH_BUCKET_S3_SECRET
+endpoint = https://REPLACE_WITH_ACCOUNT_ID.r2.cloudflarestorage.com
+region = auto
+no_check_bucket = true
+directory_markers = true
+acl = private

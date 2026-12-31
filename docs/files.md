@@ -1,6 +1,6 @@
 # Optional Home files mount
 
-Set `"filesMount": true` in `runtime.json` only after provisioning the host.
+Set `"filesMount": true` in `runtime.json` only after [provisioning the host](files/README.md).
 Omitting it or setting it to false preserves the single Home data bind and
 `unless-stopped`. Enabled Homes require exactly two writable binds, the usual
 `/data` and `/srv/omb-files` at `/mnt/omb-files`, with Docker restart policy

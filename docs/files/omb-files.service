@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenMausBot workspace files on private R2
+Wants=network-online.target
+After=network-online.target var-cache-ombfiles.mount
+Requires=var-cache-ombfiles.mount
+Before=docker.service
+
+[Service]
+Type=notify
+UMask=0077
+RuntimeDirectory=omb-files
+RuntimeDirectoryMode=0700
+Group=root
+ExecStartPre=/usr/bin/mountpoint -q /var/cache/ombfiles
+ExecStart=/usr/local/bin/omb-rclone mount files:omb-boat-files /srv/omb-files --config /etc/omb-files/rclone.conf --devname omb-boat-files --allow-other --default-permissions --uid 1001 --gid 1001 --dir-perms 0700 --file-perms 0600 --vfs-cache-mode full --cache-dir /var/cache/ombfiles --vfs-cache-max-size 8G --vfs-cache-min-free-space 1G --vfs-cache-max-age 6h --vfs-cache-poll-interval 10s --vfs-write-back 5s --dir-cache-time 5m --poll-interval 0 --buffer-size 4M --vfs-read-ahead 16M --transfers 2 --s3-upload-concurrency 2 --s3-chunk-size 16M --rc --rc-addr unix:///run/omb-files/rc.sock --rc-no-auth --log-level ERROR
+ExecStartPost=/usr/bin/chmod 0600 /run/omb-files/rc.sock
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=90
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
