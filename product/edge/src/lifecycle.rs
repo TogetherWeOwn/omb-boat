@@ -8,6 +8,9 @@ use serde_json::json;
 use std::cell::Cell;
 use wasm_bindgen::prelude::*;
 
+const RUNTIME_START_MS: i64 = 300_000;
+const COLD_WAKE_MS: i64 = RUNTIME_START_MS + 120_000;
+
 #[derive(Default, Serialize, Deserialize)]
 enum Phase {
     #[default]
@@ -37,6 +40,8 @@ struct State {
     lease: Option<String>,
     waiting_since: Option<i64>,
     last_start: Option<i64>,
+    #[serde(default)]
+    start_pending: bool,
 }
 
 impl State {
@@ -105,7 +110,7 @@ impl State {
         let omb_home::SleepDecision::Consent { next_due_at } = io.sleep(until).await? else {
             return Ok(());
         };
-        let wake_at = next_due_at.map(|t| t as i64 - 120_000);
+        let wake_at = next_due_at.map(|t| t as i64 - COLD_WAKE_MS);
         let alarm = wake_at.unwrap_or(start + 86_400_000);
         let expires = start + 85_000;
         if !can_stop(io.ms(), expires, alarm) || visits != counter(io, "visits")? || paused(io)? {
@@ -175,6 +180,8 @@ impl State {
                 if io.ms() + 1000 >= until || paused(io)? {
                     return Err(JsValue::NULL);
                 }
+                self.last_start = None;
+                self.start_pending = false;
                 self.phase = Phase::Resuming {
                     stopped_at,
                     attempted_at: io.ms(),
@@ -237,6 +244,7 @@ impl State {
             self.phase = Phase::Awake;
             self.waiting_since = None;
             self.last_start = None;
+            self.start_pending = false;
             self.save(io)?;
             if active
                 && !visit
@@ -252,17 +260,28 @@ impl State {
             }
             return Ok(true);
         }
-        if !paused(io)? && self.last_start.is_none_or(|t| io.ms() - t >= 60_000) {
+        let retry_after = if self.start_pending {
+            RUNTIME_START_MS
+        } else {
+            60_000
+        };
+        if !paused(io)? && self.last_start.is_none_or(|t| io.ms() - t >= retry_after) {
             self.last_start = Some(io.ms());
+            self.start_pending = true;
             self.save(io)?;
             io.sync().await?;
-            io.boat(
-                "POST",
-                "/commands",
-                Some(json!({"command":"/home/user/omb/bin/omb-runtime start","detached":true})),
-                until,
-            )
-            .await?;
+            let reply = io
+                .boat(
+                    "POST",
+                    "/commands",
+                    Some(json!({"command":"/home/user/omb/bin/omb-runtime start","detached":true})),
+                    until,
+                )
+                .await;
+            if reply.is_ok_and(|r| matches!(r.status, 400 | 401 | 402 | 403 | 404 | 409 | 429)) {
+                self.start_pending = false;
+                self.save(io)?;
+            }
         }
         Ok(false)
     }
@@ -279,7 +298,7 @@ async fn reconcile(io: &Io, visit: bool) -> Result<bool> {
         return Ok(false);
     }
     let since = *state.waiting_since.get_or_insert(now);
-    let expired = !(since..since + 90_000).contains(&now);
+    let expired = !(since..since + COLD_WAKE_MS).contains(&now);
     if expired && visit {
         state.waiting_since = Some(now);
     }
@@ -291,7 +310,7 @@ async fn reconcile(io: &Io, visit: bool) -> Result<bool> {
     let until = if expired {
         now + 15_000
     } else {
-        (now + 15_000).min(since + 90_000)
+        (now + 15_000).min(since + COLD_WAKE_MS)
     };
     let ready = state.check(io, until, visit).await?;
     if !ready && (matches!(state.phase, Phase::Asleep { .. }) || state.waiting_since.is_none()) {

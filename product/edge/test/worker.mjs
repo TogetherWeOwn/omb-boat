@@ -20,7 +20,8 @@ const bindings = {
 const limits = () => ({
   ok:true, canStart:true, activeSandboxes:0, maxActiveSandboxes:1, nextStartDollars:0,
   planIncluded:{vmHoursRemaining:1, periodEnd:new Date(Date.now()+3600000).toISOString()},
-  starts:{hour:{remaining:1},minute:{remaining:1},day:{remaining:1}},
+  keepGoing:{enabled:false,mode:"wallet"}, wallet:{balanceDollars:9},subscriptionRemainingSeconds:3600,
+  starts:{hour:{remaining:3},minute:{remaining:3},day:{remaining:3}},
 })
 
 async function fixture(t) {
@@ -107,7 +108,7 @@ async function fixture(t) {
           machine.stoppedAt=new Date().toISOString()
           return new Response(null,{status:lab.stopStatus || 202})
         }
-        if (url.pathname === base+"/commands") return Response.json({ok:true})
+        if (url.pathname === base+"/commands") return Response.json({ok:!lab.commandStatus},{status:lab.commandStatus||200})
         if (url.pathname === base && req.method==="PATCH") {
           machine.archiveAfter=new Date(Date.now()+900000).toISOString()
           return new Response(null,{status:502})
@@ -205,7 +206,7 @@ async function fixture(t) {
     await lab.login()
     assert.equal((await lab.visit("/app")).status,200)
     lab.power={idle:true,busy:[],nextDueAt:Date.now()+900000}
-    lab.due=Date.now()+480000
+    lab.due=Date.now()+780000
   }
   lab.login = async()=>{
     const r=await lab.send("/_omb/login",{method:"POST",body:"key="+key,
@@ -238,6 +239,14 @@ for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TT
       [{team:null},{teamId:organization.id}],
       [{team:null},{team:organization}],
       [{team:null},{teamRole:"owner"}],
+      [{team:null},{keepGoing:undefined}],
+      [{team:null},{keepGoing:null}],
+      [{team:null},{keepGoing:{enabled:true}}],
+      [{team:null},{subscriptionRemainingSeconds:1199}],
+      [{team:null},{planIncluded:{vmHoursRemaining:0.31,periodEnd:new Date(Date.now()+3600000).toISOString()}}],
+      ...(state==="archived" ? ["minute","hour","day"].map(window=>[
+        {team:null},{starts:{...limits().starts,[window]:{remaining:2}}},
+      ]):[]),
       [{team:null},{teamRole:""}],
       [{team:null},{teamRole:42}],
       [{team:null},{linearSeats:1}],
@@ -386,9 +395,9 @@ test("read-only evidence and bounded reconciliation after an interrupted dispatc
   assert.equal((await status()).resumeRequests,1)
   assert.equal(lab.calls.length,before)
   await lab.restart(91000)
-  const expired=await lab.visit()
-  assert.equal(expired.status,503)
-  assert.equal(expired.headers.get("refresh"),null)
+  const waiting=await lab.visit()
+  assert.equal(waiting.status,503)
+  assert.equal(waiting.headers.get("refresh"),"3")
   await lab.visit()
   assert.equal((await status()).resumeRequests,1)
   await lab.restart(97000)
@@ -430,7 +439,7 @@ test("frozen multi-chunk backup, lost stop reply and missed wake across restarts
   const asleep=await lab.status()
   assert.equal(asleep.generation,1)
   assert.equal(asleep.stopRequests,1)
-  assert.equal(asleep.wakeAt,lab.due-120000)
+  assert.equal(asleep.wakeAt,lab.due-420000)
   assert.equal((await lab.visit("/_omb/export/1")).status,403)
   const head=await (await lab.admin("export/head")).json()
   assert.deepEqual(head,{generation:1,bytes:lab.data.length,sha256:lab.sha})
@@ -569,7 +578,7 @@ test("workerd alarm reconciles a committed stop with no browser or cron delivery
   await reconciled
   const status=await lab.status()
   assert.equal(status.resumeRequests,0)
-  assert.equal(status.wakeAt,lab.due-120000)
+  assert.equal(status.wakeAt,lab.due-420000)
 })
 
 function fragmented(data) {
@@ -606,7 +615,7 @@ for(const bytes of [pilotBytes-1,pilotBytes,pilotBytes+1,maxBytes-1,maxBytes]) {
     const requests=lab.calls.slice(start)
     const state=await lab.status()
     assert.equal(state.stopRequests,1)
-    assert.equal(state.wakeAt,lab.due-120000)
+    assert.equal(state.wakeAt,lab.due-420000)
     assert.equal(requests.filter(c=>c.method==="GET"&&c.path==="/_omb/archive").length,1)
     assert.ok(requests.length<50)
     assert.equal(Number(state.committed),Math.ceil(bytes/65536))
@@ -682,13 +691,15 @@ test("short, trailing and corrupted pilot transfers reuse only uncommitted chunk
 test("signed sleep consent moves, cancels or brings the power deadline too close",async t=>{
   const lab=await fixture(t)
   await lab.idle()
-  lab.due=Date.now()+180000
-  await lab.tick()
-  assert.ok(!lab.calls.some(c=>c.path==="/_omb/prepare"||c.path.endsWith("/stop")))
+  for (const delay of [180000,400000,535000]) {
+    lab.due=Date.now()+delay
+    await lab.tick()
+    assert.ok(!lab.calls.some(c=>c.path==="/_omb/prepare"||c.path.endsWith("/stop")))
+  }
   lab.due=lab.power.nextDueAt+3600000
   await lab.tick()
-  assert.equal((await lab.status()).wakeAt,lab.due-120000)
-  assert.equal(lab.calls.filter(c=>c.path.endsWith("/sleep")&&c.method==="POST").length,2)
+  assert.equal((await lab.status()).wakeAt,lab.due-420000)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/sleep")&&c.method==="POST").length,4)
 })
 
 
@@ -706,4 +717,63 @@ test("legacy lease pins stay readable before and after the first streamed genera
   await lab.restart()
   await exported(lab,1,data)
   await exported(lab,2,lab.data)
+})
+
+for(const status of [200,502])test("cold recovery probes independently and holds a "+status+" start for five minutes",async t=>{
+  const lab=await fixture(t)
+  lab.commandStatus=status===200?undefined:status
+  const count=path=>lab.calls.filter(c=>c.path.endsWith(path)).length
+  await lab.login()
+  await lab.visit()
+  lab.machine.state="idle"
+  lab.health={}
+  await lab.restart(60000)
+  await lab.tick()
+  assert.equal(count("/commands"),1)
+  await lab.restart(174000)
+  const waiting=await lab.visit("/app")
+  assert.equal(waiting.status,503)
+  assert.equal(waiting.headers.get("refresh"),"3")
+  await lab.restart(350000)
+  await lab.tick()
+  assert.equal(count("/commands"),1)
+  assert.equal(count("/api/health"),3)
+  assert.equal(count("/app"),0)
+  assert.equal(count("/api/cloud/power"),0)
+  await lab.restart(365000)
+  await lab.tick()
+  assert.equal(count("/commands"),2)
+  lab.health={app:"openmausbot"}
+  await lab.restart(410000)
+  await lab.tick()
+  assert.equal(count("/api/cloud/power"),1)
+  assert.equal(await (await lab.visit("/app")).text(),"app:/app")
+  assert.equal(count("/resume"),1)
+})
+
+test("rejected start retries in a minute and the automatic wait ends after seven minutes",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.machine.state="ready"
+  lab.health={}
+  lab.commandStatus=409
+  await lab.visit()
+  await lab.restart(61000)
+  await lab.tick()
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/commands")).length,2)
+  await lab.restart(421000)
+  const expired=await lab.visit()
+  assert.equal(expired.status,503)
+  assert.equal(expired.headers.get("refresh"),null)
+  assert.ok(!lab.calls.some(c=>c.path==="/"))
+})
+
+test("a fresh deadline just outside the wake and stop budget permits sleep",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.due=Date.now()+540000
+  await lab.tick()
+  const state=await lab.status()
+  assert.equal(state.wakeAt,lab.due-420000)
+  assert.equal(state.stopRequests,1)
 })

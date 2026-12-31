@@ -69,12 +69,15 @@ uses archived for a stopped snapshot. The Worker also recognizes
 stopped with a completed stop, owner access and no active TTL. Both
 require a retained snapshot and a valid stop timestamp.
 A resume requires a restorable archive, fresh personal wallet limits,
-an available concurrent slot and start in every window, a zero next start
-charge, and enough included time for the 15-minute TTL plus one minute.
-The Worker refuses starts and renewals if Boat reports keepGoing.enabled.
-Use only a personal sandbox billed to that same wallet. The API does
-not reserve capacity against other users of a shared account. Disable
-paid starts and overage at the account before live use.
+an available concurrent slot, at least three remaining starts in each
+rolling window and a zero next start charge. A TTL renewal spends no
+start. Both operations require explicit keepGoing.enabled=false and
+at least 20 minutes of included time in the current period, covering
+the 15-minute TTL plus five minutes. A lower subscription time balance
+also blocks the write. Wallet funds never count toward either check.
+The limits read and mutation are separate calls. Other account users
+can spend the margin between them. Disable paid starts and overage at
+the account before live use.
 
 A lost resume reply leaves the archive timestamp in durable storage.
 Repeated visits inspect the sandbox. The next attempt needs a definite rejection or two matching archived
@@ -90,10 +93,14 @@ can separate a dispatch from a provider receipt. Check Boat independently
 before inferring how many starts it billed.
 
 A running machine needs a valid stock health response. A failed check
-allows only the fixed supervisor start command, at most once per minute.
-An HTML visit refreshes every three seconds while starting. Other requests
-receive 503 and Retry-After. The readiness window is 90 seconds across
-visits. Failed checks show a retry link. A confirmed ready result can
+allows only the fixed supervisor start command. After acceptance or an
+ambiguous response the object waits five minutes before another command.
+A definite rejection allows retry after a minute. Independent probes
+continue while Docker starts. Only health and signed power confirm
+readiness. An HTML visit refreshes every three seconds while starting.
+Other requests receive 503 and Retry-After. Visits share a seven-minute
+readiness window across restarts, with up to 15 seconds per check.
+A timeout shows a retry link. A confirmed ready result can
 serve concurrent requests for ten seconds. An alarm checks the TTL every
 minute. A five-minute cron reconciles a missed alarm. The Worker requests
 only an extension within included time and verifies the new expiry. It
@@ -110,8 +117,12 @@ session ID before sending the stock cookie to the browser.
 On an idle power report, an alarm requests native consent. A refusal,
 a malformed reply or a clock difference greater than 30 seconds keeps
 Home running. Only the consent deadline determines wake time. The
-Worker targets two minutes before it. A null deadline has no scheduled
-wake. An early alarm rechecks the durable plan. A late alarm or cron
+Worker wakes seven minutes before it, allowing five minutes for runtime
+startup and two for Boat resume, hydration and readiness checks. It
+declines sleep if that alarm would fall within the 85-second lease plus
+30 seconds from the consent request. This keeps Home awake even with
+valid consent when the deadline is at most 535 seconds away. A null
+deadline has no scheduled wake. An early alarm rechecks the durable plan. A late alarm or cron
 delivery acts on the current plan. A missed alarm can delay work until
 the next five-minute cron. Each visit increments a durable counter.
 A change during freeze cancels stop. A visit after dispatch requests a
