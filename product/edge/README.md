@@ -196,7 +196,9 @@ private. Use the same Worker name and SQLite namespace after replacement.
    characters. Save it privately. Every completed pause replaces the
    previous ID, including a pause during fencing. If a pause reply was
    lost or an older Worker left no ID, pause again. This blocks new
-   Worker traffic. Existing streams and writers require external fencing.
+   Worker traffic. Cron and alarm deliveries skip reconciliation during
+   a confirmed pause, including after replacement bindings are deployed.
+   Existing streams and writers require external fencing.
 2. GET `/_omb/export/head` for generation, sha256 and bytes. Download
    `/_omb/export/N` for every generation from 1 through that pin. Keep
    the independently held key and pin apart from the old disk. Verify

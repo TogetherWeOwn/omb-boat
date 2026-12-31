@@ -24,7 +24,7 @@ const limits = () => ({
   starts:{hour:{remaining:3},minute:{remaining:3},day:{remaining:3}},
 })
 
-async function fixture(t,{metrics=false}={}) {
+async function fixture(t,{metrics=false,probeAlarm=false}={}) {
   const calls = []
   const machine = {
     id:bindings.BOAT_MACHINE_ID, team:null, subdomain:"fixture", type:"default", billingMultiplier:1,
@@ -59,8 +59,16 @@ async function fixture(t,{metrics=false}={}) {
             }
           }
           async fetch(req) {
-            const response=await super.fetch(req)
             const origin=new URL(req.url).origin
+            if (${probeAlarm} && origin==="https://test-alarm.invalid") {
+              if (req.method==="POST") {
+                // Let workerd deliver the alarm while the fixture observes completion.
+                this.reportAlarm=true
+                await this.storage.setAlarm(Date.now()+100)
+              }
+              return Response.json(await this.storage.getAlarm())
+            }
+            const response=await super.fetch(req)
             if (origin==="https://activate.invalid" && ${!!lab.loseReply} && response.ok) {
               return new Response(null,{status:503})
             }
@@ -72,6 +80,17 @@ async function fixture(t,{metrics=false}={}) {
               committed:this.read("committed"),
               budget:this.read("archiveBudget"),
             })
+          }
+          async alarm() {
+            if (!this.reportAlarm) return super.alarm()
+            this.reportAlarm=false
+            let completed=false
+            try {
+              await super.alarm()
+              completed=true
+            } finally {
+              await fetch("https://alarm-result.invalid/"+completed)
+            }
           }
           async arm(at) {
             if (${!!lab.noWrites})throw new Error("unexpected alarm change")
@@ -90,6 +109,7 @@ async function fixture(t,{metrics=false}={}) {
           storage_bytes(){return ${lab.usedBytes??"super.storage_bytes()"}}
           read(key){
             if (key==="archiveBudget" && ${!!lab.exhausted})return JSON.stringify([Math.floor(this.now()/86400000),16384])
+            if (key==="paused" && ${!!lab.failPauseRead})throw new Error("blocked pause read")
             return super.read(key)
           }
           now(){return Date.now()+${offset}}
@@ -109,6 +129,10 @@ async function fixture(t,{metrics=false}={}) {
     durableObjects:{HOME:{className:"Home",useSQLite:true}}, resourcePersistencePath:persist,
     outboundService:async req=>{
       const url = new URL(req.url)
+      if (url.origin==="https://alarm-result.invalid" && lab.onAlarm) {
+        lab.onAlarm(url.pathname==="/true")
+        return new Response(null,{status:204})
+      }
       if (url.origin==="https://gate.invalid" && lab.armGate) {
         await lab.armGate()
         return new Response(null,{status:204})
@@ -225,6 +249,10 @@ async function fixture(t,{metrics=false}={}) {
   lab.restart = async(offset=0)=>{await mf.dispose(); mf=launch(offset)}
   lab.send = (path="/",opts={})=>mf.dispatchFetch(origin+path,opts)
   lab.tick=async()=>await (await mf.getWorker()).scheduled({cron:"*/5 * * * *"})
+  lab.alarm=async(method="GET")=>{
+    const homes=await mf.getDurableObjectNamespace("HOME")
+    return (await homes.getByName("home").fetch("https://test-alarm.invalid/",{method})).json()
+  }
   lab.admin=(path,body)=>lab.send("/_omb/"+path,{method:body?"POST":"GET",body:body&&JSON.stringify(body),headers:{authorization:"Bearer "+bindings.EXPORT_KEY}})
   lab.status=async()=>await (await lab.admin("status")).json()
   lab.idle=async()=>{
@@ -903,8 +931,8 @@ test("a fresh deadline just outside the wake and stop budget permits sleep",asyn
 })
 
 const replacement="bx_87654322"
-async function maintenance(t) {
-  const lab=await fixture(t)
+async function maintenance(t,options) {
+  const lab=await fixture(t,options)
   await lab.idle()
   lab.badAlarm=true
   await lab.restart()
@@ -981,6 +1009,72 @@ test("status follows the committed binding across deployment and activation",asy
   assert.equal(reply.status,200)
   assert.deepEqual(await reply.json(),{paused:false,boatMachineId:replacement})
   assert.deepEqual(await lab.status(),{...before,boatMachineId:replacement,lastActivation:lab.activationReceipt()})
+  assert.equal(lab.calls.length,n)
+})
+
+test("paused cron is a no-op before and after the replacement bindings arrive",async t=>{
+  const lab=await maintenance(t,{probeAlarm:true})
+  const before=await lab.status()
+  const alarm=await lab.alarm()
+  assert.ok(alarm>Date.now())
+  const n=lab.calls.length
+  await lab.beginPause()
+  lab.noWrites=true
+  const outcomes=[]
+  for(const id of [bindings.BOAT_MACHINE_ID,replacement]){
+    lab.machine.id=id
+    await lab.restart(id===replacement ? 300_000 : 0)
+    for(let i=0;i<2;i++)outcomes.push((await lab.tick()).outcome)
+    const refused=await lab.visit("/app")
+    assert.equal(refused.status,503)
+    assert.equal(refused.headers.get("refresh"),null)
+    assert.deepEqual(await lab.status(),{...before,paused:true})
+    assert.equal(await lab.alarm(),alarm)
+    assert.equal(lab.calls.length,n)
+  }
+  lab.machine.id="malformed"
+  await lab.restart()
+  assert.equal((await lab.tick()).outcome,"exception")
+  lab.machine.id=replacement
+  lab.failPauseRead=true
+  await lab.restart()
+  assert.equal((await lab.tick()).outcome,"exception")
+  lab.failPauseRead=false
+  lab.noWrites=false
+  await lab.restart()
+  assert.equal((await lab.activate()).status,200)
+  assert.deepEqual(await lab.status(),{...before,boatMachineId:replacement,lastActivation:lab.activationReceipt()})
+  assert.deepEqual(outcomes,["ok","ok","ok","ok"])
+})
+
+test("a delivered workerd alarm completes during a confirmed replacement pause",{timeout:8000},async t=>{
+  const lab=await maintenance(t,{probeAlarm:true})
+  const before=await lab.status()
+  const n=lab.calls.length
+  await lab.replace()
+  lab.noWrites=true
+  await lab.restart()
+  const completed=new Promise(resolve=>lab.onAlarm=resolve)
+  await lab.alarm("POST")
+  assert.equal(await completed,true)
+  assert.equal(await lab.alarm(),null)
+  assert.deepEqual(await lab.status(),{...before,paused:true})
+  assert.equal(lab.calls.length,n)
+})
+
+test("an unpaused provider refusal and replacement mismatch still fail cron",async t=>{
+  const lab=await fixture(t)
+  await lab.login()
+  lab.resumeStatus=403
+  assert.equal((await lab.visit("/app")).status,503)
+  assert.equal((await lab.status()).lastResumeHttpStatus,403)
+  lab.resumeStatus=429
+  assert.equal((await lab.tick()).outcome,"exception")
+  assert.equal((await lab.status()).lastResumeHttpStatus,429)
+  const n=lab.calls.length
+  lab.machine.id=replacement
+  await lab.restart()
+  assert.equal((await lab.tick()).outcome,"exception")
   assert.equal(lab.calls.length,n)
 })
 
@@ -1090,6 +1184,7 @@ test("legacy pause markers require a fresh pause before replacement activation",
   for(const marker of ["yes","draining","A".repeat(32)]) {
     lab.legacyPause=marker
     await lab.restart()
+    assert.equal((await lab.tick()).outcome,"exception")
     assert.notEqual((await lab.activate()).status,200)
     assert.notEqual((await lab.activate({pauseId:marker})).status,200)
     assert.equal((await lab.status()).paused,true)
@@ -1157,6 +1252,7 @@ test("pause during activation cancels the pending cutover and rejects competing 
     assert.equal((await lab.status()).boatMachineId,bindings.BOAT_MACHINE_ID)
     assert.notEqual((await lab.activate()).status,200)
     assert.equal((await lab.pause()).status,409)
+    assert.equal((await lab.tick()).outcome,"exception")
   } finally { release() }
   assert.notEqual((await pending).status,200)
   assert.equal((await lab.status()).paused,true)
