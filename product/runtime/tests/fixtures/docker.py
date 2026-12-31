@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Synthetic Docker state for loopback runtime tests."""
+import json
+import sys
+from pathlib import Path
+
+root = Path(__file__).parent
+state_file = root / "docker.json"
+args = sys.argv[1:]
+assert args[:1] == ["--config"]
+assert not any(Path(args[1]).iterdir())
+assert args[2:5] == ["--host", "unix:///var/run/docker.sock", "container"]
+action = args[5]
+args = args[6:]
+container_id = "f" * 64
+state = json.loads(state_file.read_text()) if state_file.exists() else None
+
+
+def save():
+    state_file.write_text(json.dumps(state))
+
+
+def flag(name):
+    return args[args.index(name) + 1]
+
+
+if action == "ls":
+    assert args[args.index("--filter") + 1] == "name=^/omb-boat-runtime-home$"
+    if state:
+        print(container_id)
+elif action == "create":
+    assert state is None
+    assert flag("--name") == "omb-boat-runtime-home"
+    assert flag("--label") == "org.togetherweown.omb-runtime=home-v1"
+    assert flag("--network") == "bridge"
+    assert flag("--publish") == "127.0.0.1:8080:8080"
+    assert flag("--mount") == f"type=bind,source={root / 'data'},target=/data"
+    assert flag("--env-file") == str(root / "home.env")
+    assert args[-1] == (
+        "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:"
+        "34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767"
+    )
+    state = {
+        "id": container_id, "image": args[-1], "label": "home-v1", "network": "bridge",
+        "mounts": [{"Type": "bind", "Source": str(root / "data"), "Destination": "/data", "RW": True}],
+        "ports": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}]},
+        "env": Path(flag("--env-file")).read_text().splitlines(),
+        "state": {"Running": False, "Paused": False, "Pid": 0, "StartedAt": "synthetic"},
+    }
+    save()
+    print(container_id)
+elif action == "inspect":
+    assert args[-1] == container_id
+    print(json.dumps(state))
+elif action in ("start", "pause", "unpause"):
+    assert args == [container_id]
+    with (root / "docker-actions").open("a") as log:
+        log.write(action + "\n")
+    current = state["state"]
+    if action == "start":
+        assert not current["Running"]
+        current.update(Running=True, Pid=42)
+    if action == "pause":
+        assert current["Running"] and not current["Paused"]
+        current["Paused"] = True
+    if action == "unpause":
+        assert current["Paused"]
+        current["Paused"] = False
+    save()
+else:
+    sys.exit(1)

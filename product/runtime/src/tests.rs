@@ -1,0 +1,660 @@
+use std::convert::Infallible;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::header;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+use crate::config::Config;
+use crate::container::private_dir;
+
+const PUBLIC: &str = "https://home.example.test";
+const BOAT: &str = "https://origin.example.test";
+const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const THIRD: &str = "cccccccccccccccccccccccccccccccc";
+
+struct Fixture {
+    temp: TempDir,
+    home: SocketAddr,
+    fake_home: JoinHandle<()>,
+    stream: Arc<Notify>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        private_dir(&root.join("data")).unwrap();
+        private_dir(&root.join("state")).unwrap();
+        write(root, "runtime.token", TOKEN, 0o600);
+        write(root, "vault.key", "synthetic key", 0o600);
+        write(
+            root,
+            "home.env",
+            &format!(
+                "OMB_CLOUD_ROLE=home\nOMB_CLOUD_MACHINE_ID=4477f563-5d14-4fd0-b512-9327938feedf\n\
+            OMB_CLOUD_ADMIN_URL=https://admin.example.test\nOMB_CLOUD_BOOTSTRAP_SECRET={TOKEN}\n\
+            OMB_PUBLIC_URL={PUBLIC}\n"
+            ),
+            0o600,
+        );
+        write(
+            root,
+            "docker",
+            include_str!("../tests/fixtures/docker.py"),
+            0o700,
+        );
+        write(
+            root,
+            "vault",
+            include_str!("../tests/fixtures/vault.py"),
+            0o700,
+        );
+        write(
+            root,
+            "runtime.json",
+            &json!({
+                "publicOrigin": PUBLIC, "boatOrigin": BOAT, "dataDir": root.join("data"),
+                "stateDir": root.join("state"), "runtimeTokenFile": root.join("runtime.token"),
+                "homeEnvFile": root.join("home.env"), "vaultKeyFile": root.join("vault.key"),
+                "vaultBin": root.join("vault"),
+            })
+            .to_string(),
+            0o600,
+        );
+
+        let listener = listener().await;
+        let home = listener.local_addr().unwrap();
+        let stream = Arc::new(Notify::new());
+        let release = stream.clone();
+        let fake_home = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let release = release.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(|request| fake_home(request, release.clone()));
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+        Self {
+            temp,
+            home,
+            fake_home,
+            stream,
+        }
+    }
+
+    async fn start(&self) -> Running {
+        let root = self.temp.path();
+        let config = Config::load(&root.join("runtime.json")).unwrap();
+        let docker = root.join("docker");
+        let home = self.home;
+        let (ready, receipt) = tokio::sync::oneshot::channel();
+        let serve = tokio::spawn(async move {
+            crate::serve(
+                config,
+                (Ipv4Addr::LOCALHOST, 0).into(),
+                home,
+                &docker,
+                move |address| {
+                    ready.send(address).unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap()
+        });
+        let address = timeout(Duration::from_secs(8), receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        Running {
+            address,
+            serve,
+            client: Client::builder(TokioExecutor::new()).build_http(),
+        }
+    }
+
+    async fn assert_start_is_idempotent(&self, existing: &Running) {
+        let config = Config::load(&self.temp.path().join("runtime.json")).unwrap();
+        crate::serve(
+            config,
+            existing.address,
+            self.home,
+            &self.temp.path().join("docker"),
+            |address| {
+                assert_eq!(address, existing.address);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    fn trace(&self, name: &str) -> String {
+        fs::read_to_string(self.temp.path().join(name)).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.fake_home.abort();
+    }
+}
+
+struct Running {
+    address: SocketAddr,
+    serve: JoinHandle<()>,
+    client: Client<HttpConnector, Full<Bytes>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.serve.abort();
+    }
+}
+
+impl Running {
+    fn request(&self, method: Method, path: &str) -> hyper::http::request::Builder {
+        Request::builder()
+            .method(method)
+            .uri(format!("http://{}{path}", self.address))
+    }
+
+    async fn send(
+        &self,
+        request: hyper::http::request::Builder,
+        bytes: Bytes,
+    ) -> Response<Incoming> {
+        timeout(
+            Duration::from_secs(8),
+            self.client.request(request.body(Full::new(bytes)).unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn native(&self, allow: bool) -> StatusCode {
+        let request = self
+            .request(Method::POST, "/api/cloud/power/sleep?idleMinutes=10")
+            .header("x-omb-runtime", TOKEN)
+            .header("accept-encoding", "gzip")
+            .header("x-test-consent", if allow { "yes" } else { "no" });
+        let response = self.send(request, Bytes::from_static(b"{}")).await;
+        let status = response.status();
+        let _ = body(response).await;
+        status
+    }
+
+    async fn internal(
+        &self,
+        method: Method,
+        route: &str,
+        lease: &str,
+        value: Value,
+    ) -> Response<Incoming> {
+        let request = self
+            .request(method, route)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("x-omb-lease", lease);
+        self.send(request, Bytes::from(value.to_string())).await
+    }
+
+    async fn prepare(
+        &self,
+        lease: &str,
+        generation: u64,
+        parent: Value,
+        lifetime: u64,
+    ) -> Response<Incoming> {
+        self.internal(Method::POST, "/_omb/prepare", lease, json!({
+            "lease": lease, "generation": generation, "parentSha256": parent, "expiresAt": now() + lifetime,
+        })).await
+    }
+
+    async fn health(&self) -> StatusCode {
+        let request = self
+            .request(Method::GET, "/api/health")
+            .header("x-omb-runtime", TOKEN);
+        let response = self.send(request, Bytes::new()).await;
+        let status = response.status();
+        let _ = body(response).await;
+        status
+    }
+
+    async fn thaw(&self, lease: &str) -> StatusCode {
+        let response = self
+            .internal(Method::POST, "/_omb/thaw", lease, json!({"lease": lease}))
+            .await;
+        let status = response.status();
+        let _ = body(response).await;
+        status
+    }
+}
+
+async fn listener() -> TcpListener {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+}
+
+fn write(root: &Path, name: &str, value: &str, mode: u32) {
+    let path = root.join(name);
+    fs::write(&path, value).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+async fn body(response: Response<Incoming>) -> Bytes {
+    timeout(Duration::from_secs(5), response.into_body().collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes()
+}
+
+async fn fake_home(
+    mut request: Request<Incoming>,
+    stream: Arc<Notify>,
+) -> Result<Response<http_body_util::combinators::UnsyncBoxBody<Bytes, Infallible>>, Infallible> {
+    let response = match request.uri().path() {
+        "/api/cloud/power/sleep" => {
+            assert_eq!(
+                request.uri().path_and_query().unwrap(),
+                "/api/cloud/power/sleep?idleMinutes=10"
+            );
+            assert_eq!(request.headers()["accept-encoding"], "identity");
+            assert_eq!(request.headers()["host"], "home.example.test");
+            let allow = request
+                .headers()
+                .get("x-test-consent")
+                .is_some_and(|value| value == "yes");
+            assert_eq!(
+                request.into_body().collect().await.unwrap().to_bytes(),
+                "{}"
+            );
+            Response::builder()
+                .status(if allow { 200 } else { 409 })
+                .body(
+                    Full::new(Bytes::from(
+                        json!({"ok": allow, "nextDueAt": null}).to_string(),
+                    ))
+                    .boxed_unsync(),
+                )
+                .unwrap()
+        }
+        "/stream" => {
+            let frames = futures_util::stream::unfold((0, stream), |(state, stream)| async move {
+                match state {
+                    0 => Some((Ok(Frame::data(Bytes::from_static(b"first"))), (1, stream))),
+                    1 => {
+                        stream.notified().await;
+                        Some((Ok(Frame::data(Bytes::from_static(b"second"))), (2, stream)))
+                    }
+                    _ => None,
+                }
+            });
+            Response::new(StreamBody::new(frames).boxed_unsync())
+        }
+        "/socket" => {
+            assert_eq!(request.headers()["origin"], PUBLIC);
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                let mut socket = TokioIo::new(upgrade.await.unwrap());
+                let mut message = [0; 7];
+                socket.read_exact(&mut message).await.unwrap();
+                assert_eq!(message, [0x81, 0x81, 0xf0, 0, 0, 0, 0x91]);
+                socket.write_all(&[0x81, 1, b'a']).await.unwrap();
+                let _ = socket.read_u8().await;
+            });
+            Response::builder()
+                .status(101)
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                .body(Full::new(Bytes::new()).boxed_unsync())
+                .unwrap()
+        }
+        _ => {
+            let (parts, payload) = request.into_parts();
+            let headers = parts
+                .headers
+                .iter()
+                .map(|(key, value)| (key.as_str().to_owned(), value.to_str().unwrap().to_owned()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let value = json!({
+                "target": parts.uri.to_string(),
+                "headers": headers,
+                "body": String::from_utf8(payload.collect().await.unwrap().to_bytes().to_vec()).unwrap(),
+            });
+            Response::builder()
+                .header("set-cookie", "a=1; Secure")
+                .header("set-cookie", "b=2; Secure")
+                .body(Full::new(Bytes::from(value.to_string())).boxed_unsync())
+                .unwrap()
+        }
+    };
+    Ok(response)
+}
+
+#[tokio::test]
+async fn authenticated_proxy_preserves_target_cookie_and_body_and_replaces_trust_headers() {
+    let fixture = Fixture::new().await;
+    let app = fixture.start().await;
+    let request = app.request(Method::GET, "/api/health");
+    assert_eq!(
+        app.send(request, Bytes::new()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let request = app
+        .request(Method::GET, "/_omb/archive")
+        .header("x-omb-runtime", TOKEN);
+    assert_eq!(
+        app.send(request, Bytes::new()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let request = app
+        .request(Method::GET, "/api/health")
+        .header("x-omb-runtime", TOKEN)
+        .header("origin", "https://foreign.example.test");
+    assert_eq!(
+        app.send(request, Bytes::new()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let request = app
+        .request(Method::POST, "/api/test%2Fname?b=%26&a=1")
+        .header("x-omb-runtime", TOKEN)
+        .header("host", "untrusted.example.test")
+        .header("origin", BOAT)
+        .header("forwarded", "for=192.0.2.1;proto=http")
+        .header("fly-client-ip", "192.0.2.1")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("x-forwarded-host", "untrusted.example.test")
+        .header("x-forwarded-proto", "http")
+        .header("cookie", "_port_auth=synthetic; session=home")
+        .header("cookie", "second=cookie")
+        .header("connection", "x-hop-guard")
+        .header("x-hop-guard", "synthetic");
+    let response = app
+        .send(request, Bytes::from_static(b"{\"unmodified\":true}"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookies: Vec<_> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .collect();
+    assert_eq!(cookies, ["a=1; Secure", "b=2; Secure"]);
+    let value: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(value["target"], "/api/test%2Fname?b=%26&a=1");
+    assert_eq!(value["body"], "{\"unmodified\":true}");
+    assert_eq!(value["headers"]["host"], "home.example.test");
+    assert_eq!(value["headers"]["origin"], PUBLIC);
+    assert_eq!(value["headers"]["x-forwarded-host"], "home.example.test");
+    assert_eq!(value["headers"]["x-forwarded-proto"], "https");
+    assert_eq!(value["headers"]["cookie"], "session=home; second=cookie");
+    for name in [
+        "x-omb-runtime",
+        "authorization",
+        "forwarded",
+        "fly-client-ip",
+        "x-hop-guard",
+    ] {
+        assert!(value["headers"].get(name).is_none());
+    }
+}
+
+#[tokio::test]
+async fn streams_and_upgrades_hold_off_native_sleep() {
+    let fixture = Fixture::new().await;
+    let app = fixture.start().await;
+    let request = app
+        .request(Method::GET, "/stream")
+        .header("x-omb-runtime", TOKEN);
+    let mut response = app.send(request, Bytes::new()).await.into_body();
+    let first = timeout(Duration::from_secs(2), response.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.into_data().unwrap(), "first");
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
+    fixture.stream.notify_one();
+    assert_eq!(response.collect().await.unwrap().to_bytes(), "second");
+
+    let request = app
+        .request(Method::GET, "/socket")
+        .header("x-omb-runtime", TOKEN)
+        .header("origin", BOAT)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13");
+    let mut response = app.send(request, Bytes::new()).await;
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        response.headers()["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    let mut socket = TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
+    socket
+        .write_all(&[0x81, 0x81, 0xf0, 0, 0, 0, 0x91])
+        .await
+        .unwrap();
+    let mut echo = [0; 3];
+    timeout(Duration::from_secs(2), socket.read_exact(&mut echo))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo, [0x81, 1, b'a']);
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn freeze_survives_supervisor_restart_and_generation_retry_uses_fresh_capture() {
+    let fixture = Fixture::new().await;
+    let app = fixture.start().await;
+    assert_eq!(
+        app.prepare(FIRST, 1, Value::Null, 20_000).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(app.native(false).await, StatusCode::CONFLICT);
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    let response = app.prepare(FIRST, 1, Value::Null, 20_000).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let receipt: Value = serde_json::from_slice(&body(response).await).unwrap();
+    fixture.assert_start_is_idempotent(&app).await;
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+    assert_eq!(receipt["generation"], 1);
+    assert_eq!(receipt["lease"], FIRST);
+
+    app.serve.abort();
+    while !app.serve.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    drop(app);
+    let restarted = fixture.start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+    let replay = restarted.internal(Method::POST, "/_omb/prepare", FIRST, json!({
+        "lease": FIRST, "generation": 1, "parentSha256": null, "expiresAt": receipt["expiresAt"],
+    })).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body(replay).await).unwrap(),
+        receipt
+    );
+    let head = restarted
+        .internal(Method::HEAD, "/_omb/archive", FIRST, Value::Null)
+        .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers()[header::CONTENT_LENGTH],
+        receipt["bytes"].as_u64().unwrap().to_string()
+    );
+    assert!(body(head).await.is_empty());
+    assert_eq!(restarted.thaw(SECOND).await, StatusCode::CONFLICT);
+    let archive = restarted
+        .internal(Method::GET, "/_omb/archive", FIRST, Value::Null)
+        .await;
+    assert_eq!(archive.status(), StatusCode::OK);
+    assert_eq!(
+        body(archive).await,
+        format!("synthetic ciphertext 1 {FIRST}")
+    );
+    assert_eq!(restarted.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(restarted.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(restarted.health().await, StatusCode::OK);
+
+    let parent = receipt["sha256"].clone();
+    assert_eq!(restarted.native(true).await, StatusCode::OK);
+    assert_eq!(
+        restarted
+            .prepare(SECOND, 2, parent.clone(), 20_000)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(restarted.thaw(SECOND).await, StatusCode::OK);
+    assert_eq!(
+        restarted
+            .prepare(THIRD, 2, parent.clone(), 20_000)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(restarted.native(true).await, StatusCode::OK);
+    assert_eq!(
+        restarted.prepare(THIRD, 2, parent, 20_000).await.status(),
+        StatusCode::OK
+    );
+    let archive = restarted
+        .internal(Method::GET, "/_omb/archive", THIRD, Value::Null)
+        .await;
+    assert_eq!(
+        body(archive).await,
+        format!("synthetic ciphertext 2 {THIRD}")
+    );
+    assert_eq!(
+        fixture.trace("capture-attempts"),
+        format!("1 {FIRST}\n2 {SECOND}\n2 {THIRD}\n")
+    );
+    assert_eq!(restarted.thaw(THIRD).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn stalled_capture_is_killed_and_writers_thaw_on_cancel_or_expiry() {
+    let fixture = Fixture::new().await;
+    fs::write(fixture.temp.path().join("stall"), []).unwrap();
+    let app = Arc::new(fixture.start().await);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    let worker = app.clone();
+    let stalled =
+        tokio::spawn(async move { worker.prepare(FIRST, 1, Value::Null, 30_000).await.status() });
+    let vault_pid = fixture.temp.path().join("vault-pid");
+    timeout(Duration::from_secs(4), async {
+        while !vault_pid.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    let pid = fs::read_to_string(&vault_pid).unwrap();
+    assert_eq!(app.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(stalled.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!Path::new("/proc").join(pid).exists());
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    assert_eq!(
+        app.prepare(SECOND, 1, Value::Null, 1_500).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert_eq!(
+        fixture.trace("docker-actions"),
+        "start\npause\nunpause\npause\nunpause\n"
+    );
+
+    fs::remove_file(fixture.temp.path().join("stall")).unwrap();
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    assert_eq!(
+        app.prepare(THIRD, 1, Value::Null, 2_500).await.status(),
+        StatusCode::OK
+    );
+    timeout(Duration::from_secs(5), async {
+        while app.health().await != StatusCode::OK {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let head = app
+        .internal(Method::HEAD, "/_omb/archive", THIRD, Value::Null)
+        .await;
+    assert_eq!(head.status(), StatusCode::CONFLICT);
+    assert_eq!(app.thaw(THIRD).await, StatusCode::OK);
+}
+
+#[test]
+fn config_rejects_non_stock_bootstrap_variables_and_unsafe_permissions() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fixture = Fixture::new().await;
+        let root = fixture.temp.path();
+        let config = root.join("runtime.json");
+        assert!(Config::load(&config).is_ok());
+        fs::set_permissions(
+            root.join("runtime.token"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(Config::load(&config).is_err());
+        fs::set_permissions(
+            root.join("runtime.token"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let path = root.join("home.env");
+        let text = fs::read_to_string(&path).unwrap() + "BOAT_API_KEY=synthetic\n";
+        fs::write(path, text).unwrap();
+        assert!(Config::load(&config).is_err());
+    });
+}
