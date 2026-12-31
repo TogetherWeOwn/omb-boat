@@ -93,11 +93,12 @@ grep -Fx 'Checking product/edge' output
 printf 'pub fn spacing( ){}\n' >"$crate/src/lib.rs"
 expect_failure 'Diff in '
 cat >"$crate/src/lib.rs" <<'RUST'
-pub fn count() -> usize {
-    vec![1, 2].len()
+pub fn answer() -> u32 {
+    let answer = 42;
+    answer
 }
 RUST
-expect_failure 'useless use of'
+expect_failure 'returning the result of a `let` binding'
 printf '#[test]\nfn works() {}\n' >"$crate/src/lib.rs"
 
 cat >"$edge/src/lib.rs" <<'RUST'
