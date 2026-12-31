@@ -1,6 +1,8 @@
 # Can a personal Cloud Home use an independent controller?
 
-**Yes at the source-contract level. Runtime compatibility remains open.**
+**Yes for the tested personal browser session.** The [live pilot](boat-pilot.md)
+verified stock pairing, the signed power contract and browser access.
+The source checks below describe the pinned upstream revision.
 At OpenMausBot `4e0eaa556301a05f2711eba6f79ff804c23f114c`, a personal
 Home accepts a configurable HTTPS Admin origin and a per-machine secret.
 The server wires that secret directly into its signed routes. I found no
@@ -140,7 +142,11 @@ a stopped machine.
   grant rights to operate the vendor Admin or offer hosting.
   [index.ts L14076–14079](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L14076-L14079) [license-source.ts L33–43](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/license-source.ts#L33-L43) [enterprise.ts L186–201](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/enterprise.ts#L186-L201) [LICENSING.md L3–23](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/LICENSING.md#L3-L23) [LICENSE L5–26](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/enterprise/LICENSE#L5-L26) [LICENSING.md L41–49](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/LICENSING.md#L41-L49)
 
-## Smallest remaining runtime experiment
+## Separate offline compatibility question
+
+The deployed personal Home keeps outbound networking enabled. The following
+proposal concerns a separate offline experiment. It does not describe the
+network settings for the deployed service.
 
 In a separately authorized isolated lab, use one stock image, a fresh
 disposable volume and two private test HTTPS names for Home and a stub Admin.

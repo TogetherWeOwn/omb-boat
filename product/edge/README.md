@@ -1,9 +1,10 @@
 # Private Home bookmark
 
 This Worker wakes one preconfigured small or default Boat sandbox.
-It has no provisioning route. Use disposable fixtures only. A deployment
-needs a separately approved personal account and an independent restore
-drill. Keep all existing hosting and release protections.
+It has no provisioning route. Use disposable fixtures for all drills.
+A deployment needs a separately approved personal account, an independent
+restore drill and the [release checks](../../docs/operations.md#release-checks).
+Keep all existing hosting and release protections.
 
 ## Run locally
 
