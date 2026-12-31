@@ -2,8 +2,8 @@
 
 The December 31, 2026 pilot used a dedicated personal sandbox and synthetic
 data. The corrected runtime restored owner access in 45 seconds after a
-fresh-machine resume. The release is still held. The Cloudflare bookmark,
-alarm and a replacement sandbox still need live tests.
+fresh-machine resume. A disposable Cloudflare Worker now fronts a second
+Home. Release remains held pending live drills and independent verification.
 
 ## What ran
 
@@ -45,9 +45,22 @@ explicit failure and malformed success values.
 | 04:37:03–04:38:32 | Operator start pulled the pinned stock image and verified Home health through the private port in 89 seconds. Docker reported a running, unpaused container. The Home data directory had owner 1001 and mode 0700. |
 | 04:39–04:40 | Boat issued a scoped key for that machine. The operator refused the provider's UUID key record ID because it expected a different format. The provider's read-only periods endpoint returned HTTP 200 and one period. |
 
-This run did not exercise the public bookmark, automatic alarms or a
-replacement using the first sandbox's data. The test Home received no
-model or messaging credentials.
+The [operator correction](https://github.com/TogetherWeOwn/omb-boat/commit/9cc12467c4ea066cf67e4bccb5f4f7f9177e2b83)
+accepted that same key after checking its scope and the provider record.
+The test Home received no model or messaging credentials.
+
+## Worker integration
+
+| Time | Observation |
+| --- | --- |
+| 04:42 and 04:46 | Two concurrent requests through local workerd reached the real Boat Home. Each signed owner login obtained a different stock session. Both loaded the app and read the same default bot. Neither required a resume. |
+| 04:47 | A non-author reproduced an old activation clearing a newer maintenance pause. The [Worker](https://github.com/TogetherWeOwn/omb-boat/commit/cae5e93918ad0eed05e173ced049e57d78a86393) and [operator](https://github.com/TogetherWeOwn/omb-boat/commit/2783f8983cc24d1302ae56111421cada7c40b3d7) now require the current pause ID. |
+| 04:52 | The Boat periods API listed two intervals closed by manual stops but omitted the stop IDs. Both operations had separate completed, non-forced receipts. The meter closed 121 ms and 35 ms before the respective request timestamps. Capture the individual operation before the next wake. |
+| 04:54:29 | Cloudflare accepted the test Worker with the [Home adapter](https://github.com/TogetherWeOwn/omb-boat/commit/6089660f691dfaee3554eed0ecf9c4167e0758e0) and a new SQLite Durable Object. The Wasm matched the local package. All 43 workerd tests passed. |
+| 04:54:36 | The deployed root returned 401 with the owner form. Anonymous status returned 403. Authenticated status returned 200, identified the correct test machine and reported zero resumes and stops. |
+
+These are warm-session and admission checks. They do not prove a shared
+cold wake, unattended execution or a replacement using a restored disk.
 
 ## Checks for the next run
 
