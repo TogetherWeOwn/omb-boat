@@ -2,7 +2,9 @@
 
 This personal experiment asks whether one bookmark can wake an unmodified OpenMausBot home on Boat. A scheduled routine should run even if nobody opens the page.
 
-This repository contains the experiment plan. It has no running service. Use disposable data only.
+The [handoff](docs/t3-handoff.md) records the first pilot and the remaining work. The
+[decision log](docs/progress.tsv) tracks milestones, review evidence, and blockers.
+Use disposable data for the pilot.
 
 ## Language
 
@@ -38,3 +40,25 @@ Keep this repo limited to controller code, synthetic examples, and reproducible 
 From the repository root, run `scripts/test-check-probes` to exercise the CI script with two disposable offline Rust crates. This check also runs before the first experiment lands.
 
 Run `scripts/check-probes` to test the experiments. Each entry under `probes/` must be a separate crate directory with its own committed `Cargo.toml` and `Cargo.lock`. Each probe must be a package at its own workspace root. The checker uses jq to inspect Cargo metadata and tests every workspace member, including the root package regardless of workspace defaults. CI lists the directories it tests and fails if any test fails.
+
+### Product checks
+
+Put each Rust product crate under `product/<name>/`. Commit a `Cargo.toml` that
+declares the root package and a `Cargo.lock` owned by that workspace. The
+Cloudflare Worker crate goes in `product/edge/`.
+
+The **Rust product** workflow runs on pull requests and pushes to main. It
+lists each crate, checks formatting, runs locked workspace tests, and runs
+Clippy on all native targets with warnings treated as errors. It also builds
+the edge workspace for `wasm32-unknown-unknown` when the edge crate exists.
+
+To run the same checks, install Git, jq, and the Rust components below. The
+first script uses temporary offline crates and covers empty discovery, invalid
+files, and Rust check failures. It also runs before the first product crate lands.
+
+```sh
+rustup component add rustfmt clippy
+rustup target add wasm32-unknown-unknown
+scripts/test-check-product
+scripts/check-product
+```
