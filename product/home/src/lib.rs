@@ -153,6 +153,7 @@ pub fn readiness() -> Request {
 
 pub fn parse_readiness(status: u16, body: &[u8]) -> Result<(), Error> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Health {
         app: String,
     }

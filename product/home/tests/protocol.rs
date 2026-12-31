@@ -114,10 +114,19 @@ fn requires_application_health() {
     assert_eq!(request.method(), "GET");
     assert_eq!(request.target(), "/api/health");
     assert!(parse_readiness(200, br#"{"app":"openmausbot"}"#).is_ok());
-    assert_eq!(
-        parse_readiness(200, br#"{"app":"proxy"}"#),
-        Err(Error::InvalidResponse)
-    );
+    for ambiguous in [
+        r#"{"app":"proxy"}"#,
+        r#"{"app":"openmausbot","app":"openmausbot"}"#,
+        r#"{"app":"proxy","app":"openmausbot"}"#,
+        r#"{"app":"openmausbot","ok":false}"#,
+        r#"{"app":"openmausbot","pid":42}"#,
+        r#"["openmausbot"]"#,
+    ] {
+        assert_eq!(
+            parse_readiness(200, ambiguous.as_bytes()),
+            Err(Error::InvalidResponse)
+        );
+    }
     assert_eq!(
         parse_readiness(302, br#"{"app":"openmausbot"}"#),
         Err(Error::UnexpectedStatus(302))
