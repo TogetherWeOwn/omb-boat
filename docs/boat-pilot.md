@@ -28,6 +28,27 @@ environment. Boat CLI 1.0.210 managed the machine. Times below are UTC.
 | 04:23:59–04:24:44 | A second fresh-machine resume reached provider readiness in 4 seconds. The runtime started without a manual pull. Signed pairing, redemption and the owner session returned 200. The owner read the default bot 45 seconds after dispatch. | [Runtime at be947b9](https://github.com/TogetherWeOwn/omb-boat/commit/be947b9a6a5f24cba3959b13679156817d8f2192). The CLI initiated the resume and runtime start on the same sandbox ID. |
 | 04:27 | All three generations verified after resume. The data directory retained owner 1001 and mode 0700. The previously issued port cookie still reached the runtime, which refused the request without its own credential with 401. | [Vault at cf79e5d](https://github.com/TogetherWeOwn/omb-boat/commit/cf79e5d86833752a494b41954a0e571dbff3a77a). The key was still on the same disk. |
 
+## An installation on a second sandbox
+
+The second sandbox started from an empty operator journal. It had a new
+synthetic identity. This tested the installer separately from disk recovery.
+
+The official CLI returned a successful limits document without the HTTP
+API's `ok` field. The first operator rejected it. The [corrected operator](https://github.com/TogetherWeOwn/omb-boat/commit/32e1fdca31256696da224ac722e4bbb82c428480)
+accepted that shape and still rejected a positive next-start charge, an
+explicit failure and malformed success values.
+
+| Time | Observation |
+| --- | --- |
+| 04:35:39 | The operator created a dedicated machine. SCP failed because the SSH control socket path exceeded the local platform limit. The temporary single-host transfer exception closed. |
+| 04:36:41–04:36:48 | A shorter local path to the same signed-in CLI profile preserved the original hold list. The installer reused the machine, staged the binaries and verified Boat-only inbound access. |
+| 04:37:03–04:38:32 | Operator start pulled the pinned stock image and verified Home health through the private port in 89 seconds. Docker reported a running, unpaused container. The Home data directory had owner 1001 and mode 0700. |
+| 04:39–04:40 | Boat issued a scoped key for that machine. The operator refused the provider's UUID key record ID because it expected a different format. The provider's read-only periods endpoint returned HTTP 200 and one period. |
+
+This run did not exercise the public bookmark, automatic alarms or a
+replacement using the first sandbox's data. The test Home received no
+model or messaging credentials.
+
 ## Checks for the next run
 
 1. Repeat the cold start through the permanent bookmark. Measure time from
