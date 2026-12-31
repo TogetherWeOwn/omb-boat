@@ -93,9 +93,14 @@ an Origin header. The private, uncached JSON includes `boatMachineId`,
 and `stopRequests`. Reading it makes no Boat or app request, schedules no
 alarm and writes no state. Keep the entire response private.
 
-The Worker records each resume dispatch before sending it. Only an HTTP
-202 response increments the acceptance count. It records the status as
-soon as headers arrive and discards the unused body. A null status means
+The Worker records each resume dispatch before sending it. Boat's documented
+HTTP 202 increments the acceptance count immediately. A quick resume in the
+live pilot returned HTTP 200. For that response the Worker requires a
+separate Boat read confirming the same machine is ready with a future
+expiry. It counts that dispatch once even when Home takes longer to start
+or the controller restarts. Neither status establishes application readiness.
+The Worker records the status as soon as headers arrive and discards the
+unused body. A null status means
 no response was recorded for the last dispatch or no resume was issued.
 Compare the counters with Boat's periods before assuming the machine is
 still off. A lost reply can leave an accepted start uncounted.

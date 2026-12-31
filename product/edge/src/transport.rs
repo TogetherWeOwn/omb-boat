@@ -17,6 +17,8 @@ extern "C" {
     #[wasm_bindgen(method, catch)]
     pub fn publish(this: &Io, key: &str, receipt: &str, first: usize, end: usize) -> Result<()>;
     #[wasm_bindgen(method, catch)]
+    pub fn confirm_resume(this: &Io, request: &str, accepted: &str) -> Result<()>;
+    #[wasm_bindgen(method, catch)]
     pub fn commit_activation(
         this: &Io,
         previous: &str,

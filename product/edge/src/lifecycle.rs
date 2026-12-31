@@ -140,6 +140,23 @@ impl State {
         Ok(())
     }
 
+    fn confirm_quick_resume(&self, io: &Io, expires: i64) -> Result<()> {
+        if !matches!(self.phase, Phase::Resuming { .. })
+            || expires <= io.ms()
+            || counter(io, "lastResumeHttpStatus")? != 200
+        {
+            return Ok(());
+        }
+        let request = counter(io, "resumeRequests")?;
+        if request > counter(io, "lastConfirmedQuickResume")? {
+            let accepted = counter(io, "resumeAccepted")?
+                .checked_add(1)
+                .ok_or(JsValue::NULL)?;
+            io.confirm_resume(&request.to_string(), &accepted.to_string())?;
+        }
+        Ok(())
+    }
+
     async fn check(&mut self, io: &Io, until: i64, visit: bool) -> Result<bool> {
         let visits = counter(io, "visits")?;
         let expiry = match io.machine(until).await? {
@@ -201,6 +218,10 @@ impl State {
                 io.write("lastResumeHttpStatus", &r.status.to_string())?;
                 if r.status == 202 {
                     increment(io, "resumeAccepted")?;
+                } else if r.status == 200
+                    && let Ok(Machine::Ready { expires }) = io.machine(until).await
+                {
+                    self.confirm_quick_resume(io, expires)?;
                 }
                 if matches!(r.status, 400 | 401 | 402 | 403 | 404 | 429) {
                     self.phase = Phase::Resuming {
@@ -214,7 +235,10 @@ impl State {
                 return Ok(false);
             }
             Machine::Starting | Machine::Stopping => return Ok(false),
-            Machine::Ready { expires } => expires,
+            Machine::Ready { expires } => {
+                self.confirm_quick_resume(io, expires)?;
+                expires
+            }
         };
         if matches!(self.phase,Phase::Stopping{issued,..} if io.ms()-issued<90_000) {
             return Ok(false);
