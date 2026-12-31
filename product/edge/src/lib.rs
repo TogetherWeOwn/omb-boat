@@ -5,6 +5,7 @@ pub mod boat;
 mod desktop;
 mod home;
 mod http;
+mod lending;
 mod lifecycle;
 mod phone;
 mod transport;

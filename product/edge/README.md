@@ -110,6 +110,32 @@ If a code fails, confirm that both devices use the exact custom origin and
 create a new invitation. Closing the panel can cancel it. Reload an old
 bookmark tab once after an upgrade. If the desktop reports a session
 error, allow site cookies. Retry a delayed exchange in the same window.
+
+## Share a paired desktop with Home
+
+After you add the bookmark by hand in the stock OpenMausBot desktop app,
+go to **This computer → Settings → This app → Your computers**. Turn on
+the **Let …’s bots use this computer** switch for your bookmark to share the screen and apps
+when local computer control is ready. To review or change access, open
+**Choose what it can use**. Review **Computer control**, the folders and
+**Allow edits**, and **Unrestricted terminal**, which runs as your local
+user beyond the chosen folders. Select **Save access → Allow access** to
+confirm changes. Turn off the switch to withdraw this Home’s access.
+
+The Worker supports this opt-in for the pinned 0.1.227 personal Cloud
+Home. It presents an own-server session only to the same-origin desktop
+lending probe. It checks the exact registered invitation cookie, the
+live admin session and its expiry, and the Home identity in both saved
+and live discovery. Shared, guest, hosted and team sessions are
+ineligible. The stock app still stores and enforces your consent, and
+Home still authorizes each operation. If an older pairing has no
+discovery snapshot, open a fresh invitation in Home to refresh it.
+
+Only the desktop lending POSTs forward the computer secret. Lending
+and the desktop’s saved-server status reads use Home only while it is
+awake. During planned sleep the Worker lets admitted calls finish
+before asking the runtime for consent. Opening Home in the foreground
+can wake it as usual.
 To roll back, restore the previous Worker with the same bindings and
 namespace. A phone-only release will deny desktop access and retain its
 original Android fallback. Keep a reader compatible with stored backups.

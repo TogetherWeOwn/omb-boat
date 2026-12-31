@@ -237,6 +237,15 @@ impl Registry {
     }
 }
 
+pub fn lending_device(io: &Io, cookie: &str) -> Result<Option<(String, String, String)>> {
+    let r = Registry::read(io)?;
+    let Some(id) = find(&r.devices, &tag(io, "desktop", cookie)) else {
+        return Ok(None);
+    };
+    Ok(r.discovery
+        .map(|d| (id.to_owned(), d.environment_id, d.version)))
+}
+
 fn tag(io: &Io, purpose: &str, value: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(io.setting("OWNER_KEY").as_bytes()).unwrap();
     for field in [

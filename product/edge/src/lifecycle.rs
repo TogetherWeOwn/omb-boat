@@ -10,6 +10,8 @@ use wasm_bindgen::prelude::*;
 
 const RUNTIME_START_MS: i64 = 300_000;
 const COLD_WAKE_MS: i64 = RUNTIME_START_MS + 120_000;
+// Stock Home's desktop poll holds the runtime's read guard for up to 20 s.
+const BACKGROUND_DRAIN_MS: i64 = 23_000;
 
 #[derive(Default, Serialize, Deserialize)]
 enum Phase {
@@ -157,7 +159,13 @@ impl State {
         Ok(())
     }
 
-    async fn check(&mut self, io: &Io, until: i64, visit: bool) -> Result<bool> {
+    async fn check(
+        &mut self,
+        io: &Io,
+        until: i64,
+        visit: bool,
+        controller: &Controller,
+    ) -> Result<bool> {
         let visits = counter(io, "visits")?;
         let expiry = match io.machine(until).await? {
             Machine::Off { stopped_at } => {
@@ -272,15 +280,31 @@ impl State {
             self.last_start = None;
             self.start_pending = false;
             self.save(io)?;
+            let background = controller.background.get() != 0;
             if active
                 && !visit
-                && power.idle
+                && (power.idle || (background && power.busy == ["maintenance"]))
                 && !power.sleeping
                 && visits == counter(io, "visits")?
                 && !paused(io)?
                 && io.ms() < until
                 && io.archive_budget(1)?.is_some()
             {
+                controller.draining.set(true);
+                if background {
+                    if !controller.drain_background(io, visits, until).await? {
+                        return Ok(true);
+                    }
+                    let fresh = io.power(until).await?;
+                    if !fresh.idle
+                        || fresh.sleeping
+                        || visits != counter(io, "visits")?
+                        || paused(io)?
+                        || io.ms() >= until
+                    {
+                        return Ok(true);
+                    }
+                }
                 self.suspend(io, visits, until).await?;
                 return Ok(false);
             }
@@ -313,7 +337,7 @@ impl State {
     }
 }
 
-async fn reconcile(io: &Io, visit: bool) -> Result<bool> {
+async fn reconcile(io: &Io, visit: bool, controller: &Controller) -> Result<bool> {
     let mut state = State::load(io)?;
     let now = io.ms();
     if let Phase::Asleep { visits, wake_at } = state.phase
@@ -338,7 +362,12 @@ async fn reconcile(io: &Io, visit: bool) -> Result<bool> {
     } else {
         (now + 15_000).min(since + COLD_WAKE_MS)
     };
-    let ready = state.check(io, until, visit).await?;
+    let until = if !visit && controller.background.get() != 0 {
+        until + BACKGROUND_DRAIN_MS
+    } else {
+        until
+    };
+    let ready = state.check(io, until, visit, controller).await?;
     if !ready && (matches!(state.phase, Phase::Asleep { .. }) || state.waiting_since.is_none()) {
         return Ok(false);
     }
@@ -384,7 +413,9 @@ impl Activation {
 #[derive(Default)]
 pub struct Controller {
     busy: Cell<bool>,
+    draining: Cell<bool>,
     ready_until: Cell<i64>,
+    background: Cell<u32>,
 }
 
 #[wasm_bindgen]
@@ -430,7 +461,8 @@ impl Controller {
             return Ok(false);
         }
         self.ready_until.set(0);
-        let result = reconcile(&io, visit).await;
+        let result = reconcile(&io, visit, self).await;
+        self.draining.set(false);
         self.busy.set(false);
         if paused(&io)? {
             return Err(JsValue::NULL);
@@ -441,9 +473,47 @@ impl Controller {
         result
     }
 
+    pub fn background_available(&self, io: &Io) -> Result<bool> {
+        if paused(io)? || io.read("machine")?.as_deref() != Some(&io.setting("BOAT_MACHINE_ID")) {
+            return Ok(false);
+        }
+        let state = State::load(io)?;
+        Ok(matches!(state.phase, Phase::Awake) && state.lease.is_none() && !state.start_pending)
+    }
+
+    pub async fn begin_background(&self, io: Io, path: &str) -> Result<bool> {
+        if path.ends_with("/lease") || path.ends_with("/result") {
+            let until = io.ms() + 2000;
+            while self.draining.get() && self.background_available(&io)? && io.ms() < until {
+                io.delay(50).await;
+            }
+        }
+        if self.draining.get() || !self.background_available(&io)? {
+            return Ok(false);
+        }
+        // A persisted Awake can outlive a provider stop. This read-only
+        // check never extends a lease, starts Home, or touches visits.
+        let until = io.ms() + 3000;
+        if !matches!(io.machine(until).await?, Machine::Ready { expires } if expires > io.ms())
+            || self.draining.get()
+            || !self.background_available(&io)?
+            || io.power(until).await?.sleeping
+            || self.draining.get()
+            || !self.background_available(&io)?
+        {
+            return Ok(false);
+        }
+        self.background.set(self.background.get() + 1);
+        Ok(true)
+    }
+
+    pub fn end_background(&self) {
+        self.background.set(self.background.get() - 1);
+    }
+
     pub fn pause(&self, io: &Io) -> Result<Option<String>> {
         self.ready_until.set(0);
-        if self.busy.get() {
+        if self.busy.get() || self.background.get() != 0 {
             io.write("paused", "draining")?;
             return Ok(None);
         }
@@ -537,6 +607,24 @@ impl Controller {
             status["pauseId"] = json!(id);
         }
         Ok(status.to_string())
+    }
+}
+
+impl Controller {
+    async fn drain_background(&self, io: &Io, visits: u64, until: i64) -> Result<bool> {
+        let end = (io.ms() + BACKGROUND_DRAIN_MS).min(until - 3000);
+        // The drain excludes new lending traffic. Let admitted requests end
+        // naturally so they keep their stock replies and release the runtime
+        // read guard before its exclusive sleep negotiation.
+        loop {
+            if io.ms() >= end || paused(io)? || visits != counter(io, "visits")? {
+                return Ok(false);
+            }
+            if self.background.get() == 0 {
+                return Ok(true);
+            }
+            io.delay(100).await;
+        }
     }
 }
 
