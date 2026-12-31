@@ -1,13 +1,18 @@
 # Operate a personal OpenMausBot Home on Boat
 
-**Live deployment is held.** This runbook is for a new, dedicated personal
-Home. Use it to prepare an independently reviewed candidate and, under
-separate approval, exercise it with disposable data. Keep existing installs
-out of the exercise. The [release checks](#release-checks) describe the
-evidence still required before opening a real Home.
+**Hold deployment until the release checks pass.** This runbook covers
+a new, dedicated personal Home. Keep existing installs out of the exercise.
+Complete the [release checks](#release-checks) on a disposable Home and
+obtain independent verification and owner authorization before opening
+a real Home. Retain the previous working build and its
+verified backups. See the [live acceptance record](live-acceptance.md)
+for the scope, failure cases and limitations of the December 31 trials.
 
-Use an integrated build containing PR #23 (quick resume confirmation)
-and PR #24 (same-machine key renewal and pause reconciliation).
+Use an integrated release that includes the quick resume fix in PR #23,
+key renewal in PR #24, structured Boat execution receipts in PR #26 and
+the confirmed maintenance pause behavior in PR #28. For Boat CLI 1.0.210
+use the compatible inventory reader described under
+[same-machine key renewal](#same-machine-key-renewal).
 
 Your permanent bookmark is a Cloudflare Worker. It admits the owner, wakes
 one Boat sandbox, and sends requests to a private supervisor on that sandbox.
@@ -139,7 +144,11 @@ protections. [Boat private-key handling](https://docs.boat.dev/cli-reference#boa
 
 ## First start and private bookmark
 
-Once the specific disposable run is approved, run from a private terminal.
+Use a private terminal for the approved disposable run. For a first
+personal deployment after the [release checks](#release-checks), use
+a new operator directory, config, Worker name and namespace. Verify
+the new owner address, bookmark and independent credentials before
+issuing bindings. Keep the rehearsal machines, data and secrets separate.
 
 ```sh
 op() { "$operator_bin" --state-dir "$operator_dir" --boat "$boat_cli" "$@"; }
@@ -337,6 +346,10 @@ in place while resolving the gap.
    The operator saves the returned `pauseId` in its private journal.
    Confirm the exact Worker and namespace. Pause blocks new Worker traffic.
    Account for existing streams and any other writers or control clients.
+   During a confirmed pause, cron and alarm deliveries skip reconciliation.
+   The status and backup endpoints remain available to the operator.
+   A successful cron invocation during maintenance does not mean work
+   ran on Home. Check for overdue work after activation.
 2. Run `op export --vault "$vault_bin"` and verify that the independent
    pin matches the paused Worker's final generation and SHA-256. If either
    record or a required ancestor is unavailable, preserve the available
@@ -528,6 +541,7 @@ before reopening access.
 
 | Symptom | What to check |
 | --- | --- |
+| Vault executable mismatch or invalid Boat execution receipt | Keep the Worker paused. Compare the locally trusted binary with the root-owned staging copy using the official CLI. Use the operator that checks the JSON execution status, truncation flags and decoded output from [#26](https://github.com/TogetherWeOwn/omb-boat/pull/26). A real digest mismatch or an unknown staging tree blocks publication. If the hashes agree and the same journal confirms no published data, retry `recover` with that journal, machine and trusted binaries. |
 | Create or resume reply lost | Run `op status` and inspect the same machine and exact labels using the official Boat CLI in the personal wallet. A failed lookup gives no evidence that the machine is absent. Preserve the journal and reconcile with Boat before retrying the same step. A definite `no_ready_machine` refusal with matching provider state allows an explicit retry and a fresh quote. An ambiguous outcome stays blocked. |
 | `inbound_closed` on file upload | For an approved retry of the same `install` or `recover`, use `--transfer-source-ipv4` with the single IPv4 address Boat sees for the control host. This temporary SCP exception requires fully enforced Boat-only inbound with an empty direct allowlist first. After interruption, rerun with the same journal and binaries. Confirm the exception is closed before restore or startup. If unrelated entries appear, retain them and reconcile the policy before proceeding. |
 | SSH reports a ControlPath too long | Use a shorter private path to the same dedicated CLI home and hold file, preserving permissions and credentials. Retry the same install on the same recorded sandbox. A dedicated CLI home whose SSH socket path exceeded the 108-byte Unix socket limit caused a transfer failure that was resolved this way. |
@@ -642,6 +656,16 @@ effect predates the first app read and that the earlier recovery write
 still matches. Record the backup and later readback alongside the wake
 evidence before marking replacement verification complete.
 
+The replacement may return to sleep before a delayed verification read.
+If the test stops on a changed generation, keep its incomplete result.
+Leave the app closed. First compare the provider periods, terminal stop
+receipt, controller counters and alarm. Export the newer generation and
+restore the pending and completed copies separately. Check the same
+routine ID, bot, script, schedule, marker, run count and timestamp.
+Only after saving that evidence, open a separate owner session and
+compare the persisted result and earlier writes. Record the new period
+as visitor activity. Never repeat a routine creation to obtain a readback.
+
 ### Interpret wake evidence
 
 Read authenticated `GET /_omb/status` before and after cutover. Check the
@@ -668,35 +692,23 @@ apart before redispatch. Reconcile Boat state and the period before any
 operator retry. Keep both sources of evidence.
 [Boat resume reference](https://docs.boat.dev/snapshots/resume-and-fork)
 
-**Observed scope.** The operator installed a separate disposable Home and
-imported Boat's scoped UUID key. Cloudflare later triggered a normal
-automatic stop with a background alarm. The operator exported and
-verified the encrypted generation off Boat, and Vault restored it to a
-private temporary filesystem. A live replacement was outside that test.
+### Earlier pilot results
 
-The first deployed shared wake obtained two owner sessions and one Boat
-period, but the Worker missed the acceptance count. The cause of that
-first discrepancy remains unknown. On the 05:18:58 UTC cold trial, two
-clients obtained distinct owner sessions. The Worker recorded one resume
-request, HTTP 202 and one acceptance, and Boat recorded one new period.
-The older drill explicitly rejected the nonempty routine baseline
-before its routine POST. A subsequent read-only check matched the
-unmodified stock starter.
-
-In the separate warm browser trial, Chrome 151 received 403 from the
-original owner form POST and 303 with the PR #22 candidate. Two tabs
-rendered the app, read the session and bots, and upgraded WebSockets
-with HTTP 101 and received frames. The test did not cover model or
-external integrations. Keep live exercise and recovery acceptance
-pending until the exact release has independent proof for the complete
-unattended routine and replacement restore. [Redacted pilot record](https://github.com/TogetherWeOwn/omb-boat/blob/3f242e04695de9943ba30f3571d6269211ab3014/docs/boat-pilot.md)
+The [initial pilot](boat-pilot.md) covered installation, a normal stop,
+an encrypted export, cold visits, and the same-origin form fix in PR #22.
+The [later run](live-acceptance.md) exercised the scheduler and recovery
+on a clean replacement. These results belong to the recorded revisions.
+Repeat the release checks when changing code or the deployment environment.
 
 ### Source revisions used for this runbook
 
 | Reference | Revision | Source |
 | --- | --- | --- |
-| `origin/main` | `74d02c60fc41574c82712ce20ed7aaee95c56e30` | Includes PR #23 quick resume confirmation |
+| Earlier integrated build | `0702015b5496ef6a409bba2727c9cf36134cd4bf` | Includes quick resume confirmation from #23 and key renewal from #24 |
 | PR #16 merged head | `7171d1fa` | `product/acceptance` |
 | PR #22 merged on main | `18f6788` | `product/edge/worker.mjs` |
 | PR #24 | `3cb054647d2aa211153c1ec36c10530a2f0c2aa7` | Key renewal and pause reconciliation required by this guide |
+| PR #26 merged on main | `27243ad0a1771928545dc3ec9762e8dd48f3f556` | Read official Boat execution receipts during restore |
+| PR #27 merged on main | `068ce03d549666b869a1c0e805dfc1979960a68b` | Verify inventory and preserve unfinished rotation and fencing work |
+| PR #28 merged on main | `3c79ae72160da79cab1b7d98634779aae0843847` | Suppress background reconciliation during a confirmed pause |
 | `origin/docs/operational-evidence` | `3f242e0` | Redacted `docs/boat-pilot.md` |

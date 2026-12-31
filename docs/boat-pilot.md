@@ -1,9 +1,12 @@
 # What the Boat pilot proved
 
+This report covers the early pilot. The [later acceptance record](live-acceptance.md)
+includes the unattended run, recovery and new writes on the replacement.
+
 The December 31, 2026 pilot used a dedicated personal sandbox and synthetic
 data. The corrected runtime restored owner access in 45 seconds after a
 fresh-machine resume. A disposable Cloudflare Worker now fronts a second
-Home. Release remains held pending live drills and independent verification.
+Home. At this point both live drills and independent verification were pending.
 
 ## What ran
 
