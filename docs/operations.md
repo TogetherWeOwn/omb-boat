@@ -382,13 +382,19 @@ emergency requires pausing before the first backup, apply the hold and
 record that limitation. Preserve the Worker namespace, machine and
 operator journal for recovery.
 
-The reviewed edge caps each encrypted generation at 32 MiB. It reserves
+The edge caps each encrypted generation at 128 MiB. It reserves
 under 800 million bytes of SQLite storage and up to 16,384 archive chunk
 writes per UTC day, including attempted transfers. It keeps committed
 generations. These controls remain in effect after a key change.
 Allow enough independent storage for the existing verified chain and
 the next export. The operator limits each export download to 1 GiB.
-A failed export leaves the previous local pin in place. The independent
+A failed export leaves the previous local pin in place. If a quiet Home
+stays awake, compare the encrypted candidate size with the per-generation
+cap, check available storage, and verify that the latest generation
+actually advanced. Never force a stop to bypass a refused backup.
+After committing a generation above 32 MiB, use only a Worker that can
+read it, including during [rollback](../product/edge/README.md#backup-limits).
+The independent
 backup covers the supported contents of the stock data volume. External
 mounts and services, ACLs and extended attributes are outside the format.
 [Vault format and verification](../product/vault/README.md)

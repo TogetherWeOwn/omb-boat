@@ -6,7 +6,9 @@ use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 
 const CHUNK: usize = 64 * 1024;
-const MAX: usize = 32 * 1024 * 1024;
+// This bounds one streamed generation, never a single allocation. Keep
+// charging the full chunk count before transfer, including failed attempts.
+const MAX: usize = 128 * 1024 * 1024;
 const STORAGE_LIMIT: f64 = 800_000_000.0;
 const DAILY_CHUNKS: usize = 16_384;
 
@@ -312,8 +314,9 @@ mod tests {
     #[test]
     fn reserve_includes_sqlite_pages_and_metadata() {
         let chunks = MAX.div_ceil(CHUNK);
-        assert_eq!(chunks, 512);
-        let boundary = STORAGE_LIMIT - (MAX + 512 * 4096 + 65536) as f64;
+        assert_eq!(chunks, 2048);
+        assert_eq!(DAILY_CHUNKS / chunks, 8);
+        let boundary = STORAGE_LIMIT - (MAX + chunks * 4096 + 65536) as f64;
         assert!(fits_storage(boundary, chunks));
         assert!(!fits_storage(boundary + 1.0, chunks));
         assert!(!fits_storage(f64::NAN, chunks));
