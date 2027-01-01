@@ -56,6 +56,8 @@ extern "C" {
     #[wasm_bindgen(method)]
     pub fn abort_link_sync(this: &Io) -> bool;
     #[wasm_bindgen(method)]
+    pub fn abort_browser_streams(this: &Io) -> bool;
+    #[wasm_bindgen(method)]
     pub async fn delay(this: &Io, ms: u32);
     #[wasm_bindgen(method)]
     pub fn now(this: &Io) -> f64;

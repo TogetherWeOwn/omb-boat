@@ -663,6 +663,13 @@ pub fn ingress(env: &Io, metadata: &str, check_registry: bool) -> Result<Route> 
 }
 
 #[wasm_bindgen]
+pub fn is_browser_stream(path: &str) -> bool {
+    path.strip_prefix("/api/bots/")
+        .and_then(|rest| rest.strip_suffix("/browser/stream"))
+        .is_some_and(crate::quiet::identifier)
+}
+
+#[wasm_bindgen]
 pub fn immutable_asset_path(path: &str) -> bool {
     let Some((stem, ext)) = path
         .strip_prefix("/assets/")
@@ -723,6 +730,25 @@ pub fn waiting_page(method: &str, upgrade: bool, accept: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_canonical_browser_streams_are_passive() {
+        assert!(is_browser_stream("/api/bots/Ab_1-2/browser/stream"));
+        for id in ["", ".", "..", "a/b", "a.b", "%61", "é", &"x".repeat(129)] {
+            assert!(!is_browser_stream(&format!(
+                "/api/bots/{id}/browser/stream"
+            )));
+        }
+        for path in [
+            "/api/bots/id/browser/stream/",
+            "/api/bots/id/browser/stream/extra",
+            "/api/bots/id/browser/Stream",
+            "/api/bots/id/browser/events",
+            "/bots/id/browser/stream",
+        ] {
+            assert!(!is_browser_stream(path));
+        }
+    }
 
     #[test]
     fn restrict_immutable_assets_to_flat_hashed_names() {

@@ -8,6 +8,26 @@ use omb_home::health::{parse_box, parse_health};
 use serde_json::json;
 use wasm_bindgen::JsValue;
 
+pub(crate) const ACTIVE_WORK: &[&str] = &[
+    "turn",
+    "run",
+    "handoff",
+    "live-call",
+    "computer",
+    "due-soon",
+];
+const OTHER_REASONS: &[&str] = &["maintenance", "recent-activity", "recent-work", "just-woke"];
+
+fn reasons(busy: &[String]) -> Vec<&'static str> {
+    // Emit only constants, once each, even if Home repeats or mixes in private text.
+    ACTIVE_WORK
+        .iter()
+        .chain(OTHER_REASONS)
+        .copied()
+        .filter(|code| busy.iter().any(|value| value == code))
+        .collect()
+}
+
 impl Io {
     pub async fn live_reports(&self, controller: &Controller) -> Result<String> {
         let until = self.ms() + 4000;
@@ -40,7 +60,8 @@ impl Io {
         Ok(json!({
             "status":"awake", "disk":health.disk, "clock":health.clock,
             "box":isolation.kind, "checks":isolation.checks, "seccomp":isolation.hardening.seccomp,
-            "power":{"idle":power.idle,"busy":power.busy.len(),"nextDueAt":power.next_due_at}
+            "power":{"idle":power.idle,"busy":power.busy.len(),
+                "reasons":reasons(&power.busy),"nextDueAt":power.next_due_at}
         })
         .to_string())
     }

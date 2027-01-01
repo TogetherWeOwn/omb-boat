@@ -43,8 +43,16 @@ Home asleep. Bookmark this page to check on Home without starting it.
   health and sandbox requests share a four-second deadline with that
   check. The Worker reads the signed `GET /api/cloud/box` report directly
   on stock OpenMausBot 0.1.227.
-  Unavailable readings leave the controller data visible. Busy work is
-  shown as a count so private task descriptions stay in Home.
+  Unavailable readings leave the controller data visible. **Power** shows
+  why Home is busy, for example `Busy (maintenance, recent-activity)`.
+  The dashboard keeps the full count in `home.power.busy`. Its
+  `home.power.reasons` list includes each of these codes at most once
+  and drops all other text to keep task details private.
+  - Active or imminent work includes `turn`, `run`, `handoff`, `live-call`,
+    `computer` and `due-soon`.
+  - Other reasons include `maintenance`, `recent-activity`, `recent-work`
+    and `just-woke`.
+  - When no code is recognized, the row shows the count instead.
 - **Idle sleep** sets the idle threshold to 5, 10 (default) or 30 minutes.
   **Stay awake 2h** suspends idle sleep for two hours. **Allow sleep**
   clears that override immediately. Neither action wakes a stopped Home.
@@ -386,6 +394,31 @@ pause. A file transfer already admitted may finish before sleep or pause.
 Files stream in both directions with a 100 MiB cap. Oversized declared
 lengths and uploads receive 413. A download that crosses the limit after
 headers have been sent ends with a stream error.
+
+## Event streams and browser previews
+
+For signed-in browsers and paired desktops, `GET /api/events` and
+`GET /api/bots/<id>/browser/stream` stream only while the controller
+shows Home as awake. Reconnecting neither starts Boat nor counts as a
+visit. While Home is asleep, paused, starting or stopping, these requests
+return `503` with `x-omb-cloud-power: asleep`. An ordinary navigation or
+an unmarked `GET /api/auth/session` on interaction can still wake Home.
+Native phone event tickets keep their existing single-use wake behavior.
+
+An open Browser preview can keep stock Home busy even after you leave
+the tab. On a scheduled check, the Worker closes all such previews if
+the selected idle time has elapsed without a foreground browser or
+desktop request, Home reports busy with no active or imminent work
+listed above, and **Stay awake** is off. The Worker checks power again
+about 130 seconds later. Sleep still requires a fresh idle report,
+Home's consent and the usual protected backup.
+
+Preview retries receive the same asleep response until a foreground
+request, **Wake Home Now** or a successful power settings change
+allows previews again. The block survives controller restarts. Passive
+streams, background polls and dashboard refreshes leave it in place.
+The preview idle timer starts fresh when the controller starts or Home
+wakes.
 
 ## Background Home reads
 

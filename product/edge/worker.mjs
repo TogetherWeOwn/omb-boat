@@ -1,5 +1,5 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
-  passkey_list, passkey_options, passkey_verify, passkey_remove, immutable_asset_path,
+  passkey_list, passkey_options, passkey_verify, passkey_remove, immutable_asset_path, is_browser_stream,
   owner_csp, login_page, waking_page, manage_page,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
   page_cookie, page_redirect, page_sandbox, page_set_cookie,
@@ -346,6 +346,33 @@ async function proxy(req, env, {asset,ctx,native=false,signal,background=false,c
   }
   out.set("cache-control", "no-store, no-transform")
   return new Response(response.body, {status:response.status, headers:out, webSocket:response.webSocket})
+}
+
+// Keep the handle through the response body, including downstream backpressure.
+async function browserStream(io,req) {
+  const abort=new AbortController()
+  const signal=AbortSignal.any([req.signal,abort.signal])
+  const release=()=>io.browserStreams.delete(abort)
+  io.browserStreams.add(abort)
+  try {
+    const response=await proxy(req,io.env,{signal})
+    if (!response.body) {
+      release()
+      return response
+    }
+    const {readable,writable}=new TransformStream()
+    const reply=new Response(readable,response)
+    // Idle cutoff is an orderly EOF for the renderer. Preserve unexpected
+    // upstream failures and let downstream cancellation propagate normally.
+    response.body.pipeTo(writable,{signal,preventAbort:true}).catch(error=>
+      abort.signal.aborted ? writable.close() : writable.abort(error)
+    ).then(release,release)
+    return reply
+  } catch (error) {
+    release()
+    if (abort.signal.aborted) return powerUnavailable()
+    throw error
+  }
 }
 
 async function pageRead(io, req, url, file) {
@@ -936,6 +963,16 @@ async function visit(io, req) {
     if (tickets.length && (tickets.length!==1 || path!=="/api/events" || req.method!=="GET")) return denied()
     if (!phone_device(io,auth,tickets[0])) return denied()
   } else if (route !== Route.Visit) return denied()
+  if (desktop || route===Route.Visit) {
+    const browser=req.method==="GET" && is_browser_stream(path)
+    if (browser || (req.method==="GET" && path==="/api/events")) {
+      // Only authenticated cookie routes reach here. Phone tickets retain
+      // their single-use admission and ordinary wake path below.
+      if (!io.controller.stream_available(io,browser)) return powerUnavailable()
+      return browser ? browserStream(io,req) : proxy(req,io.env,{signal:req.signal})
+    }
+    io.controller.human_activity(io)
+  }
   // A desktop route alone is only a candidate. The exact grant check
   // above must succeed before touching the shared static cache.
   const asset=(desktop || route===Route.Visit) && assetKey(req,url)
@@ -1015,9 +1052,17 @@ export class Home {
     this.ctx = ctx
     this.storage = ctx.storage
     this.env = env
-    this.controller = new Controller()
+    this.controller = new Controller(this)
+    this.browserStreams = new Set()
     this.linkRequests = new Set()
     this.linkPairings = new Set()
+  }
+
+  abort_browser_streams() {
+    const active=this.browserStreams.size>0
+    for (const abort of this.browserStreams) abort.abort("asleep")
+    this.browserStreams.clear()
+    return active
   }
 
   abort_link_sync() {
