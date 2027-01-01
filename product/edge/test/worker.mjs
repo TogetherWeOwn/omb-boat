@@ -2739,6 +2739,56 @@ test("only current origin-bound browser, desktop and phone grants enter quiet re
   assert.equal((await lab.mobile("/api/inbox/count",{headers:{...phoneHeaders,"x-omb-background":"1"}})).status,403)
 })
 
+test("open browser background polls preserve x-omb-background while awake and stay quiet while asleep",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  const visits=(await lab.status()).visits
+  const quietPaths=[
+    "/api/limit-resets",
+    "/api/diagnostics/storage",
+    "/api/needs-you",
+    "/api/me",
+    "/api/computers/browsing",
+    "/api/connectors/connected",
+    "/api/published-apps",
+    "/api/license",
+    "/api/automation-folders",
+    "/api/usb-phones",
+    "/api/browser-sites?bot=bot_1",
+    "/api/bots/bot_1/bot-api",
+    "/api/bots/bot_1/computer/recovery",
+  ]
+  for (const path of quietPaths) {
+    const r=await lab.mobile(path,renderer)
+    assert.equal(r.status,200,path)
+    await r.text()
+    const sent=lab.calls.at(-1)
+    assert.equal(sent.path+sent.search,path)
+    assert.equal(sent.headers.get("x-omb-background"),"1",path)
+  }
+  assert.equal((await lab.status()).visits,visits)
+
+  // Forced limit refresh stays foreground so it never enters the quiet read path.
+  const refresh=await lab.mobile("/api/limit-resets?refresh=1",renderer)
+  assert.equal(refresh.status,200)
+  await refresh.text()
+  assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),null)
+  assert.equal((await lab.status()).visits,visits+1)
+
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
+  const before=lab.calls.length
+  for (const path of quietPaths) {
+    const r=await lab.mobile(path,renderer)
+    assert.equal(r.status,503,path)
+    assert.equal(r.headers.get("x-omb-cloud-power"),"asleep",path)
+    assert.deepEqual(await r.json(),{error:"asleep"})
+  }
+  assert.equal(lab.calls.length,before)
+  assert.equal((await lab.status()).resumeRequests,0)
+})
+
 test("quiet reads stay outside the power decision, backup, stop and pause",async t=>{
   const lab=await phoneFixture(t,{ownerProfile:true})
   const renderer=await browserPolls(lab)

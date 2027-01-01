@@ -243,8 +243,14 @@ another when the first reports Home as unreachable. [api.ts](https://github.com/
 ### Edge scope
 
 The [Rust allowlist](../product/edge/src/quiet.rs) matches the observed
-GETs above and the personal renderer's device, pending, time-zone and
-custom-domain reads. Bot previews can use `/api/bots/<id>?messages=80`.
+GETs above and the personal renderer's read-only background polls
+(including cached `/api/limit-resets`, `/api/diagnostics/storage`,
+`/api/needs-you`, `/api/me`, `/api/computers/browsing`,
+`/api/connectors/connected`, `/api/published-apps`, `/api/license`,
+`/api/automation-folders`, `/api/usb-phones`, `/api/browser-sites?bot=<id>`,
+`/api/bots/<id>/bot-api`, `/api/bots/<id>/computer/recovery`, and the
+device, pending, time-zone and custom-domain reads). Bot previews can
+use `/api/bots/<id>?messages=80`.
 The fixed paths use an empty query. The Worker validates the exact marker,
 origin, method and target before checking the origin-bound browser owner
 grant or the custom-origin desktop or phone grant. The desktop's own
