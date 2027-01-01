@@ -1202,7 +1202,10 @@ impl Fixture {
         timeout(Duration::from_secs(2), async {
             loop {
                 match lock.try_lock() {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        lock.unlock().unwrap();
+                        break;
+                    }
                     Err(fs::TryLockError::WouldBlock) => sleep(Duration::from_millis(5)).await,
                     Err(error) => panic!("checking supervisor lock: {error}"),
                 }
@@ -1565,12 +1568,12 @@ async fn sandbox_supervisor_restarts_exited_container_through_host_checks() {
     assert_eq!(fixture.trace("docker-actions"), "start\n");
     assert!(!root.join("sandbox-loaded").exists());
 
-    // Once host policy verification succeeds, the supervisor reloads AppArmor
-    // and restarts Home without needing a supervisor restart.
+    // Once host policy verification succeeds, the supervisor reloads AppArmor,
+    // restarts Home, and reopens admission once post-start verification passes.
     fs::remove_file(root.join("sandbox-fails")).unwrap();
     timeout(Duration::from_secs(3), async {
         loop {
-            if fixture.trace("docker-actions") == "start\nstart\n" {
+            if app.health().await == StatusCode::OK {
                 break;
             }
             sleep(Duration::from_millis(50)).await;
@@ -1578,10 +1581,10 @@ async fn sandbox_supervisor_restarts_exited_container_through_host_checks() {
     })
     .await
     .unwrap();
+    assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
     assert!(root.join("sandbox-loaded").exists());
     let running: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
     assert_eq!(running["state"]["Running"], true);
-    assert_eq!(app.health().await, StatusCode::OK);
     fixture.assert_start_is_idempotent(&app).await;
 }
 
@@ -1593,14 +1596,43 @@ async fn files_and_sandbox_recovery_stays_closed_until_post_start_verification_p
     let app = fixture.start().await;
     assert_eq!(fixture.trace("docker-actions"), "start\n");
 
-    // Simulate container exit where Docker start succeeds (host mount identity
-    // matches) but the PID-specific post-start files check fails. Admission must
-    // remain closed even though Docker now reports Running=true, and the watchdog
-    // must keep retrying verification until it passes.
+    // Simulate container exit while an in-flight stream still holds a gate read
+    // guard, and with the post-start PID-specific files check failing. The
+    // watchdog must wait for the in-flight guard before starting Docker, reject
+    // new admissions and sleep negotiations under the guard, and keep both closed
+    // even after Docker reports Running=true until post-start verification passes.
+    let stream = app
+        .send(
+            app.request(Method::GET, "/stream")
+                .header("x-omb-runtime", TOKEN),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut stream_body = stream.into_body();
+    assert!(stream_body.frame().await.is_some());
+
     write(root, "running", "unavailable", 0o600);
     let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
     docker["state"] = json!({"Running": false, "Paused": false, "Pid": 0, "StartedAt": "exited"});
     write(root, "docker.json", &docker.to_string(), 0o600);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if app.health().await == StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+
+    // Release the in-flight stream so the watchdog acquires the exclusive gate
+    // and starts Docker, which then fails post-start PID verification.
+    fixture.stream.notify_waiters();
+    while stream_body.frame().await.is_some() {}
     timeout(Duration::from_secs(3), async {
         loop {
             if fixture.trace("docker-actions") == "start\nstart\n" {
@@ -1614,8 +1646,10 @@ async fn files_and_sandbox_recovery_stays_closed_until_post_start_verification_p
     let started: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
     assert_eq!(started["state"]["Running"], true);
     assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
     sleep(Duration::from_millis(450)).await;
     assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
     assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
 
     // Once the post-start PID check passes, the watchdog re-verifies the running

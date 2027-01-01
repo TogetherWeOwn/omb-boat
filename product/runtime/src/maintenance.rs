@@ -284,19 +284,25 @@ impl Maintenance {
     }
 
     pub fn admit(&self) -> Result<OwnedRwLockReadGuard<()>, Refusal> {
+        self.container.current_files().map_err(|_| UNAVAILABLE)?;
+        let guard = self
+            .gate
+            .clone()
+            .try_read_owned()
+            .map_err(|_| UNAVAILABLE)?;
         if self.recovery_pending.load(Ordering::Acquire) {
             return Err(UNAVAILABLE);
         }
-        self.container.current_files().map_err(|_| UNAVAILABLE)?;
-        self.gate.clone().try_read_owned().map_err(|_| UNAVAILABLE)
+        Ok(guard)
     }
 
     pub fn negotiate(&self) -> Result<OwnedRwLockWriteGuard<()>, Refusal> {
+        self.container.current_files().map_err(|_| UNAVAILABLE)?;
+        let guard = self.gate.clone().try_write_owned().map_err(|_| CONFLICT)?;
         if self.recovery_pending.load(Ordering::Acquire) {
             return Err(CONFLICT);
         }
-        self.container.current_files().map_err(|_| UNAVAILABLE)?;
-        self.gate.clone().try_write_owned().map_err(|_| CONFLICT)
+        Ok(guard)
     }
 
     pub async fn consent(
