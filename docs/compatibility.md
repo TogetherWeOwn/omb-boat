@@ -180,10 +180,12 @@ explicit lending checks still use their dedicated path. Ordinary reads
 send a single stock credential and preserve Home's session response.
 No lending session view or discovery lookup is needed.
 
-If an exact-origin owner login presents one well-formed stock cookie
-without a current local grant, the edge defers with `503 unconfirmed`
-without looking up Home or its power. Missing or ambiguous credentials
-and known cross-origin cookies retain their denial. An admitted
+For a valid owner login on the exact origin, the edge defers a marked
+poll with `503 unconfirmed` if its stock cookie is absent after logout
+or a single well-formed stock cookie has no current local grant.
+Neither case looks up Home or its power. Malformed or duplicate stock
+cookies, known cross-origin cookies and callers with no valid grant or
+owner login retain their denial. An admitted
 renderer cookie read that loses its grant or gets a stock 401/403 also
 receives `503 unconfirmed` with no Home data. The owner profile's
 marked desktop session and discovery reads defer when their desktop
@@ -251,9 +253,11 @@ The stock refusal sequence also reproduced one resume on
 owner cookie with a stock session missing from the edge registry. The
 follow-up regressions observe zero resumes through repeated polls after
 an upgrade or simulated rollback. They also cover expiration,
-eviction, revocation during a read and upstream auth refusals. An
-explicit foreground reload still resumes Home once and restores
-quiet access after stock verification.
+eviction, revocation during a read and upstream auth refusals. A second
+tab after logout reproduced one resume on `f2cff35` when only the
+edge owner cookie remained. The regression exercises both origins and
+the renderer's refusal follow-up. An explicit foreground reload still
+resumes Home once and restores quiet access after stock verification.
 
 ## Dependencies and limits
 

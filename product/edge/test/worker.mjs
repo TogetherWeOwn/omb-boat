@@ -2248,6 +2248,72 @@ for (const rollback of [false,true]) test(
   assert.deepEqual(await stockRefusalPoll(lab,cookie),[200,null])
 })
 
+test("logout leaves a second tab quiet with just its valid edge login",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const browser=await browserPolls(lab)
+  lab.onHome=(req,url)=>url.pathname==="/api/auth/logout" && req.method==="POST"
+    ? Response.json({ok:true},{headers:{"set-cookie":lab.session.split("=")[0]+"=; Max-Age=0; Path=/"}}) : undefined
+  const logout=await lab.mobile("/api/auth/logout",{method:"POST",
+    headers:{origin:bookmark,cookie:browser.headers.cookie}})
+  assert.equal(logout.status,200)
+  assert.match(logout.headers.get("set-cookie"),/Max-Age=0/)
+  await logout.text()
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  const asleep=await lab.status()
+  assert.equal(asleep.stopRequests,1)
+  await lab.restart()
+  const before=lab.calls.length
+  // The actual browser drops the Home cookie for *all* tabs on logout.
+  // An auth refusal here would trigger an unmarked stock session read.
+  const owner=lab.owner.cookie
+  const replies=[]
+  for (const [path,cookie] of [["/api/inbox",owner],[sessionPath,owner+"; unrelated=hidden"],["/api/inbox/count",owner]]) {
+    replies.push(await stockRefusalPoll(lab,cookie,path))
+  }
+  assert.equal((await lab.status()).resumeRequests,0)
+  assert.equal((await lab.status()).visits,asleep.visits)
+  assert.equal(lab.calls.length,before)
+  assert.deepEqual(replies,Array(3).fill([503,"unconfirmed"]))
+  const visit=()=>lab.mobile("/",{headers:{cookie:owner},redirect:"manual"})
+  const waking=await visit()
+  assert.equal(waking.status,503)
+  await waking.text()
+  assert.equal((await lab.status()).resumeRequests,1)
+  lab.machine.state="idle"
+  const root=await visit()
+  assert.equal(root.status,303)
+  assert.ok(root.headers.get("set-cookie").includes(lab.session))
+  await root.text()
+  assert.deepEqual(await stockRefusalPoll(lab,owner+"; "+lab.session),[200,null])
+})
+
+test("missing Home cookies defer only for verified edge owners on the matching origin",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const primary=await lab.login()
+  const before=lab.calls.length
+  for (const [site,owner] of [[bookmark,lab.owner.cookie],[origin,primary.cookie]]) {
+    const read=cookie=>lab.send("/api/inbox",{headers:{cookie,"x-omb-background":"1"}},site)
+    for (const extra of ["","; unrelated=abc"]) {
+      const response=await read(owner+extra)
+      assert.equal(response.status,503)
+      assert.equal(response.headers.get("x-omb-cloud-power"),"unconfirmed")
+      assert.equal(response.headers.has("set-cookie"),false)
+      assert.equal(response.headers.has("location"),false)
+      assert.equal((await response.json()).action,"reload_home")
+    }
+    for (const cookie of ["unrelated=other",owner+"x",owner+"; "+owner,
+      site===bookmark ? primary.cookie : lab.owner.cookie,
+      owner+"; omb_session_bad=",owner+"; omb_session_bad",owner+"; "+lab.session+"; "+lab.session]) {
+      const denied=await read(cookie)
+      assert.equal(denied.status,403)
+      assert.equal(denied.headers.has("x-omb-cloud-power"),false)
+      await denied.text()
+    }
+  }
+  assert.equal(lab.calls.length,before)
+})
+
 test("stock browser polls leave Home's activity and edge storage alone",async t=>{
   const lab=await phoneFixture(t,{ownerProfile:true})
   const renderer=await browserPolls(lab)
@@ -2352,7 +2418,7 @@ test("only current origin-bound browser, desktop and phone grants enter quiet re
   const operator=await lab.login()
   const before=lab.calls.length
   const bad=[
-    [bookmark,{cookie:lab.owner.cookie}], [bookmark,{cookie:lab.session}],
+    [bookmark,{cookie:lab.session}],
     [bookmark,{cookie:browser.cookie+"; "+desktopCookie}], [bookmark,{cookie:browser.cookie+"x"}],
     [bookmark,{cookie:browser.cookie.replace("8799_","bad_")}],
     [bookmark,{cookie:operator.cookie+"; "+lab.session}],

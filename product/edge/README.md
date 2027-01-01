@@ -165,13 +165,17 @@ can answer `503` with `x-omb-cloud-power: unconfirmed`. The unmarked
 session check on user activity can still wake Home.
 
 The owner browser needs its bookmark sign-in and the exact stock
-session verified on a foreground Home load. A poll with a valid
-origin-bound owner login and a single stock cookie that the edge can no
-longer verify receives `503 unconfirmed`. This avoids the stock app's
-unmarked session check after an authentication refusal. Reload Home in
-the foreground to register an already-open tab after an upgrade,
-rollback or browser grant expiry or eviction. A
-paired desktop or a phone sending the marker uses its existing
+session verified on a foreground Home load. Signing out of Home in
+one tab removes the Home cookie in other tabs too. If a valid owner
+login remains, a marked poll with no Home cookie or one well-formed
+cookie that the edge can no longer verify receives `503 unconfirmed`.
+This avoids the stock app's unmarked session check after an
+authentication refusal. The poll cannot sign the user back in or
+return Home data. Open Home in the foreground to sign in again or
+register an already-open tab after an upgrade, rollback or browser
+grant expiry or eviction.
+
+A paired desktop or a phone sending the marker uses its existing
 registered cookie or bearer on the custom origin. The edge keeps
 bounded, origin-bound browser fingerprints through their verified
 expiry and checks them again before returning poll results. Home still

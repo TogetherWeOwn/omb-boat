@@ -16,13 +16,17 @@ pub fn bearer(header: &str) -> Option<&str> {
     crate::auth::key_shape(token).then_some(token)
 }
 
+pub(crate) fn session_cookies(cookies: &str) -> impl Iterator<Item = &str> {
+    cookies
+        .split(';')
+        .map(str::trim)
+        .filter(|v| v.starts_with("omb_session_"))
+}
+
 /// Only one stock cookie may select a desktop grant. The full name and
 /// value are bound together. Unrelated cookies are never sent on this route.
 pub fn desktop_cookie(cookies: &str) -> Option<&str> {
-    let mut found = cookies
-        .split(';')
-        .map(str::trim)
-        .filter(|v| v.starts_with("omb_session_"));
+    let mut found = session_cookies(cookies);
     let pair = found.next()?;
     let (name, token) = pair.split_once('=')?;
     (found.next().is_none()

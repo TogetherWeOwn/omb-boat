@@ -99,20 +99,25 @@ pub fn quiet_credential(
     Ok(allowed.then(|| cookie.to_owned()))
 }
 
-/// A valid edge owner with an old stock cookie can safely defer. This
-/// result carries no Home authority and requires no upstream lookup.
+/// A valid edge owner with an old or deleted Home cookie can safely defer.
+/// This result carries no Home authority and requires no upstream lookup.
 #[wasm_bindgen]
 pub fn quiet_owner_can_defer(io: &Io, site: &str, cookies: &str) -> Result<bool> {
-    let Some(cookie) = phone::desktop_cookie(cookies) else {
-        return Ok(false);
-    };
-    if !omb_home::SessionCookie::valid_request_cookie(cookie)
-        || !auth::authorize(&io.setting("OWNER_KEY"), site, cookies, io.now() / 1000.)
-    {
+    if !auth::authorize(&io.setting("OWNER_KEY"), site, cookies, io.now() / 1000.) {
         return Ok(false);
     }
     let primary = io.setting("PUBLIC_ORIGIN");
     let bookmark = io.setting("BOOKMARK_ORIGIN");
+    let Some(cookie) = phone::desktop_cookie(cookies) else {
+        // Logout clears the stock cookie in other open tabs too. An auth
+        // refusal would make the renderer check its session as a visit.
+        // Keep malformed or duplicate session cookies on the denial path.
+        return Ok((site == primary || site == bookmark)
+            && phone::session_cookies(cookies).next().is_none());
+    };
+    if !omb_home::SessionCookie::valid_request_cookie(cookie) {
+        return Ok(false);
+    }
     if site == primary {
         Ok(!phone::browser_grant(io, &bookmark, cookie)?
             && phone::desktop_session(io, cookie, false)?.is_none())
