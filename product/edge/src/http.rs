@@ -159,7 +159,7 @@ impl Request {
     }
 
     fn route(&self, primary: bool, owner: &str, export: &str, now: f64) -> Route {
-        if self.token {
+        if self.token || (!self.page_codes.is_empty() && self.method != "GET") {
             return Route::Deny;
         }
         let page_read = matches!(self.method.as_str(), "GET" | "HEAD") && !self.upgrade;
