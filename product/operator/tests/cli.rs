@@ -2967,3 +2967,338 @@ fn missing_writer_requires_explicit_matching_permanent_loss_evidence() {
         "last-accepted-write"
     );
 }
+
+fn summary(output: Output, success: bool) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(if success { 0 } else { 1 }),
+        "{output:?}"
+    );
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    for marker in [
+        "private-",
+        "https:",
+        "boat_live",
+        "synthetic",
+        "pauseId",
+        "exportKey",
+        "vault.key",
+    ] {
+        assert!(!text.contains(marker));
+    }
+    let report: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["v"], 1);
+    assert_eq!(report["ok"], success);
+    report
+}
+
+#[test]
+fn check_monitors_awake_and_asleep_without_wake_or_writes() {
+    let lab = signed_home();
+    let before = lab.settings();
+    let calls = lab.root.path().join("calls");
+    fs::write(&calls, "").unwrap();
+    let awake = summary(lab.cli(&["check"]), true);
+    assert_eq!(awake["home"]["diskFreePercent"], 60.0);
+    assert_eq!(awake["home"]["isolation"]["box"], "bwrap");
+    assert_eq!(awake["worker"]["machineMatches"], true);
+    assert_eq!(awake["worker"]["lastHomeWake"]["receivedAt"], 456);
+    assert_eq!(awake["worker"]["resumeRequests"], 3);
+    assert_eq!(awake["key"]["status"], "ok");
+    for state in ["stopped", "archived"] {
+        lab.provider_change(|p| {
+            mark_stopped(&mut p["machines"][0]);
+            p["machines"][0]["state"] = json!(state);
+        });
+        fs::write(&calls, "").unwrap();
+        let asleep = summary(lab.cli(&["check"]), true);
+        assert_eq!(asleep["home"], json!({"status":"asleep"}));
+        assert!(
+            fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .all(|c| matches!(
+                    c,
+                    "boat:list"
+                        | "boat:network"
+                        | "boat:api-key"
+                        | "key:list"
+                        | "https:/_omb/status"
+                ))
+        );
+    }
+    lab.provider_change(|p| p["machines"][0]["inboundAllow"] = json!(["0.0.0.0/0"]));
+    assert_eq!(
+        summary(lab.cli(&["check"]), false)["errors"],
+        json!(["boat_network"])
+    );
+    assert_eq!(lab.settings(), before);
+}
+
+#[test]
+fn check_warns_on_scoped_key_expiry_and_rejects_mismatches() {
+    let lab = signed_home();
+    lab.provider_change(|p| {
+        mark_stopped(&mut p["machines"][0]);
+        let key = &mut p["keys"][0]["metadata"];
+        let expires = time::OffsetDateTime::now_utc() + time::Duration::hours(35);
+        let date = format!(
+            "{:04}-{:02}-{:02}T{:02}:00:00Z",
+            expires.year(),
+            expires.month() as u8,
+            expires.day(),
+            expires.hour()
+        );
+        key["expiresAt"] = json!(date);
+        key["scope"]["expiresAt"] = json!(date);
+    });
+    let warning = summary(lab.cli(&["check"]), false);
+    assert_eq!(warning["warnings"], json!(["expiring_soon"]));
+    assert_eq!(warning["key"]["daysRemaining"], 2);
+    summary(lab.cli(&["check", "--warn-key-days", "1"]), true);
+    lab.provider_change(|p| p["keys"][0]["metadata"]["expired"] = json!(true));
+    assert_eq!(
+        summary(lab.cli(&["check"]), false)["key"]["status"],
+        "expired"
+    );
+    lab.provider_change(|p| {
+        p["keys"][0]["metadata"]["scope"]["actions"] = json!([]);
+        p["statusBoatMachineId"] = json!("https://private-marker");
+    });
+    assert_eq!(
+        summary(lab.cli(&["check"]), false)["errors"],
+        json!(["worker_mismatch", "key_unavailable"])
+    );
+}
+
+#[test]
+fn check_audits_remote_chain_in_isolation_and_never_promotes_a_pin() {
+    let lab = signed_home();
+    lab.provider_change(|p| mark_stopped(&mut p["machines"][0]));
+    let pin = lab.snapshot(1, None, "one");
+    lab.ok(&["export", "--vault", lab.vault()]);
+    let audit = || lab.cli(&["check", "--verify-backup", "--vault", lab.vault()]);
+    let verified = summary(audit(), true);
+    assert_eq!(verified["backup"]["localPin"], "current");
+    lab.snapshot(2, Some(&pin), "two");
+    assert_eq!(summary(audit(), false)["backup"]["localPin"], "behind");
+    fs::write(lab.root.path().join("worker-1"), "corrupt").unwrap();
+    assert_eq!(summary(audit(), false)["backup"]["status"], "failed");
+    assert_eq!(read_json(&lab.operator.join("head.json")), pin);
+    assert!(!lab.operator.join("archives/2.ombv").exists());
+    assert!(!lab.operator.join("pins/2.json").exists());
+    assert_eq!(lab.count("https:/api/cloud/health"), 0);
+}
+
+const UPGRADE: &str = "ghcr.io/milind-soni/openmausbot-cloud-home:next";
+
+fn upgrade_lab() -> Lab {
+    let lab = signed_home();
+    lab.snapshot(1, None, "initial");
+    lab.provider_change(|p| p["reportCurrentPauseId"] = json!(true));
+    let path = lab.root.path().join("bx_sample1/omb/runtime.json");
+    let mut config = read_json(&path);
+    config["filesMount"] = json!(true);
+    private_json(&path, &config);
+    fs::write(lab.root.path().join("calls"), "").unwrap();
+    lab
+}
+
+impl Lab {
+    fn upgrade(&self, success: bool) -> Value {
+        summary(
+            self.cli(&[
+                "upgrade-image",
+                "--image",
+                UPGRADE,
+                "--vault",
+                self.vault(),
+                "--confirm-upgrade",
+            ]),
+            success,
+        )
+    }
+}
+
+#[test]
+fn upgrade_requires_stock_reference_and_confirmation_before_any_io() {
+    let lab = Lab::new();
+    let dry = |image| lab.cli(&["upgrade-image", "--image", image, "--vault", lab.vault()]);
+    let before = fs::read(lab.root.path().join("calls")).unwrap();
+    for invalid in [
+        "",
+        "--help",
+        "x;echo",
+        "x\n",
+        "private-marker",
+        "ghcr.io/milind-soni/openmausbot-cloud-home:tag$(whoami)",
+        "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:abc",
+    ] {
+        assert_eq!(summary(dry(invalid), false)["stage"], "validate");
+    }
+    assert_eq!(summary(dry(UPGRADE), true)["dryRun"], true);
+    assert_eq!(fs::read(lab.root.path().join("calls")).unwrap(), before);
+}
+
+#[test]
+fn upgrade_pulls_before_pause_preserves_mounts_and_reconciles_lost_activation() {
+    let lab = upgrade_lab();
+    let root = lab.root.path().join("bx_sample1/omb");
+    let path = root.join("runtime.json");
+    let mut expected = read_json(&path);
+    lab.provider_change(|p| p["lostActivationReply"] = json!(true));
+    let report = lab.upgrade(true);
+    assert_eq!(report["stage"], "complete");
+    assert_eq!(report["paused"], false);
+    assert_eq!(report["backupGeneration"], 2);
+    assert_eq!(lab.settings()["maintenance"]["state"], "resumed");
+    assert_eq!(read_json(&root.join("runtime.json.pre-upgrade")), expected);
+    expected["image"] = json!(format!(
+        "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:{}",
+        "a".repeat(64)
+    ));
+    assert_eq!(read_json(&path), expected);
+    assert_eq!(lab.settings()["machine"]["image"], expected["image"]);
+    assert_eq!(read_json(&lab.operator.join("head.json"))["generation"], 1);
+    let backup = fs::read_dir(lab.operator.join("pre-upgrade"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(read_json(&backup.join("2.ombv"))["marker"], "fresh");
+    assert_eq!(read_json(&backup.join("receipt.json"))["generation"], 2);
+    assert!(!lab.operator.join("archives/2.ombv").exists());
+    let calls = fs::read_to_string(lab.root.path().join("calls")).unwrap();
+    let mut lines = calls.lines();
+    for event in [
+        "image:pull",
+        "https:/_omb/pause",
+        "vault:verify",
+        "https:/api/cloud/power/sleep",
+        "https:/_omb/prepare",
+        "https:/_omb/archive",
+        "https:/_omb/thaw",
+        "vault:verify",
+        "image:switch",
+        "runtime:start:bx_sample1",
+        "https:/api/health",
+        "files:checked",
+        "https:/api/cloud/box",
+        "worker:activated",
+    ] {
+        assert!(lines.any(|call| call == event), "missing {event}: {calls}");
+    }
+    assert_eq!(lab.upgrade(true)["stage"], "already_current");
+    assert_eq!(lab.count("image:switch"), 1);
+    assert_eq!(lab.count("https:/_omb/pause"), 1);
+}
+
+#[test]
+fn upgrade_rolls_back_start_health_isolation_files_and_lost_switch_failures() {
+    for fault in [
+        "failNewStart",
+        "failNewHealth",
+        "failNewIsolation",
+        "failNewFiles",
+        "lostSwitchReply",
+    ] {
+        let lab = upgrade_lab();
+        let config = lab.root.path().join("bx_sample1/omb/runtime.json");
+        let before = fs::read(&config).unwrap();
+        lab.provider_change(|p| p[fault] = json!(true));
+        let report = lab.upgrade(false);
+        assert_eq!(report["rollback"], "verified", "{fault}: {report}");
+        assert_eq!(report["paused"], false);
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert_eq!(
+            lab.settings()["machine"]["image"],
+            omb_home::CLOUD_HOME_IMAGE
+        );
+        assert_eq!(lab.count("image:rollback"), 1);
+        assert_eq!(lab.count("worker:activated"), 1);
+    }
+}
+
+#[test]
+fn upgrade_stays_paused_on_unverified_backup_or_rollback_and_refuses_a_second_switch() {
+    for fault in ["badCapture", "failRollback", "dropActivationRequest"] {
+        let lab = upgrade_lab();
+        lab.provider_change(|p| {
+            p[fault] = json!(true);
+            p["failNewIsolation"] = json!(fault == "failRollback");
+        });
+        let result = lab.upgrade(false);
+        assert_eq!(result["paused"], true, "{result}");
+        assert_eq!(result["pauseMatches"], true);
+        assert_eq!(
+            result["rollback"],
+            if fault == "failRollback" {
+                "unconfirmed"
+            } else {
+                "not_attempted"
+            }
+        );
+        assert_eq!(lab.count("https:/_omb/thaw"), 1);
+        lab.upgrade(false);
+        assert_eq!(
+            lab.count("image:switch"),
+            usize::from(fault != "badCapture")
+        );
+        assert_eq!(lab.count("https:/_omb/pause"), 1);
+        assert_eq!(lab.count("worker:activated"), 0);
+    }
+}
+
+#[test]
+fn upgrade_refuses_an_unconfirmed_pull_or_changed_machine_before_pausing() {
+    let lab = upgrade_lab();
+    for fault in ["failPull", "digest", "stopDuringPull"] {
+        lab.provider_change(|p| {
+            p["failPull"] = json!(fault == "failPull");
+            if fault == "digest" {
+                p["digest"] = json!("https://private-marker");
+            } else {
+                p.as_object_mut().unwrap().remove("digest");
+            }
+            p["stopDuringPull"] = json!(fault == "stopDuringPull");
+        });
+        assert_eq!(lab.upgrade(false)["stage"], "pull");
+    }
+    assert_eq!(lab.count("https:/_omb/pause"), 0);
+    assert_eq!(lab.count("image:switch"), 0);
+    assert_eq!(lab.count("boat:resume"), 0);
+}
+
+#[test]
+fn check_fails_closed_before_home_reads_and_when_verification_inputs_are_missing() {
+    let lab = signed_home();
+    lab.provider_change(|p| p["paused"] = json!(true));
+    assert_eq!(
+        summary(lab.cli(&["check"]), false)["warnings"],
+        json!(["worker_paused"])
+    );
+    lab.provider_change(|p| {
+        p["paused"] = json!(false);
+        p["statusBoatMachineId"] = json!("bx_wrong");
+    });
+    let args = ["check", "--verify-backup", "--vault", lab.vault()];
+    assert_eq!(
+        summary(lab.cli(&args), false)["worker"]["machineMatches"],
+        false
+    );
+    assert_eq!(lab.count("https:/api/cloud/health"), 0);
+    assert_eq!(lab.count("https:/_omb/export/head"), 0);
+    lab.provider_change(|p| {
+        p.as_object_mut().unwrap().remove("statusBoatMachineId");
+        mark_stopped(&mut p["machines"][0]);
+    });
+    lab.snapshot(1, None, "initial");
+    assert_eq!(summary(lab.cli(&args), false)["backup"]["status"], "failed");
+    assert!(!lab.operator.join("head.json").exists());
+    fs::remove_file(lab.operator.join("operator.lock")).unwrap();
+    summary(lab.cli(&["check"]), false);
+    assert!(!lab.operator.join("operator.lock").exists());
+}

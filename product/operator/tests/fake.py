@@ -17,6 +17,9 @@ from urllib.parse import urlparse
 
 ROOT = Path(os.environ["OMB_OPERATOR_FIXTURE"])
 STATE = ROOT / "provider.json"
+STOCK = "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:"
+OLD_IMAGE = STOCK + "34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767"
+NEW_IMAGE = STOCK + "a" * 64
 
 
 def load():
@@ -121,6 +124,11 @@ def sudo_exec(machine, params, state):
                 with destination.open("ab") as profile:
                     profile.write(b"changed after copying")
             destination.chmod(int(args[1], 8))
+    elif command == "/usr/local/libexec/omb-files-check":
+        assert not args
+        log("files:checked")
+        if state.get("failNewFiles") and state.get("newImage"):
+            die()
     elif command == "/usr/sbin/visudo":
         assert args == ["-cf", "/etc/mausbot/.omb-sandbox-stage/omb-sandbox-sudoers"]
         rule = remote(args[1]).read_text()
@@ -219,7 +227,59 @@ def run_exec(machine, timeout, command, params, state):
                 print(f"{path}: OK")
     elif command == "sudo":
         sudo_exec(machine, params, state)
+    elif command == "docker":
+        assert params[:4] == ["--config", "/home/user/omb/runtime-state/docker-cli",
+                              "--host", "unix:///var/run/docker.sock"]
+        args = params[4:]
+        if args[:2] == ["pull", "--quiet"]:
+            assert not state.get("paused") and (ROOT / machine / "healthy").exists()
+            log("image:pull")
+            if state.get("failPull"):
+                die()
+            if state.get("stopDuringPull"):
+                state["machines"][0]["state"] = "stopped"
+                save(state)
+        elif args[:3] == ["image", "inspect", "--format"]:
+            if args[3] == "{{index .RepoDigests 0}}":
+                print(state.get("digest", NEW_IMAGE))
+            else:
+                assert args[3] == "{{.Id}}" and args[4] in (OLD_IMAGE,NEW_IMAGE)
+                print("sha256:" + "c"*64)
+        else:
+            assert args[:3] == ["container", "inspect", "--format"]
+            assert args[-1] == "omb-boat-runtime-home"
+            assert (ROOT / machine / "healthy").exists()
+            print((NEW_IMAGE if state.get("newImage") else OLD_IMAGE) + " true false")
     elif command.endswith("/omb-runtime"):
+        path = remote("/home/user/omb/runtime.json")
+        config = json.loads(path.read_text())
+        if params == ["image-info"]:
+            reply({"image":config.get("image", OLD_IMAGE), "sandbox":config.get("sandbox",False),
+                   "filesMount":config.get("filesMount",False)})
+            return
+        if params[0] in ("switch-image","rollback-image"):
+            assert params[1:] == [OLD_IMAGE,NEW_IMAGE]
+            assert state["paused"] and not state.get("lease")
+            saved = path.with_suffix(".json.pre-upgrade")
+            if params[0] == "switch-image":
+                log("image:switch")
+                shutil.copyfile(path,saved)
+                config["image"] = NEW_IMAGE
+                path.write_text(json.dumps(config))
+                state["newImage"] = True
+            else:
+                log("image:rollback")
+                if state.get("failRollback"):
+                    die()
+                shutil.copyfile(saved,path)
+                state["newImage"] = False
+            (ROOT / machine / "healthy").unlink(missing_ok=True)
+            save(state)
+            if state.get("lostSwitchReply") and state["newImage"]:
+                die()
+            return
+        if state.get("newImage") and state.get("failNewStart"):
+            die()
         assert timeout == "420"
         assert params == ["start"]
         assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
@@ -469,9 +529,13 @@ def boat():
 
 def signed_report(url, headers, config, state):
     kind = url.path.removeprefix("/api/cloud/")
-    assert kind in ("health", "box", "diagnose")
-    assert "request" not in config and "data-binary" not in config
-    assert int(config["max-time"]) == (20 if kind == "diagnose" else 10)
+    assert kind in ("health", "box", "diagnose","power/sleep")
+    if kind == "power/sleep":
+        assert state["paused"] and config["request"] == '"POST"'
+        assert json.loads(config["data-binary"]) == "{}"
+    else:
+        assert "request" not in config and "data-binary" not in config
+        assert int(config["max-time"]) == (20 if kind == "diagnose" else 10)
     assert int(config["max-filesize"]) == 128 * 1024
     assert "--proto" in sys.argv and "=https" in sys.argv
     assert "SSLKEYLOGFILE" not in os.environ
@@ -491,8 +555,9 @@ def signed_report(url, headers, config, state):
     def base64url(value):
         return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
 
-    digest = base64url(hashlib.sha256(b"").digest())
-    canonical = f"v1\n{timestamp}\n{nonce}\nGET\n{url.path}\n{digest}".encode()
+    method, body = ("POST", b"{}") if kind == "power/sleep" else ("GET", b"")
+    digest = base64url(hashlib.sha256(body).digest())
+    canonical = f"v1\n{timestamp}\n{nonce}\n{method}\n{url.path}\n{digest}".encode()
     signature = base64url(hmac.digest(secret.encode(), canonical, "sha256"))
     assert headers["x-omb-cloud-signature"] == f"v1={signature}"
     nonce_file = ROOT / "report-nonces"
@@ -501,7 +566,14 @@ def signed_report(url, headers, config, state):
     with nonce_file.open("a") as out:
         print(nonce, file=out)
 
+    if kind == "power/sleep":
+        reply({"ok": True, "nextDueAt": None})
+        return 200
     response = state["signedReports"][kind]
+    if state.get("newImage") and state.get("failNewHealth") and kind == "health":
+        return 503
+    if state.get("newImage") and state.get("failNewIsolation") and kind == "box":
+        response["body"]["hardening"]["seccomp"] = "off"
     if response.get("wait"):
         log("signed:waiting:" + kind)
         deadline = time.monotonic() + 5
@@ -555,6 +627,30 @@ def curl():
             reply({"ok": False})
         else:
             reply({"app": "openmausbot"})
+    elif url.hostname.endswith("-8787.on.boat.dev"):
+        assert state["paused"]
+        machine = state["workerMachine"]
+        assert headers["Cookie"] == "_port_auth=synthetic-cookie:gen17"
+        assert headers["Authorization"] == "Bearer " + sandbox_path(machine,"/home/user/omb/runtime.token").read_text()
+        if url.path == "/_omb/prepare":
+            request = json.loads(json.loads(dict(config)["data-binary"]))
+            assert request["generation"] == state["head"]["generation"] + 1
+            assert request["parentSha256"] == state["head"]["sha256"]
+            state["lease"] = request["lease"]
+            save(state)
+            payload = json.dumps({"generation": request["generation"], "parent": request["parentSha256"],
+                                  "marker": "fresh"}).encode()
+            (ROOT / "candidate").write_bytes(payload)
+            reply({**request,"bytes":len(payload),"sha256":hashlib.sha256(payload).hexdigest()})
+        elif url.path == "/_omb/archive":
+            assert headers["X-Omb-Lease"] == state["lease"]
+            sys.stdout.buffer.write(b"bad" if state.get("badCapture") else (ROOT / "candidate").read_bytes())
+        elif url.path == "/_omb/thaw":
+            assert json.loads(json.loads(dict(config)["data-binary"]))["lease"] == state.pop("lease")
+            save(state)
+            reply({"ok":True})
+        else:
+            die()
     elif url.hostname == "boat.dev":
         assert headers["X-Boat-Org"] == "personal"
         machine = url.path.rsplit("/", 1)[-1]
@@ -601,6 +697,9 @@ def curl():
                 receipt = None
             result = {
                 "paused": paused,
+                "resumeRequests": 3, "resumeAccepted": 2, "stopRequests": 1,
+                "lastHomeWake": {"wokeAt": 123, "receivedAt": 456, "private": "private-marker"},
+                "lastExternalWake": 789,
                 "generation": state.get("statusGeneration", state.get("head", {}).get("generation", 0)),
             }
             if not state.get("omitStatusReceipt"):

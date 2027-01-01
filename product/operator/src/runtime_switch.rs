@@ -19,13 +19,24 @@ pub struct RuntimeSwitch {
     runtime_sha256: String,
 }
 
-fn executable_digest(path: &Path) -> Result<String> {
+pub(crate) fn executable_digest(path: &Path) -> Result<String> {
     let (bytes, sha256) = private::digest(File::open(path)?)?;
     ensure!(bytes != 0, "trusted executable is empty");
     Ok(sha256)
 }
 
 impl Operator {
+    pub(crate) fn require_live_binaries(&self, id: &str, binaries: &Binaries) -> Result<()> {
+        let manifest = binaries.manifest();
+        let expected = format!(
+            "{manifest}{:x}  {BINARIES_MANIFEST}\n",
+            Sha256::digest(manifest.as_bytes())
+        );
+        self.boat
+            .require_binary_digests(id, &[RUNTIME, VAULT, BINARIES_MANIFEST], &expected)?;
+        Ok(())
+    }
+
     pub fn confirm_runtime(&mut self, previous: &Path, runtime: &Path, vault: &Path) -> Result<()> {
         let machine = self.machine();
         ensure!(
@@ -98,13 +109,7 @@ impl Operator {
             runtime_sha256: receipt.runtime_sha256.clone(),
             vault_sha256,
         };
-        let manifest = binaries.manifest();
-        let expected = format!(
-            "{manifest}{:x}  {BINARIES_MANIFEST}\n",
-            Sha256::digest(manifest.as_bytes())
-        );
-        self.boat
-            .require_binary_digests(id, &[RUNTIME, VAULT, BINARIES_MANIFEST], &expected)?;
+        self.require_live_binaries(id, &binaries)?;
         edge.require_paused_head(id, pause_id, &receipt.pin)?;
 
         if replay {

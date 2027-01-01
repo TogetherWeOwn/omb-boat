@@ -1,11 +1,13 @@
 mod backup;
 mod boat;
+mod check;
 mod health_check;
 mod http;
 mod private;
 mod renewal;
 mod runtime_switch;
 mod sandbox;
+mod upgrade;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -97,6 +99,24 @@ enum Action {
         /// Include stock Home's bounded diagnostic scan.
         #[arg(long)]
         diagnose: bool,
+    },
+    /// Monitor the Worker, Boat and awake Home without waking or changing anything.
+    Check {
+        #[arg(long, requires = "vault")]
+        verify_backup: bool,
+        #[arg(long, requires = "verify_backup")]
+        vault: Option<PathBuf>,
+        #[arg(long, default_value_t = 7)]
+        warn_key_days: u64,
+    },
+    /// Plan or perform a backed-up stock Home image change on the active Boat.
+    UpgradeImage {
+        #[arg(long, allow_hyphen_values = true)]
+        image: String,
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        confirm_upgrade: bool,
     },
     /// Save a scoped Boat key and the Worker bindings to a private file.
     Bindings {
@@ -329,6 +349,8 @@ struct Machine {
     binaries: Option<Binaries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_switch: Option<RuntimeSwitch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
     restore: Option<Pin>,
     restore_parent: Option<TreeIdentity>,
     restored_tree: Option<TreeIdentity>,
@@ -356,6 +378,7 @@ impl Machine {
             host: None,
             binaries: None,
             runtime_switch: None,
+            image: None,
             restore,
             restore_parent: None,
             restored_tree: None,
@@ -950,6 +973,12 @@ impl Operator {
         if matches!(self.machine().worker_key, WorkerKey::Unissued) {
             self.boat.start_runtime(&sandbox.id, RUNTIME)?;
         }
+        self.await_health()?;
+        self.state.machine.phase = Phase::Ready;
+        self.save()
+    }
+
+    fn await_health(&self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
@@ -969,8 +998,7 @@ impl Operator {
             }
             std::thread::sleep(Duration::from_secs(1));
         }
-        self.state.machine.phase = Phase::Ready;
-        self.save()
+        Ok(())
     }
 
     fn health(&self, timeout_seconds: u32) -> Result<()> {
@@ -1458,12 +1486,49 @@ fn key_name(incarnation: &str) -> String {
 }
 
 fn main() -> std::process::ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    if let Action::Check {
+        vault,
+        warn_key_days,
+        ..
+    } = cli.action
+    {
+        return summary(check::run(
+            cli.state_dir,
+            cli.boat,
+            vault.as_deref(),
+            warn_key_days,
+        ));
+    }
+    if let Action::UpgradeImage {
+        image,
+        vault,
+        confirm_upgrade,
+    } = cli.action
+    {
+        return summary(upgrade::run(
+            cli.state_dir,
+            cli.boat,
+            &image,
+            &vault,
+            confirm_upgrade,
+        ));
+    }
+    match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("omb-operator: {error:#}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+fn summary(report: Value) -> std::process::ExitCode {
+    println!("{report}");
+    if report["ok"] == true {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
     }
 }
 
@@ -1583,7 +1648,9 @@ fn run(cli: Cli) -> Result<()> {
             operator.start()?;
             "Private Home readiness verified."
         }
-        Action::Health { .. } => unreachable!(),
+        Action::Health { .. } | Action::Check { .. } | Action::UpgradeImage { .. } => {
+            unreachable!()
+        }
         Action::Bindings {
             approved_private_deployment,
             key_file,

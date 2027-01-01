@@ -112,6 +112,47 @@ Allow the Worker to manage normal wake, stop, and alarms once its key has
 been issued.
 [Stock health response](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L12412-L12415)
 
+## Monitor without waking Home
+
+Run these commands from the same private control host and Boat owner account
+used for installation.
+
+```sh
+op check
+op check --warn-key-days 14
+op check --verify-backup --vault "$vault_bin"
+```
+
+Each check writes one version-1 JSON object. Exit 0 means `ok: true`.
+Treat exit 1 as an alert and inspect `warnings` and `errors`. A busy or
+unavailable journal also fails the check. The operator uses the existing
+lock and never issues a wake, exec, pause, key change or pin update.
+
+- `worker` includes reachability, `machineMatches`, pause status, backup
+  generation, resume and stop counters, and the last Home and external wake
+  times when available. A pause needs attention.
+- `boat` shows the owner-labeled machine state and whether Boat-only inbound
+  with no allow rules was verified. For a stopped or archived machine,
+  `home.status` is `asleep` and the check skips the private runtime entirely.
+- For an active Home, `home` includes signed health, disk free percentage,
+  clock and isolation. Missing reports or missing bwrap or seccomp fail the check.
+- `key` uses the scoped record matching the journaled key and machine in
+  the personal Boat API key inventory. Positive fractions of a day round
+  up. The default warning is `expiring_soon` at seven days or less.
+  An expired or unverifiable key is an error. Follow the
+  [renewal procedure](#renew-the-worker-key-on-the-same-home).
+- `--verify-backup` requires the recorded Vault executable and an independent
+  pin from `op export`. It downloads the entire Worker chain, including
+  previously pinned generations, to an owner-only temporary directory.
+  Vault decrypts, replays and verifies the tree there. The check removes
+  the temporary copy and leaves the independent store unchanged. Ensure
+  trusted temporary storage has room for the chain and decoded contents.
+  A valid newer head reports `backup.localPin: behind` and warns
+  `pin_behind`. Run a separate export to advance the pin. A changed ancestor,
+  regressed or moving head, or failed verification is an error.
+
+For a scheduled check, see the [user timer](../../docs/operations.md#schedule-a-read-only-check).
+
 ## Check the active Home
 
 After deploying the current Home's private bindings, run `op health` from
@@ -317,6 +358,66 @@ storage has enough room for both the accepted chain and the next export.
 Each download is limited to 1 GiB. Generations already pinned stay available
 for verification. An accepted pin can only protect writes captured by that
 generation.
+
+## Upgrade the stock Home image
+
+Use a reviewed, backwards-compatible stock release on an awake, idle Home.
+The runtime must support pinned image configuration and be running that
+version of the supervisor. On older installations, complete the
+[same-Boat runtime switch](#confirm-a-runtime-switch-on-the-same-boat)
+and reconcile the pause first. Keep other operators and writers idle.
+Check remaining Boat time and independent storage. A committed Worker
+generation is required before planned maintenance.
+
+Set `image_ref` to `ghcr.io/milind-soni/openmausbot-cloud-home` followed
+by `:TAG` or `@sha256:` and 64 lowercase hex digits. Prefer the approved
+digest. A tag selects whatever it resolves to during the confirmed pull.
+
+```sh
+op upgrade-image --image "$image_ref" --vault "$vault_bin"
+op upgrade-image --image "$image_ref" --vault "$vault_bin" --confirm-upgrade
+op check --verify-backup --vault "$vault_bin"
+```
+
+The first command validates the reference and prints a plan with no external
+calls. With confirmation the operator checks the active binding, fences,
+network, key, binaries and Home. It verifies the current export, confirms
+the rollback image is cached, pulls the candidate while Home runs and
+inspects its immutable digest. An already-current image skips the switch.
+
+After pause, the operator exports and verifies the Worker's final pin.
+It requests signed sleep consent, prepares a fresh encrypted generation,
+downloads it off Boat, thaws Home and verifies the chain with Vault.
+The independent copy and its `receipt.json` live under
+`pre-upgrade/<generation>-<uuid>/` in the operator directory. Keep it
+private. Only the Worker's committed head authorizes reactivation. Never
+promote the maintenance copy into Worker pins. Files on R2 require their
+own backup.
+
+The supervisor saves `runtime.json.pre-upgrade`, drains admission and exits.
+The runtime validates the managed container before stopping and removing
+it by ID. It changes only `image` in the private configuration. Startup
+reuses the existing data bind, ports, Files and sandbox settings and runs
+the applicable host checks. The operator checks app readiness, the running
+image, Files when enabled, and signed health and isolation on the same
+boot. Sandboxed Home requires bwrap and seccomp. It records the digest,
+activates with the exact pause and Worker pin, and reconciles the receipt.
+
+A failed switch or failed verification triggers rollback while the original
+pause and target still match. The operator restores the old configuration,
+starts and verifies the prior image, then reactivates the Worker. It exits
+1 even after a verified rollback. Check `stage`, `rollback`, `paused`,
+`machineMatches` and `pauseMatches`. A null pause status is unknown.
+Reverting the image retains the live data tree, including any migrations.
+Choose a release that allows the previous version to read that tree.
+
+If interrupted or unconfirmed, keep traffic out, preserve the journal,
+both configs and backups, and reconcile the actual image, supervisor,
+lease, Worker pause and activation receipt before further changes. A
+failed capture, changed binding or unverified rollback can leave the
+Worker paused. Never refresh a pause to override an ambiguous activation.
+Use the [same-machine reconciliation procedure](../../docs/operations.md#cancel-a-planned-pause-or-roll-back-code)
+only after independently verifying readiness and the exact pin.
 
 ## Confirm a runtime switch on the same Boat
 

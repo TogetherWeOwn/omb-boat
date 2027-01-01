@@ -15,7 +15,7 @@ use crate::{
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+pub(crate) enum Status {
     Ok,
     Partial,
     Offline,
@@ -62,7 +62,7 @@ struct Summary {
 }
 
 #[derive(Serialize)]
-struct Reports {
+pub(crate) struct Reports {
     health: Reading<Health>,
     isolation: Reading<Isolation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,7 +98,7 @@ impl Reports {
 type Inspection<T> = std::result::Result<T, Status>;
 
 pub fn run(dir: PathBuf, boat: Option<PathBuf>, diagnose: bool) -> Result<()> {
-    let reports = inspect(dir, boat, diagnose);
+    let reports = open(dir, boat).and_then(|(operator, _lock)| inspect(&operator, diagnose, None));
     let summary = Summary {
         v: 1,
         status: match &reports {
@@ -111,7 +111,7 @@ pub fn run(dir: PathBuf, boat: Option<PathBuf>, diagnose: bool) -> Result<()> {
         .map_err(|_| anyhow!("could not write health summary"))
 }
 
-fn inspect(dir: PathBuf, boat: Option<PathBuf>, diagnose: bool) -> Inspection<Reports> {
+pub(crate) fn open(dir: PathBuf, boat: Option<PathBuf>) -> Inspection<(Operator, std::fs::File)> {
     let unavailable = |_| Status::Unavailable;
     if !dir.is_absolute() {
         return Err(Status::Unavailable);
@@ -134,7 +134,36 @@ fn inspect(dir: PathBuf, boat: Option<PathBuf>, diagnose: bool) -> Inspection<Re
             .map_err(unavailable)?
             .with_timeout(Duration::from_secs(15)),
     };
-    let target = Target::new(&operator)?;
+    Ok((operator, lock))
+}
+
+impl Reports {
+    pub fn healthy(&self, sandbox: bool) -> bool {
+        matches!(self.status(), Status::Ok)
+            && (!sandbox
+                || self.isolation.report().is_some_and(|report| {
+                    matches!(report.kind, health::BoxKind::Bwrap)
+                        && matches!(report.hardening.seccomp, health::Seccomp::On)
+                }))
+    }
+
+    pub fn monitor(&self) -> serde_json::Value {
+        let disk_free = self
+            .health
+            .report()
+            .and_then(|health| health.disk.as_ref())
+            .filter(|disk| disk.total_bytes > 0)
+            .map(|disk| 100.0 * disk.free_bytes as f64 / disk.total_bytes as f64);
+        serde_json::json!({"status":self.status(), "health":self.health, "diskFreePercent":disk_free, "isolation":self.isolation})
+    }
+}
+
+pub(crate) fn inspect(
+    operator: &Operator,
+    diagnose: bool,
+    paused: Option<&crate::Pin>,
+) -> Inspection<Reports> {
+    let target = Target::new(operator, paused)?;
     target.check_current(true)?;
     let health = target.read(10, Signer::health, health::parse_health)?;
     target.check_current(false)?;
@@ -183,10 +212,11 @@ struct Target<'a> {
     id: &'a str,
     host: &'a Hosting,
     signer: Signer<'a>,
+    paused: Option<&'a crate::Pin>,
 }
 
 impl<'a> Target<'a> {
-    fn new(operator: &'a Operator) -> Inspection<Self> {
+    fn new(operator: &'a Operator, paused: Option<&'a crate::Pin>) -> Inspection<Self> {
         let machine = operator.machine();
         let id = machine.id().map_err(|_| Status::Unavailable)?;
         if matches!(machine.phase, Phase::Fencing | Phase::Fenced)
@@ -195,10 +225,13 @@ impl<'a> Target<'a> {
             return Err(Status::Changed);
         }
         let maintenance = &operator.state.maintenance;
-        if matches!(
-            maintenance,
-            Maintenance::Paused(_) | Maintenance::Requesting
-        ) {
+        if paused.is_some() && maintenance.pause_id().is_err()
+            || paused.is_none()
+                && matches!(
+                    maintenance,
+                    Maintenance::Paused(_) | Maintenance::Requesting
+                )
+        {
             return Err(Status::Paused);
         }
         if machine.resume_pending || machine.transfer.is_some() {
@@ -209,6 +242,7 @@ impl<'a> Target<'a> {
             || machine.activation == Activation::Pending
             || (machine.restore.is_some()
                 && machine.activation != Activation::Confirmed
+                && paused.is_none()
                 && !matches!(maintenance, Maintenance::Resumed(_)))
         {
             return Err(Status::Unavailable);
@@ -228,6 +262,7 @@ impl<'a> Target<'a> {
             operator,
             id,
             host,
+            paused,
             signer: Signer::new(&home.bootstrap).map_err(|_| Status::Unavailable)?,
         })
     }
@@ -254,6 +289,22 @@ impl<'a> Target<'a> {
                 .boat
                 .require_network(self.id)
                 .map_err(|_| Status::Unavailable)?;
+        }
+        if let Some(pin) = self.paused {
+            if !sandbox.running() {
+                return Err(Status::Offline);
+            }
+            let pause = self
+                .operator
+                .state
+                .maintenance
+                .pause_id()
+                .map_err(|_| Status::Changed)?;
+            return self
+                .operator
+                .edge()
+                .require_paused_head(self.id, pause, pin)
+                .map_err(|_| Status::Changed);
         }
         let binding: Binding = self
             .operator
@@ -293,6 +344,8 @@ impl<'a> Target<'a> {
         let mut headers: Vec<_> = request
             .headers()
             .iter()
+            // The HTTPS transport supplies JSON content type for a POST.
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("content-type"))
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
         headers.extend([
@@ -303,7 +356,11 @@ impl<'a> Target<'a> {
             origin: &self.host.origin,
             path: request.target(),
             headers: &headers,
-            body: None,
+            body: if request.method() == "POST" {
+                Some(std::str::from_utf8(request.body()).map_err(|_| Status::Unavailable)?)
+            } else {
+                None
+            },
         };
         Ok(
             match transport.response_bytes(health::MAX_REPORT_BYTES as u64, timeout) {
@@ -316,6 +373,28 @@ impl<'a> Target<'a> {
             },
         )
     }
+}
+
+pub(crate) fn consent(operator: &Operator, pin: &crate::Pin) -> Result<()> {
+    let target = Target::new(operator, Some(pin)).map_err(|_| anyhow!("invalid target"))?;
+    target
+        .check_current(true)
+        .map_err(|_| anyhow!("changed target"))?;
+    let decision = target
+        .read(
+            15,
+            |signer, signing| signer.sleep(None, signing),
+            omb_home::parse_sleep,
+        )
+        .map_err(|_| anyhow!("consent unavailable"))?;
+    anyhow::ensure!(
+        matches!(
+            decision.report(),
+            Some(omb_home::SleepDecision::Consent { .. })
+        ),
+        "Home did not consent"
+    );
+    Ok(())
 }
 
 fn refusal<T>(status: u16, body: &[u8]) -> Reading<T> {
