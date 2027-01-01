@@ -1584,3 +1584,53 @@ async fn sandbox_supervisor_restarts_exited_container_through_host_checks() {
     assert_eq!(app.health().await, StatusCode::OK);
     fixture.assert_start_is_idempotent(&app).await;
 }
+
+#[tokio::test]
+async fn files_and_sandbox_recovery_stays_closed_until_post_start_verification_passes() {
+    let fixture = Fixture::files().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+
+    // Simulate container exit where Docker start succeeds (host mount identity
+    // matches) but the PID-specific post-start files check fails. Admission must
+    // remain closed even though Docker now reports Running=true, and the watchdog
+    // must keep retrying verification until it passes.
+    write(root, "running", "unavailable", 0o600);
+    let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    docker["state"] = json!({"Running": false, "Paused": false, "Pid": 0, "StartedAt": "exited"});
+    write(root, "docker.json", &docker.to_string(), 0o600);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if fixture.trace("docker-actions") == "start\nstart\n" {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let started: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    assert_eq!(started["state"]["Running"], true);
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    sleep(Duration::from_millis(450)).await;
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
+
+    // Once the post-start PID check passes, the watchdog re-verifies the running
+    // container and reopens admission without starting Docker a third time.
+    fs::remove_file(root.join("running")).unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if app.health().await == StatusCode::OK {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
+    fixture.assert_start_is_idempotent(&app).await;
+}

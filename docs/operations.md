@@ -613,13 +613,16 @@ with `"sandbox": true`. For the combined test, provision
    a committed backup and a wake thaws it. Keep the warm baseline commands
    and repeat the checks after the cold boot below.
 3. Pause the test Worker, verify and export its backup, and drain Home.
-   Record the boot ID. Stop Home cleanly and, with Files enabled, use the
+   Record the boot ID. Stop the `omb-runtime` supervisor first and confirm it
+   has exited so its crash-recovery watchdog does not restart Home during the
+   deliberate stop. Then stop Home cleanly and, with Files enabled, use the
    no-PID Files helper to confirm the host is clean. Take a normal Boat
    stop and wait for its completed snapshot. Check `boat limits` before
    starting the fresh machine.
 
    ```sh
    before=$(boat exec "$id" -- cat /proc/sys/kernel/random/boot_id)
+   boat exec "$id" -- sh -c 'pkill -x omb-runtime || true; ! pgrep -x omb-runtime'
    boat exec "$id" --timeout 90 -- docker stop --time 60 "$home"
    boat exec "$id" -- sudo -n /usr/local/libexec/omb-files-check  # Files-enabled Home
    boat stop "$id"

@@ -3,6 +3,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -212,6 +213,7 @@ pub struct Maintenance {
     held: Mutex<Option<Held>>,
     active: watch::Sender<Option<(String, CancellationToken)>>,
     recover: Notify,
+    recovery_pending: AtomicBool,
 }
 
 impl Maintenance {
@@ -273,6 +275,7 @@ impl Maintenance {
             held: Mutex::new(held),
             active,
             recover: Notify::new(),
+            recovery_pending: AtomicBool::new(false),
         })
     }
 
@@ -281,11 +284,17 @@ impl Maintenance {
     }
 
     pub fn admit(&self) -> Result<OwnedRwLockReadGuard<()>, Refusal> {
+        if self.recovery_pending.load(Ordering::Acquire) {
+            return Err(UNAVAILABLE);
+        }
         self.container.current_files().map_err(|_| UNAVAILABLE)?;
         self.gate.clone().try_read_owned().map_err(|_| UNAVAILABLE)
     }
 
     pub fn negotiate(&self) -> Result<OwnedRwLockWriteGuard<()>, Refusal> {
+        if self.recovery_pending.load(Ordering::Acquire) {
+            return Err(CONFLICT);
+        }
         self.container.current_files().map_err(|_| UNAVAILABLE)?;
         self.gate.clone().try_write_owned().map_err(|_| CONFLICT)
     }
@@ -374,7 +383,7 @@ impl Maintenance {
             }
         }
         eprintln!("backup prepare failed or expired");
-        let _ = self.release(&mut held).await;
+        let _ = self.release(&mut held, true).await;
         Err(UNAVAILABLE)
     }
 
@@ -545,7 +554,7 @@ impl Maintenance {
         {
             return Err(CONFLICT);
         }
-        self.release(&mut held).await
+        self.release(&mut held, true).await
     }
 
     pub async fn watch(&self) {
@@ -553,6 +562,8 @@ impl Maintenance {
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut next_check = Instant::now() + CONTAINER_POLL;
         let mut min_next_check = Instant::now();
+        let mut next_release_retry = Instant::now();
+        let mut release_failed = false;
         let mut recovery_failed = false;
         loop {
             let notified = tokio::select! {
@@ -570,44 +581,91 @@ impl Maintenance {
                 None => false,
             };
             if expired {
-                let _ = self.release(&mut held).await;
+                let now = Instant::now();
+                if now >= next_release_retry {
+                    if self.release(&mut held, !release_failed).await.is_ok() {
+                        release_failed = false;
+                        next_release_retry = Instant::now();
+                    } else {
+                        release_failed = true;
+                        next_release_retry = Instant::now() + RECOVERY_RETRY;
+                    }
+                }
                 continue;
             }
-            if held.is_some() || !self.container.managed_restart() {
+            if held.is_some() {
+                release_failed = false;
+                continue;
+            }
+            if !self.container.managed_restart() {
                 continue;
             }
             let now = Instant::now();
             if now < min_next_check || (!notified && now < next_check) {
                 continue;
             }
-            let Ok(_admit) = self.gate.clone().try_read_owned() else {
-                continue;
-            };
-            let ok = match self.container.recover_if_stopped().await {
-                Ok(true) => {
-                    recovery_failed = false;
-                    eprintln!("managed Home container restarted after unexpected exit");
-                    true
-                }
-                Ok(false) => {
-                    recovery_failed = false;
-                    true
-                }
-                Err(error) => {
-                    if !recovery_failed {
-                        eprintln!("Home container recovery pending: {error:#}; retrying");
-                        recovery_failed = true;
+            let mut recovering = self.recovery_pending.load(Ordering::Acquire);
+            if !recovering {
+                let Ok(_admit) = self.gate.clone().try_read_owned() else {
+                    continue;
+                };
+                match self.container.needs_recovery().await {
+                    Ok(true) => {
+                        self.recovery_pending.store(true, Ordering::Release);
+                        recovering = true;
                     }
-                    false
+                    Ok(false) => {
+                        recovery_failed = false;
+                        let finished = Instant::now();
+                        min_next_check = finished + RECOVERY_COOLDOWN;
+                        next_check = finished + CONTAINER_POLL;
+                        continue;
+                    }
+                    Err(error) => {
+                        if !recovery_failed {
+                            eprintln!("Home container check pending: {error:#}; retrying");
+                            recovery_failed = true;
+                        }
+                        let finished = Instant::now();
+                        min_next_check = finished + RECOVERY_COOLDOWN;
+                        next_check = finished + RECOVERY_RETRY;
+                        continue;
+                    }
                 }
-            };
-            let finished = Instant::now();
-            min_next_check = finished + RECOVERY_COOLDOWN;
-            next_check = finished + if ok { CONTAINER_POLL } else { RECOVERY_RETRY };
+            }
+            if recovering {
+                // Keep admission closed exclusively until restart and post-start
+                // verification both complete. Retry quickly if an old request is
+                // still draining its gate guard.
+                let Ok(_exclusive) = self.gate.clone().try_write_owned() else {
+                    let finished = Instant::now();
+                    min_next_check = finished + RECOVERY_COOLDOWN;
+                    next_check = finished + RECOVERY_COOLDOWN;
+                    continue;
+                };
+                let ok = match self.container.recover_stopped().await {
+                    Ok(()) => {
+                        self.recovery_pending.store(false, Ordering::Release);
+                        recovery_failed = false;
+                        eprintln!("managed Home container restarted after unexpected exit");
+                        true
+                    }
+                    Err(error) => {
+                        if !recovery_failed {
+                            eprintln!("Home container recovery pending: {error:#}; retrying");
+                            recovery_failed = true;
+                        }
+                        false
+                    }
+                };
+                let finished = Instant::now();
+                min_next_check = finished + RECOVERY_COOLDOWN;
+                next_check = finished + if ok { CONTAINER_POLL } else { RECOVERY_RETRY };
+            }
         }
     }
 
-    async fn release(&self, held: &mut Option<Held>) -> Result<(), Refusal> {
+    async fn release(&self, held: &mut Option<Held>, log_failure: bool) -> Result<(), Refusal> {
         if let Some(Held {
             stage: Stage::Leased(lease),
             ..
@@ -625,7 +683,9 @@ impl Maintenance {
             if self.container.thaw().await.is_err()
                 || Journal::clear(&self.config.paths.state_dir).is_err()
             {
-                eprintln!("Home thaw is unconfirmed; retrying");
+                if log_failure {
+                    eprintln!("Home thaw is unconfirmed; retrying");
+                }
                 return Err(UNAVAILABLE);
             }
         }

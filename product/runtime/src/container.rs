@@ -387,18 +387,20 @@ impl Container {
         self.sandbox || self.files.is_some()
     }
 
-    pub async fn recover_if_stopped(&self) -> Result<bool> {
+    pub async fn needs_recovery(&self) -> Result<bool> {
         if !self.managed_restart() {
             return Ok(false);
         }
-        let deadline = Instant::now() + COMMAND_TIMEOUT * 2;
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
         let state = self.inspect_until(deadline).await?.state;
-        if state.running || state.paused {
-            return Ok(false);
-        }
+        Ok(!state.running && !state.paused)
+    }
+
+    pub async fn recover_stopped(&self) -> Result<()> {
+        let deadline = Instant::now() + COMMAND_TIMEOUT * 2;
         self.ensure_running(deadline).await?;
         self.verify_state(deadline, false).await?;
-        Ok(true)
+        Ok(())
     }
 
     pub async fn sleep_ready(&self) -> Result<()> {
