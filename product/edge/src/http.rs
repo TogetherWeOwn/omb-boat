@@ -1,5 +1,5 @@
 use crate::{
-    auth, bot_link, pages, phone,
+    auth, bot_link, external_wake, pages, phone,
     transport::{Io, Result},
     wake,
 };
@@ -29,6 +29,7 @@ pub enum Route {
     Pause,
     Activate,
     Wake,
+    ExternalWake,
     PageGrant,
     PageFile,
     LinkOwner,
@@ -133,6 +134,8 @@ struct Request {
     upgrade: bool,
     content_type: String,
     cookies: String,
+    has_cookie: bool,
+    has_authorization: bool,
     authorization: String,
     canonical: bool,
     canonical_path: bool,
@@ -201,6 +204,33 @@ impl Request {
                 && self.fetch_dest.as_deref() == Some("document")
             {
                 Route::PageGrant
+            } else {
+                Route::Deny
+            };
+        }
+        if self.path.eq_ignore_ascii_case(external_wake::PATH) {
+            return if primary
+                && self.method == "POST"
+                && self.canonical
+                && self.path == external_wake::PATH
+                && !self.query
+                && !self.upgrade
+                && !self.content_encoding
+                && self.origin.is_none()
+                && !self.has_cookie
+                && !self.has_authorization
+                && !self.fetch_site.as_deref().is_some_and(|site| {
+                    site.split(',')
+                        .any(|value| value.trim().eq_ignore_ascii_case("cross-site"))
+                })
+                && !self.content_type.contains(',')
+                && self
+                    .content_type
+                    .split(';')
+                    .next()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+            {
+                Route::ExternalWake
             } else {
                 Route::Deny
             };

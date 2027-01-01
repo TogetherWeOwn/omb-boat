@@ -52,6 +52,8 @@ extern "C" {
     #[wasm_bindgen(method)]
     pub fn now(this: &Io) -> f64;
     #[wasm_bindgen(method)]
+    pub fn external_wake_failed(this: &Io);
+    #[wasm_bindgen(method)]
     pub fn setting(this: &Io, name: &str) -> String;
     #[wasm_bindgen(method, catch)]
     pub fn read(this: &Io, key: &str) -> Result<Option<String>>;

@@ -454,6 +454,51 @@ minute. A five-minute cron reconciles a missed alarm. The Worker requests
 only an extension within included time and verifies the new expiry. It
 cannot prevent provider auto-stop if quota or connectivity runs out.
 
+## External app-event wake
+
+Set the optional Worker secret `CLOUD_GRANT_SECRET` to the same value as
+the Composio broker's `CLOUD_GRANT_SECRET` to let a queued app event wake
+an established Home. Use a randomly generated secret with at least 32
+visible ASCII characters, such as 32 random bytes encoded as base64url.
+The broker's `CLOUD_ADMIN_URL` must point at the Worker's `PUBLIC_ORIGIN`,
+the primary Admin origin used by `OMB_CLOUD_ADMIN_URL`. The broker must
+use the logical `OMB_CLOUD_MACHINE_ID` for that installation. Omit the
+Worker secret to leave the feature off.
+
+The server-to-server request is `POST /api/cloud/machines/wake` with
+`Content-Type: application/json` (an optional charset is accepted). Send
+a JSON object containing only `machineId` and at most 4,096 bytes.
+The `x-omb-wake-timestamp` header is a canonical Unix second within 300
+seconds of the Worker clock. The `x-omb-wake-signature` header is `v1=`
+followed by the unpadded base64url HMAC-SHA256 of
+`omb-cloud-wake:v1\n{timestamp}\n{machineId}`, with literal LF separators
+and the secret used as text. The primary origin rejects the query string,
+browser credentials, `Origin`, cross-site fetches, upgrades and content
+encodings.
+
+A verified request uses the controller's existing Boat resume and runtime
+start checks, including the personal sandbox, billing and capacity guards.
+The controller requires the stored Boat binding and checks maintenance pause
+again before dispatch. It records `lastExternalWake` in private
+`/_omb/status` as the Unix millisecond when the last attempt started for
+the current binding. The attempt survives restarts and gates subsequent
+requests for 60 seconds. A previously attempted signed second or an older
+one cannot dispatch again while the timestamp is still fresh.
+
+- **200** with `{"ok":true,"woke":true}` acknowledges an accepted resume
+  or runtime start. `woke:false` acknowledges an awake or starting Home
+  or a request coalesced with a recent attempt.
+- **400** rejects an authenticated request with an invalid body.
+  **403** rejects an inadmissible or unauthenticated request, including
+  requests to a disabled endpoint.
+- **409** refuses a paused, unbound or mismatched controller.
+  **503** reports provider refusal or temporary controller unavailability.
+  Failed reconciliation logs a fixed structured warning at most once
+  per attempt.
+
+The request creates no visit or session. The broker supplies the wake
+request and keeps the event queued for Home to collect.
+
 ## Signed access and sleep
 
 The Worker uses `omb-home` to validate the public health response and

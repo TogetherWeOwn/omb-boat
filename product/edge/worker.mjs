@@ -3,6 +3,7 @@ import { initSync, export_head, export_archive, session, Controller, Route, ingr
   page_cookie, page_redirect, page_sandbox, page_set_cookie,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
   quiet_credential, quiet_owner_can_defer, browser_reload_hint, revoke_browser, wake_receipt,
+  external_wake_enabled, verify_external_wake,
   link_capture, link_discovery, link_file_limit, link_finish, link_goodbye, link_level, link_live,
   link_owner, link_pair_peer, link_revision, link_revoke_owner, link_spend, link_unlink } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
@@ -79,6 +80,25 @@ async function receiveWake(req,env,io) {
   return wakeReply(503)
 }
 
+async function receiveExternalWake(req,env,io) {
+  const config = io ?? settings(env)
+  if (!external_wake_enabled(config)) return wakeReply(403)
+  let body
+  try { body = await bounded(req.body,4096) } catch { body = new Uint8Array() }
+  const timestamp = req.headers.get("x-omb-wake-timestamp") ?? ""
+  const signature = req.headers.get("x-omb-wake-signature") ?? ""
+  const status = verify_external_wake(config,body,timestamp,signature)
+  if (status!==200) return wakeReply(status)
+  if (io) {
+    const result = await io.controller.external_wake(io,timestamp)
+    if (result!==200 && result!==202) return wakeReply(result)
+    return Response.json({ok:true,woke:result===202},{headers:{"cache-control":"no-store"}})
+  }
+  return home(env).fetch(req.url,{method:"POST",body,headers:{
+    "content-type":"application/json","x-omb-wake-timestamp":timestamp,"x-omb-wake-signature":signature,
+  }})
+}
+
 function classify(req,env,url,io) {
   const h=req.headers
   const path=decodeURIComponent(url.pathname)
@@ -90,6 +110,7 @@ function classify(req,env,url,io) {
     cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
     content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
     authorization:h.get("authorization") || "",
+    has_cookie:h.has("cookie"), has_authorization:h.has("authorization"),
     fetch_site:h.get("sec-fetch-site"), fetch_mode:h.get("sec-fetch-mode"), fetch_dest:h.get("sec-fetch-dest"),
     background:h.get("x-omb-background"),
     computer_secret:h.get("x-omb-computer-secret"), content_encoding:h.has("content-encoding"),
@@ -102,6 +123,7 @@ export default {
       if (!req.url.startsWith(url.origin + "/")) return denied()
       const route = classify(req,env,url)
       if (route === Route.Deny) return denied()
+      if (route === Route.ExternalWake) return await receiveExternalWake(req,env)
       if (route === Route.Wake) return await receiveWake(req,env)
       if (route === Route.PairPage) return new Response(pair_page(),{headers:{
         "content-type":"text/html;charset=UTF-8","cache-control":"private, no-store, no-transform",
@@ -655,6 +677,7 @@ async function visit(io, req) {
   const url = new URL(req.url)
   const path = url.pathname
   const route = classify(req,io.env,url,io)
+  if (route===Route.ExternalWake) return receiveExternalWake(req,io.env,io)
   if (route===Route.Wake) return receiveWake(req,io.env,io)
   if (route===Route.DesktopBackground || route===Route.DesktopStatus) {
     const response=await desktopBackground(io,req,route)
@@ -796,6 +819,7 @@ export class Home {
       new URLSearchParams(url.hash.slice(1)).get("code")
   }
   now() { return Date.now() }
+  external_wake_failed() { console.warn(JSON.stringify({event:"external_app_wake",status:503})) }
   setting(name) { return this.env[name] ?? "" }
   read(key) { return this.storage.kv.get(key) }
   write(key, value) { this.storage.kv.put(key, value) }
