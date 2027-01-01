@@ -405,6 +405,47 @@ fn health_json(output: Output) -> Value {
 }
 
 #[test]
+fn health_explains_isolation_without_echoing_report_text() {
+    let lab = signed_home();
+    for (reason, expected) in [
+        ("userns-refused", "userns-refused"),
+        ("private-off-reason", "unknown"),
+    ] {
+        lab.provider_change(|p| {
+            let report = &mut p["signedReports"]["box"]["body"];
+            report["box"] = json!("off");
+            report["reason"] = json!(reason);
+            report["checks"] = Value::Null;
+            report["failed"] = json!([]);
+        });
+        let report = health_json(lab.cli(&["health"]));
+        assert_eq!(report["isolation"]["reason"], expected);
+        assert!(report["isolation"]["checks"].is_null());
+        assert!(!report.to_string().contains("private-"));
+    }
+
+    for (failed, warnings) in [
+        (json!(["nested-userns-blocked"]), json!(1)),
+        (json!(["private-check"]), json!(0)),
+        (json!([]), Value::Null),
+        (json!(["hostname-private", "hostname-private"]), Value::Null),
+    ] {
+        lab.provider_change(|p| {
+            let report = &mut p["signedReports"]["box"]["body"];
+            report["box"] = json!("bwrap");
+            report["reason"] = Value::Null;
+            report["checks"] = json!("33/34");
+            report["failed"] = failed;
+        });
+        let report = health_json(lab.cli(&["health"]));
+        assert_eq!(report["isolation"]["checks"]["warnings"], warnings);
+        assert!(report["isolation"].get("reason").is_none());
+        let text = report.to_string();
+        assert!(!text.contains("private-") && !text.contains("nested-userns-blocked"));
+    }
+}
+
+#[test]
 fn health_reads_signed_stock_reports_without_writing_or_diagnosing_by_default() {
     let lab = signed_home();
     let calls_path = lab.root.path().join("calls");
@@ -419,7 +460,7 @@ fn health_reads_signed_stock_reports_without_writing_or_diagnosing_by_default() 
             "status": "ok", "disk": {"totalBytes": 1000, "freeBytes": 600}, "clock": {"errorMs": -2300},
         },
         "isolation": {
-            "status": "ok", "box": "bwrap", "checks": {"passed": 4, "total": 5},
+            "status": "ok", "box": "bwrap", "checks": {"passed": 4, "total": 5, "warnings": 0},
             "hardening": {"seccomp": "on", "hidepid": true},
         },
     });

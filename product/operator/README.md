@@ -143,7 +143,7 @@ including when Home is offline.
   "isolation": {
     "status": "ok",
     "box": "bwrap",
-    "checks": {"passed": 5, "total": 5},
+    "checks": {"passed": 5, "total": 5, "warnings": 0},
     "hardening": {"seccomp": "on", "hidepid": true}
   }
 }
@@ -158,6 +158,18 @@ successful response also includes available memory and aggregate disk-walk
 counts, plus whether stock marked the scan incomplete or reused a recent
 result. `partial` means some requested data was unavailable or stock
 marked the diagnostic scan incomplete.
+
+When isolation is off, check `isolation.reason`. For example,
+`userns-refused` means the stock Home could not start its sandbox with
+unprivileged user namespaces. A new or unrecognized reason becomes
+`unknown`. The output never includes free-form provider or process messages.
+
+`checks.warnings` counts failures that the
+[pinned upstream policy](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/shared/bot-sandbox.ts#L30-L40)
+treats as warnings. A null count means Home supplied too little or
+inconsistent information to classify every failure. Compare `passed` and
+`total` even if the request succeeded. Investigate every failed check
+before changing process isolation or routing work to Home.
 
 The command opens the existing operator lock read-only and buffers replies
 in memory. Home report traffic goes directly to the private runtime. The

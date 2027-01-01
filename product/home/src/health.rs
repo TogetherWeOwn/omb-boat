@@ -50,6 +50,21 @@ enum BoxKind {
     Off,
 }
 
+// Project only upstream's fixed detection codes. Never echo arbitrary report text.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum BoxReason {
+    SwitchedOff,
+    NotLinux,
+    NoBwrap,
+    UsernsRefused,
+    NotCloud,
+    StartFailed,
+    Podman,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Seccomp {
@@ -68,12 +83,40 @@ struct Hardening {
 struct Checks {
     passed: u32,
     total: u32,
+    warnings: Option<usize>,
+}
+
+// OpenMausBot 0.1.227, shared/bot-sandbox.ts. A truncated, inconsistent or
+// repeated list cannot establish how many of the failed checks only warn.
+fn warning_count(failed: &[String], expected: u32) -> Option<usize> {
+    let distinct = failed.iter().collect::<std::collections::BTreeSet<_>>();
+    if failed.len() != expected as usize || failed.len() != distinct.len() {
+        return None;
+    }
+    Some(
+        failed
+            .iter()
+            .filter(|name| {
+                matches!(
+                    name.as_str(),
+                    "keyring-denied"
+                        | "hostname-private"
+                        | "cpu-list-readable"
+                        | "fly-api-hidden"
+                        | "egress-public-allowed"
+                        | "nested-userns-blocked"
+                )
+            })
+            .count(),
+    )
 }
 
 #[derive(Serialize)]
 pub struct Isolation {
     #[serde(rename = "box")]
     kind: BoxKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<BoxReason>,
     checks: Option<Checks>,
     hardening: Hardening,
 }
@@ -172,6 +215,9 @@ pub fn parse_box(status: u16, body: &[u8]) -> Result<Isolation, Error> {
         at: u64,
         #[serde(rename = "box")]
         kind: BoxKind,
+        reason: Option<BoxReason>,
+        #[serde(default)]
+        failed: Vec<String>,
         #[serde(deserialize_with = "Option::deserialize")]
         checks: Option<String>,
         hardening: Hardening,
@@ -196,11 +242,16 @@ pub fn parse_box(status: u16, body: &[u8]) -> Result<Isolation, Error> {
             if passed > total {
                 return Err(Error::InvalidResponse);
             }
-            Ok(Checks { passed, total })
+            Ok(Checks {
+                passed,
+                total,
+                warnings: warning_count(&body.failed, total - passed),
+            })
         })
         .transpose()?;
     Ok(Isolation {
         kind: body.kind,
+        reason: body.reason,
         checks,
         hardening: body.hardening,
     })
