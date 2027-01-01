@@ -148,6 +148,20 @@ at most once. A paused or unbound controller returns 409. Signed power
 reads and provider readiness still determine the controller's lifecycle.
 [Worker wake behavior](../product/edge/README.md#wake-behavior)
 
+**Wake for a queued app event.** The stock v0.1.227 Composio broker
+requests a wake at most once a minute for a Cloud installation whose
+poll lease has expired. It signs the Unix second and logical machine ID
+with `CLOUD_GRANT_SECRET` under `omb-cloud-wake:v1` and posts to
+`/api/cloud/machines/wake`. The broker accepts a successful HTTP response
+within 20 seconds and retains the queued event for Home to collect.
+[Stock broker sender](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/cloudflare/composio-broker/src/app-events.ts#L210-L250)
+
+The edge Worker supports this request on the primary Admin origin with
+the optional shared secret. It uses the current Boat binding and
+existing lifecycle checks. An accepted request can start Home without
+a browser visit or session, and private status records the last attempt
+for that binding. [External app-event wake](../product/edge/README.md#external-app-event-wake)
+
 ## Bot-to-Bot Linking on a personal Home
 
 OpenMausBot 0.1.227 issues the same `omb_sess_` token format for links and

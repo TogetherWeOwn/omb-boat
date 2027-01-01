@@ -12,6 +12,8 @@ const maxBytes=128*1024*1024
 const origin = "https://fixture.example.workers.dev"
 const bookmark = "https://bookmark.example.com"
 const boat = "https://fixture-8787.on.boat.dev"
+const externalWakePath = "/api/cloud/machines/wake"
+const externalWakeSecret = Buffer.alloc(32,5).toString("base64url")
 const wokePath = "/api/cloud/machines/woke"
 const key = Buffer.alloc(32, 1).toString("base64url")
 const bindings = {
@@ -41,7 +43,18 @@ function wokeRequest({
   }}
 }
 
-async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
+function externalWakeRequest({
+  signedAt=Math.floor(Date.now()/1000), machineId=bindings.OMB_CLOUD_MACHINE_ID,
+  body=JSON.stringify({machineId}), secret=externalWakeSecret,
+}={}) {
+  const tag=createHmac("sha256",secret).update(["omb-cloud-wake:v1",signedAt,machineId].join("\n")).digest("base64url")
+  return {method:"POST",body,headers:{
+    "content-type":"application/json; charset=utf-8",
+    "x-omb-wake-timestamp":String(signedAt),"x-omb-wake-signature":"v1="+tag,
+  }}
+}
+
+async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSecret}={}) {
   const calls = []
   const machine = {
     id:bindings.BOAT_MACHINE_ID, team:null, subdomain:"fixture", type:"default", billingMultiplier:1,
@@ -59,6 +72,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
     handleStructuredLogs:lab.captureLog,
     compatibilityDate:"2026-07-01", compatibilityFlags:["enable_request_signal"], bindings:{
       ...bindings,BOAT_MACHINE_ID:machine.id,
+      ...(grantSecret === undefined ? {} : {CLOUD_GRANT_SECRET:grantSecret}),
       ...(lab.bookmarkOrigin === undefined ? {} : {BOOKMARK_ORIGIN:lab.bookmarkOrigin}),
     },
     modules:[
@@ -67,10 +81,20 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
         import {initSync} from "./pkg/omb_edge.js"
         const fixedNow=${lab.workerNow ?? "null"}
         if (fixedNow!==null) Date.now=()=>fixedNow
-        export default worker
+        export default {...worker,fetch(req,env,ctx) {
+          const header=req.headers.get("x-test-wake-header")
+          if (header) {
+            // Undici rejects Upgrade and the HTTP transport drops empty
+            // values. Construct those requests in workerd for the route test.
+            req=new Request(req.url,req)
+            req.headers.set(header,header==="upgrade" ? "websocket" : "")
+          }
+          return worker.fetch(req,env,ctx)
+        }}
         export class Home extends Base {
           wakeRequests=0
           wakeWrites=0
+          externalWakeRequests=0
           constructor(ctx,env) {
             super(ctx,env)
             const oldWake=${JSON.stringify(lab.oldWake)}
@@ -132,6 +156,12 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
             }
             if (origin==="https://test-wake.invalid") {
               return Response.json({requests:this.wakeRequests,writes:this.wakeWrites})
+            }
+            if (origin==="https://test-external-wake.invalid") {
+              return Response.json(this.externalWakeRequests)
+            }
+            if (new URL(req.url).pathname===${JSON.stringify(externalWakePath)}) {
+              this.externalWakeRequests++
             }
             const wake=new URL(req.url).pathname===${JSON.stringify(wokePath)}
             if (wake) {
@@ -222,7 +252,10 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
       calls.push({path:url.pathname, search:url.search, method:req.method, headers:req.headers, body})
       if (url.origin === "https://boat.dev") {
         assert.equal(req.headers.get("authorization"),"Bearer synthetic-boat")
-        if (url.pathname === "/api/v1/limits") return Response.json(lab.capacity)
+        if (url.pathname === "/api/v1/limits") {
+          if (lab.onLimits) await lab.onLimits()
+          return Response.json(lab.capacity)
+        }
         const base="/api/v1/sandboxes/"+machine.id
         if (url.pathname === base && req.method==="GET") {
           if (lab.afterStop && machine.state==="archived") lab.afterStop()
@@ -230,7 +263,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
         }
         if (url.pathname === base+"/resume") {
           assert.deepEqual(JSON.parse(body),{ttlSeconds:900})
-          lab.onResume?.()
+          if (lab.onResume) await lab.onResume()
           return new Response(lab.resumeBody ?? null,{status:lab.resumeStatus || 202})
         }
         if (url.pathname === base+"/stop") {
@@ -377,6 +410,218 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
   }
   return lab
 }
+
+for (const [label,grantSecret] of [["a missing",undefined],["an empty",""],["a short","short"]]) {
+  test("external wake fails closed with "+label+" grant secret",async t=>{
+    const lab=await fixture(t,{grantSecret})
+    for (const request of [externalWakeRequest(),externalWakeRequest({body:"bad JSON"})]) {
+      const response=await lab.send(externalWakePath,request)
+      assert.equal(response.status,403)
+      assert.equal(await response.text(),"")
+    }
+    assert.equal(await (await lab.controller("https://test-external-wake.invalid/")).json(),0)
+    assert.deepEqual(lab.calls,[])
+  })
+}
+
+test("external wake rejects malformed routes, headers, body and signatures at ingress",async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark,grantSecret:externalWakeSecret})
+  const request=externalWakeRequest()
+  const withHeader=(name,value)=>({...request,headers:{...request.headers,[name]:value}})
+  const now=Math.floor(Date.now()/1000)
+  const bad=[withHeader("origin",origin),withHeader("cookie","session=123"),
+    withHeader("authorization","Bearer "+bindings.EXPORT_KEY),
+    ...["upgrade","origin","cookie","authorization"].map(h=>withHeader("x-test-wake-header",h)),
+    withHeader("content-encoding","identity"),
+    withHeader("sec-fetch-site","cross-site"),withHeader("content-type","text/plain"),
+    withHeader("x-omb-wake-signature",request.headers["x-omb-wake-signature"]+"="),
+    withHeader("x-omb-wake-signature","v1="+"a".repeat(43)),
+    externalWakeRequest({secret:bindings.OMB_CLOUD_BOOTSTRAP_SECRET}),
+    externalWakeRequest({machineId:"another-home"}),
+    externalWakeRequest({machineId:bindings.BOAT_MACHINE_ID}),
+    externalWakeRequest({signedAt:now-302}),externalWakeRequest({signedAt:now+302}),
+    externalWakeRequest({signedAt:"0"+now}),externalWakeRequest({signedAt:"+ "+now})]
+  for (const [index,rejected] of bad.entries()) {
+    assert.equal((await lab.send(externalWakePath,rejected)).status,403,"invalid request "+index)
+  }
+  assert.equal((await lab.send(externalWakePath,externalWakeRequest({body:"bad JSON",secret:key}))).status,403)
+  for (const body of ["", "invalid", "{}", '["fixture-home"]',
+    '{"machineId":"fixture-home","unknown":true}',
+    '{"machineId":"fixture-home","machineId":"fixture-home"}',
+    request.body.padEnd(4097," "),Buffer.from([0xff])]) {
+    assert.equal((await lab.send(externalWakePath,{...request,body})).status,400)
+  }
+  for (const path of [externalWakePath+"?",externalWakePath+"?x=1",externalWakePath+"/",
+    externalWakePath.toUpperCase(),externalWakePath.replace("/wake","/%77ake"),
+    externalWakePath.replace("/wake","/wake-up")]) {
+    assert.equal((await lab.send(path,request)).status,403,path)
+  }
+  for (const method of ["GET","HEAD","OPTIONS","PUT"]) {
+    assert.equal((await lab.send(externalWakePath,{method,headers:request.headers})).status,403)
+  }
+  for (const site of [bookmark,"https://other.example.com"]) {
+    assert.equal((await lab.send(externalWakePath,request,site)).status,403)
+  }
+  assert.equal(await (await lab.controller("https://test-external-wake.invalid/")).json(),0)
+  assert.deepEqual(lab.calls,[])
+  assert.equal((await lab.controller(origin+externalWakePath,bad.at(-1))).status,403)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("external wake resumes a sleeping Home and coalesces concurrent and replayed requests",async t=>{
+  const lab=await fixture(t,{metrics:true,grantSecret:externalWakeSecret})
+  await lab.idle()
+  await lab.tick()
+  await lab.tick()
+  const before=await lab.status()
+  assert.equal(lab.machine.state,"archived")
+  assert.ok(before.wakeAt>Date.now())
+  lab.calls.length=0
+  const started=Promise.withResolvers()
+  const release=Promise.withResolvers()
+  lab.onResume=()=>{
+    started.resolve()
+    return release.promise
+  }
+  const now=Date.now()
+  const signedAt=Math.floor(now/1000)
+  const request=externalWakeRequest({signedAt})
+  const first=lab.send(externalWakePath,request)
+  await Promise.race([started.promise,first.then(r=>assert.fail("wake returned before resume: "+r.status))])
+  const concurrent=lab.send(externalWakePath,request)
+  while (await (await lab.controller("https://test-external-wake.invalid/")).json() < 2) {
+    await new Promise(resolve=>setTimeout(resolve,10))
+  }
+  release.resolve()
+  for (const [reply,woke] of [[await first,true],[await concurrent,false]]) {
+    assert.ok(reply.ok)
+    assert.deepEqual(await reply.json(),{ok:true,woke})
+    assert.equal(reply.headers.get("set-cookie"),null)
+    assert.equal(reply.headers.get("cache-control"),"no-store")
+  }
+  const after=await lab.status()
+  assert.equal(after.visits,before.visits)
+  assert.ok(after.lastExternalWake>=now)
+  assert.equal(after.resumeRequests,before.resumeRequests+1)
+  assert.deepEqual(lab.calls.map(c=>c.method+":"+c.path),[
+    "GET:/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID,"GET:/api/v1/limits",
+    "POST:/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID+"/resume",
+  ])
+  lab.calls.length=0
+  lab.workerNow=now+61_000
+  await lab.restart()
+  assert.deepEqual(await (await lab.send(externalWakePath,request)).json(),{ok:true,woke:false})
+  assert.deepEqual(lab.calls,[],"a replay past the cooldown cannot dispatch again")
+  assert.equal((await lab.status()).lastExternalWake,after.lastExternalWake)
+})
+
+test("external wake coalesces on an awake Home and respects the durable cooldown",async t=>{
+  const lab=await fixture(t,{metrics:true,grantSecret:externalWakeSecret})
+  await lab.idle()
+  lab.calls.length=0
+  const before=await lab.status()
+  const now=Math.floor(Date.now()/1000)
+  const first=await lab.send(externalWakePath,externalWakeRequest({signedAt:now}))
+  assert.equal(first.status,200)
+  assert.deepEqual(await first.json(),{ok:true,woke:false})
+  assert.ok(lab.calls.length)
+  assert.ok(lab.calls.every(call=>call.method==="GET"))
+  lab.calls.length=0
+  await lab.restart()
+  const second=await lab.send(externalWakePath,externalWakeRequest({signedAt:now+1}))
+  assert.deepEqual(await second.json(),{ok:true,woke:false})
+  assert.deepEqual(lab.calls,[])
+  const after=await lab.status()
+  assert.equal(after.visits,before.visits)
+  assert.equal(after.stopRequests,before.stopRequests)
+})
+
+test("external wake cannot bind a fresh controller or start a paused or mismatched Home",async t=>{
+  const lab=await fixture(t,{metrics:true,grantSecret:externalWakeSecret})
+  const request=externalWakeRequest()
+  const refuse=async()=>{
+    assert.equal((await lab.send(externalWakePath,request)).status,409)
+    assert.deepEqual(lab.calls,[])
+  }
+  await refuse()
+  assert.equal((await lab.status()).visits,0)
+  await lab.idle()
+  lab.machine.state="archived"
+  lab.calls.length=0
+  lab.machine.id="bx_abcdefgh"
+  await lab.restart()
+  await refuse()
+  lab.machine.id=bindings.BOAT_MACHINE_ID
+  await lab.restart()
+  assert.equal((await lab.admin("pause",{})).status,200)
+  const before=await lab.status()
+  await refuse()
+  assert.deepEqual(await lab.status(),before)
+})
+
+test("external wake applies the billing guard and reports provider refusal once per attempt",async t=>{
+  const lab=await fixture(t,{metrics:true,grantSecret:externalWakeSecret})
+  await lab.idle()
+  const logs=[]
+  lab.captureLog=entry=>logs.push(entry.message)
+  lab.machine.state="archived"
+  lab.machine.billingMultiplier=2
+  const now=Date.now()
+  lab.workerNow=now
+  await lab.restart()
+  lab.calls.length=0
+  const send=()=>lab.send(externalWakePath,externalWakeRequest({signedAt:Math.floor(lab.workerNow/1000)}))
+  assert.equal((await send()).status,503)
+  assert.deepEqual(lab.calls.map(c=>c.path),["/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID])
+  lab.calls.length=0
+  await lab.restart()
+  assert.equal((await send()).status,503)
+  assert.deepEqual(lab.calls,[])
+  assert.deepEqual(logs.map(JSON.parse),[{event:"external_app_wake",status:503}])
+  lab.machine.billingMultiplier=1
+  lab.workerNow+=61_000
+  lab.resumeStatus=502
+  await lab.restart()
+  assert.equal((await send()).status,503)
+  assert.equal((await send()).status,503)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  assert.deepEqual(logs.map(JSON.parse),Array(2).fill({event:"external_app_wake",status:503}))
+})
+
+test("external wake refuses 503 when an unhealthy Home is throttled after a prior failed runtime start",async t=>{
+  const lab=await fixture(t,{metrics:true,grantSecret:externalWakeSecret})
+  await lab.idle()
+  await lab.restart()
+  lab.health={app:"openmausbot",ok:false}
+  lab.commandStatus=502
+  // A foreground visit triggers a failed /commands start, setting last_start within the throttle window.
+  assert.equal((await lab.visit("/app")).status,503)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/commands")).length,1)
+  lab.calls.length=0
+  const reply=await lab.send(externalWakePath,externalWakeRequest())
+  assert.equal(reply.status,503)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/commands")).length,0)
+})
+
+test("a maintenance pause during the external wake capacity check prevents dispatch",async t=>{
+  const lab=await fixture(t,{grantSecret:externalWakeSecret})
+  await lab.idle()
+  lab.machine.state="archived"
+  const checking=Promise.withResolvers()
+  const release=Promise.withResolvers()
+  lab.onLimits=()=>{
+    checking.resolve()
+    return release.promise
+  }
+  const wake=lab.send(externalWakePath,externalWakeRequest())
+  await Promise.race([checking.promise,wake.then(r=>assert.fail("wake returned before capacity check: "+r.status))])
+  const pause=await lab.admin("pause",{})
+  release.resolve()
+  assert.equal(pause.status,409)
+  assert.equal((await wake).status,409)
+  assert.ok((await lab.status()).paused)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,0)
+})
 
 test("a stock wake receipt on either configured origin is private and leaves an asleep Home alone", async t=>{
   const lab=await fixture(t,{metrics:true,probeAlarm:true,bookmarkOrigin:bookmark})

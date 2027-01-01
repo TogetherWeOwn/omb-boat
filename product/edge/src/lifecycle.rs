@@ -1,6 +1,7 @@
 use crate::{
     backup::pin,
     boat::{Machine, TTL_SECONDS},
+    external_wake::Attempt,
     transport::{Io, Result},
 };
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,19 @@ const RUNTIME_START_MS: i64 = 300_000;
 const COLD_WAKE_MS: i64 = RUNTIME_START_MS + 120_000;
 // Stock Home's desktop poll holds the runtime's read guard for up to 20 s.
 const BACKGROUND_DRAIN_MS: i64 = 23_000;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Trigger {
+    Scheduled,
+    Visit,
+    External,
+}
+
+enum Progress {
+    Waiting,
+    Started,
+    Ready,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 enum Phase {
@@ -188,23 +202,27 @@ impl State {
         &mut self,
         io: &Io,
         until: i64,
-        visit: bool,
+        trigger: Trigger,
         controller: &Controller,
-    ) -> Result<bool> {
+    ) -> Result<Progress> {
         let visits = counter(io, "visits")?;
         let expiry = match io.machine(until).await? {
             Machine::Off { stopped_at } => {
-                if let Some((before, wake_at)) = self.sleep_plan() {
-                    if before == visits && wake_at.is_none_or(|t| t > io.ms()) {
-                        self.phase = Phase::Asleep { visits, wake_at };
-                        self.waiting_since = None;
-                        self.save(io)?;
-                        io.arm(wake_at.unwrap_or(io.ms() + 86_400_000) as f64)
-                            .await?;
-                        return Ok(false);
+                if trigger != Trigger::External {
+                    if let Some((before, wake_at)) = self.sleep_plan() {
+                        if before == visits && wake_at.is_none_or(|t| t > io.ms()) {
+                            self.phase = Phase::Asleep { visits, wake_at };
+                            self.waiting_since = None;
+                            self.save(io)?;
+                            io.arm(wake_at.unwrap_or(io.ms() + 86_400_000) as f64)
+                                .await?;
+                            return Ok(Progress::Waiting);
+                        }
+                    } else if trigger == Trigger::Scheduled
+                        && !matches!(self.phase, Phase::Resuming { .. })
+                    {
+                        return Ok(Progress::Waiting);
                     }
-                } else if !visit && !matches!(self.phase, Phase::Resuming { .. }) {
-                    return Ok(false);
                 }
                 if let Phase::Resuming {
                     stopped_at: previous,
@@ -216,13 +234,20 @@ impl State {
                         return Err(JsValue::NULL);
                     }
                     if stopped_at == previous {
-                        if io.ms() - attempted_at < 90_000 {
-                            return Ok(false);
-                        }
-                        let observed = *observed_at.get_or_insert(io.ms());
-                        self.save(io)?;
-                        if io.ms() - observed < 5000 {
-                            return Ok(false);
+                        let wait = if io.ms() - attempted_at < 90_000 {
+                            true
+                        } else {
+                            let observed = *observed_at.get_or_insert(io.ms());
+                            self.save(io)?;
+                            io.ms() - observed < 5000
+                        };
+                        if wait {
+                            if trigger == Trigger::External
+                                && !matches!(counter(io, "lastResumeHttpStatus")?, 200 | 202)
+                            {
+                                return Err(JsValue::NULL);
+                            }
+                            return Ok(Progress::Waiting);
                         }
                     }
                 }
@@ -265,16 +290,25 @@ impl State {
                     self.save(io)?;
                     return Err(JsValue::NULL);
                 }
-                return Ok(false);
+                return match r.status {
+                    200 | 202 => Ok(Progress::Started),
+                    _ if trigger == Trigger::External => Err(JsValue::NULL),
+                    _ => Ok(Progress::Waiting),
+                };
             }
-            Machine::Starting | Machine::Stopping => return Ok(false),
+            Machine::Stopping if trigger == Trigger::External => return Err(JsValue::NULL),
+            Machine::Starting | Machine::Stopping => return Ok(Progress::Waiting),
             Machine::Ready { expires } => {
                 self.confirm_quick_resume(io, expires)?;
                 expires
             }
         };
         if matches!(self.phase,Phase::Stopping{issued,..} if io.ms()-issued<90_000) {
-            return Ok(false);
+            return if trigger == Trigger::External {
+                Err(JsValue::NULL)
+            } else {
+                Ok(Progress::Waiting)
+            };
         }
         if paused(io)? {
             return Err(JsValue::NULL);
@@ -307,7 +341,7 @@ impl State {
             self.save(io)?;
             let background = controller.background.get() != 0;
             if active
-                && !visit
+                && trigger == Trigger::Scheduled
                 && (power.idle || (background && power.busy == ["maintenance"]))
                 && !power.sleeping
                 && visits == counter(io, "visits")?
@@ -319,7 +353,7 @@ impl State {
                 let cancelled_sync = io.abort_link_sync();
                 if background {
                     if !controller.drain_background(io, visits, until).await? {
-                        return Ok(true);
+                        return Ok(Progress::Ready);
                     }
                     let fresh = io.power(until).await?;
                     if !fresh.idle
@@ -328,13 +362,13 @@ impl State {
                         || paused(io)?
                         || io.ms() >= until
                     {
-                        return Ok(true);
+                        return Ok(Progress::Ready);
                     }
                 }
                 self.suspend(io, visits, until, cancelled_sync).await?;
-                return Ok(false);
+                return Ok(Progress::Waiting);
             }
-            return Ok(true);
+            return Ok(Progress::Ready);
         }
         let retry_after = if self.start_pending {
             RUNTIME_START_MS
@@ -346,6 +380,12 @@ impl State {
             self.start_pending = true;
             self.save(io)?;
             io.sync().await?;
+            if trigger == Trigger::External && paused(io)? {
+                self.start_pending = false;
+                self.last_start = None;
+                self.save(io)?;
+                return Err(JsValue::NULL);
+            }
             let reply = io
                 .boat(
                     "POST",
@@ -354,33 +394,48 @@ impl State {
                     until,
                 )
                 .await;
-            if reply.is_ok_and(|r| matches!(r.status, 400 | 401 | 402 | 403 | 404 | 409 | 429)) {
+            if reply
+                .as_ref()
+                .is_ok_and(|r| matches!(r.status, 400 | 401 | 402 | 403 | 404 | 409 | 429))
+            {
                 self.start_pending = false;
                 self.save(io)?;
             }
+            if trigger == Trigger::External {
+                return if (200..300).contains(&reply?.status) {
+                    Ok(Progress::Started)
+                } else {
+                    Err(JsValue::NULL)
+                };
+            }
+        } else if trigger == Trigger::External {
+            // Do not acknowledge an unhealthy Home when a recent start attempt
+            // throttled dispatch and readiness is still unconfirmed.
+            return Err(JsValue::NULL);
         }
-        Ok(false)
+        Ok(Progress::Waiting)
     }
 }
 
-async fn reconcile(io: &Io, visit: bool, controller: &Controller) -> Result<bool> {
+async fn reconcile(io: &Io, trigger: Trigger, controller: &Controller) -> Result<Progress> {
     let mut state = State::load(io)?;
     let now = io.ms();
-    if let Phase::Asleep { visits, wake_at } = state.phase
+    if trigger != Trigger::External
+        && let Phase::Asleep { visits, wake_at } = state.phase
         && visits == counter(io, "visits")?
         && wake_at.is_none_or(|t| t > now)
     {
         io.arm(wake_at.unwrap_or(now + 86_400_000) as f64).await?;
-        return Ok(false);
+        return Ok(Progress::Waiting);
     }
     let since = *state.waiting_since.get_or_insert(now);
     let expired = !(since..since + COLD_WAKE_MS).contains(&now);
-    if expired && visit {
+    if expired && trigger != Trigger::Scheduled {
         state.waiting_since = Some(now);
     }
     state.save(io)?;
     io.arm((now + 60_000) as f64).await?;
-    if expired && visit {
+    if expired && trigger == Trigger::Visit {
         return Err(JsValue::NULL);
     }
     let until = if expired {
@@ -388,14 +443,15 @@ async fn reconcile(io: &Io, visit: bool, controller: &Controller) -> Result<bool
     } else {
         (now + 15_000).min(since + COLD_WAKE_MS)
     };
-    let until = if !visit && controller.background.get() != 0 {
+    let until = if trigger == Trigger::Scheduled && controller.background.get() != 0 {
         until + BACKGROUND_DRAIN_MS
     } else {
         until
     };
-    let ready = state.check(io, until, visit, controller).await?;
+    let progress = state.check(io, until, trigger, controller).await?;
+    let ready = matches!(progress, Progress::Ready);
     if !ready && (matches!(state.phase, Phase::Asleep { .. }) || state.waiting_since.is_none()) {
-        return Ok(false);
+        return Ok(progress);
     }
     if io.ms() >= until || io.ms() < now {
         return Err(JsValue::NULL);
@@ -403,7 +459,7 @@ async fn reconcile(io: &Io, visit: bool, controller: &Controller) -> Result<bool
     if !ready && !expired {
         io.arm((io.ms() + 5_000) as f64).await?;
     }
-    Ok(ready)
+    Ok(progress)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -483,20 +539,69 @@ impl Controller {
                 return Ok(true);
             }
         }
-        if paused(&io)? || self.busy.replace(true) {
+        let trigger = if visit {
+            Trigger::Visit
+        } else {
+            Trigger::Scheduled
+        };
+        if paused(&io)? || self.busy.get() {
             return Ok(false);
         }
-        self.ready_until.set(0);
-        let result = reconcile(&io, visit, self).await;
-        self.draining.set(false);
-        self.busy.set(false);
+        let result = self.run_cycle(&io, trigger).await;
         if paused(&io)? {
             return Err(JsValue::NULL);
         }
-        if matches!(result, Ok(true)) {
+        let ready = matches!(result?, Progress::Ready);
+        if ready {
             self.ready_until.set(io.ms() + 10_000);
         }
-        result
+        Ok(ready)
+    }
+
+    pub async fn external_wake(&self, io: Io, timestamp: &str) -> Result<u16> {
+        let signed_at = timestamp.parse().map_err(|_| JsValue::NULL)?;
+        // Let an active cycle finish before interpreting its state or opening
+        // a new attempt. A busy controller is a temporary refusal.
+        for _ in 0..40 {
+            if paused(&io)? {
+                return Ok(409);
+            }
+            if !self.busy.get() {
+                break;
+            }
+            io.delay(50).await;
+        }
+        if paused(&io)? || io.read("machine")?.as_deref() != Some(&io.setting("BOAT_MACHINE_ID")) {
+            return Ok(409);
+        }
+        if self.busy.get() {
+            return Ok(503);
+        }
+        let attempt = Attempt::new(&io, signed_at);
+        if let Some(status) = Attempt::load(&io)?.and_then(|last| last.coalesce(&attempt)) {
+            return Ok(status);
+        }
+        // Persist the attempt before any provider I/O so an interrupted
+        // request or object restart still preserves the cooldown.
+        attempt.save(&io)?;
+        let result = self.run_cycle(&io, Trigger::External).await;
+        if paused(&io)? {
+            return Ok(409);
+        }
+        match result {
+            Ok(progress) => {
+                attempt.accept(&io)?;
+                Ok(if matches!(progress, Progress::Started) {
+                    202
+                } else {
+                    200
+                })
+            }
+            Err(_) => {
+                io.external_wake_failed();
+                Ok(503)
+            }
+        }
     }
 
     pub fn background_available(&self, io: &Io, quiet_read: bool) -> Result<bool> {
@@ -675,11 +780,23 @@ impl Controller {
         if let Some(wake) = crate::wake::observation(io, &machine)? {
             status["lastHomeWake"] = wake;
         }
+        if let Some(at) = Attempt::load(io)?.and_then(|wake| wake.observation(io, &machine)) {
+            status["lastExternalWake"] = json!(at);
+        }
         Ok(status.to_string())
     }
 }
 
 impl Controller {
+    async fn run_cycle(&self, io: &Io, trigger: Trigger) -> Result<Progress> {
+        self.busy.set(true);
+        self.ready_until.set(0);
+        let result = reconcile(io, trigger, self).await;
+        self.draining.set(false);
+        self.busy.set(false);
+        result
+    }
+
     async fn drain_background(&self, io: &Io, visits: u64, until: i64) -> Result<bool> {
         let end = (io.ms() + BACKGROUND_DRAIN_MS).min(until - 3000);
         // The drain excludes new lending traffic. Let admitted requests end

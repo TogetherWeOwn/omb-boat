@@ -4,6 +4,7 @@ mod backup;
 pub mod boat;
 mod bot_link;
 mod desktop;
+mod external_wake;
 mod home;
 mod http;
 mod lending;
