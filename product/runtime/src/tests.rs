@@ -1668,3 +1668,121 @@ async fn files_and_sandbox_recovery_stays_closed_until_post_start_verification_p
     assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
     fixture.assert_start_is_idempotent(&app).await;
 }
+
+#[tokio::test]
+async fn image_switch_recreates_over_the_same_sandbox_and_files_then_restores_exact_config() {
+    let fixture = Fixture::files().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    let config = root.join("runtime.json");
+    let docker = root.join("docker");
+    let before = fixture.trace("runtime.json");
+    let old = crate::container::IMAGE;
+    let new = format!("{}@sha256:{}", crate::config::STOCK, "a".repeat(64));
+    let change = |rollback| crate::image::change(&config, &docker, old, &new, rollback);
+    let mut home = fixture.start().await;
+    write(root, "data/keep", "preserved", 0o600);
+    assert_eq!(home.native(true).await, StatusCode::OK);
+    assert!(change(false).await.is_err(), "consent must block removal");
+    assert!(!fixture.trace("docker-actions").contains("stop"));
+    assert_eq!(home.thaw(FIRST).await, StatusCode::OK);
+    change(false).await.unwrap();
+    (&mut home.serve).await.unwrap();
+    assert_eq!(fixture.trace("runtime.json.pre-upgrade"), before);
+    assert_eq!(Config::load(&config).unwrap().paths.image(), new);
+    let mut upgraded = fixture.start().await;
+    assert_eq!(upgraded.health().await, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&fixture.trace("docker.json")).unwrap()["image"],
+        new
+    );
+    change(true).await.unwrap();
+    (&mut upgraded.serve).await.unwrap();
+    assert_eq!(fixture.trace("runtime.json"), before);
+    let restored = fixture.start().await;
+    assert_eq!(restored.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("data/keep"), "preserved");
+    assert_eq!(
+        fixture.trace("docker-actions"),
+        "start\nstop\nrm\nstart\nstop\nrm\nstart\n"
+    );
+    fixture.interrupt(restored).await;
+}
+
+#[tokio::test]
+async fn only_immutable_stock_images_are_accepted() {
+    let fixture = Fixture::new().await;
+    let root = fixture.temp.path();
+    let mut settings: Value = serde_json::from_str(&fixture.trace("runtime.json")).unwrap();
+    for invalid in [
+        Value::Null,
+        json!(""),
+        json!("--help"),
+        json!("ghcr.io/milind-soni/openmausbot-cloud-home:latest"),
+        json!(format!("elsewhere@sha256:{}", "b".repeat(64))),
+        json!(format!(
+            "{}@sha256:{}",
+            crate::config::STOCK,
+            "G".repeat(64)
+        )),
+    ] {
+        settings["image"] = invalid;
+        write(root, "runtime.json", &settings.to_string(), 0o600);
+        assert!(Config::load(&root.join("runtime.json")).is_err());
+    }
+}
+
+#[tokio::test]
+async fn image_switch_rejects_a_foreign_container_and_stale_startup() {
+    let fixture = Fixture::new().await;
+    let root = fixture.temp.path();
+    let config = root.join("runtime.json");
+    let docker = root.join("docker");
+    let old = crate::container::IMAGE;
+    let new = format!("{}@sha256:{}", crate::config::STOCK, "b".repeat(64));
+    let stale = Config::load(&config).unwrap();
+    let mut home = fixture.start().await;
+    let mut state: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    state["label"] = json!("foreign");
+    write(root, "docker.json", &state.to_string(), 0o600);
+    assert!(
+        crate::image::change(&config, &docker, old, &new, false)
+            .await
+            .is_err()
+    );
+    (&mut home.serve).await.unwrap();
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    assert_eq!(Config::load(&config).unwrap().paths.image(), old);
+    state["label"] = json!("home-v1");
+    write(root, "docker.json", &state.to_string(), 0o600);
+    crate::image::change(&config, &docker, old, &new, false)
+        .await
+        .unwrap();
+    assert!(
+        crate::serve(
+            stale,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            fixture.home,
+            &docker,
+            |_| panic!("old image started")
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fixture.trace("docker-actions"), "start\nstop\nrm\n");
+    write(root, "cold-daemon", "", 0o600);
+    let upgraded = fixture.start().await;
+    assert_eq!(upgraded.health().await, StatusCode::OK);
+    assert!(fixture.trace("pull-actions").contains("pull"));
+    let mut saved: Value =
+        serde_json::from_str(&fixture.trace("runtime.json.pre-upgrade")).unwrap();
+    saved["sandbox"] = json!(true);
+    write(root, "runtime.json.pre-upgrade", &saved.to_string(), 0o600);
+    assert!(
+        crate::image::change(&config, &docker, old, &new, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(upgraded.health().await, StatusCode::OK);
+    fixture.interrupt(upgraded).await;
+}

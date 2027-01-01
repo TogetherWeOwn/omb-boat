@@ -17,7 +17,7 @@ use crate::sandbox::{self, SandboxInspect};
 
 const NAME: &str = "omb-boat-runtime-home";
 const LABEL: &str = "org.togetherweown.omb-runtime=home-v1";
-const IMAGE: &str = "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767";
+pub(crate) const IMAGE: &str = "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767";
 const INSPECT: &str = concat!(
     r#"{"id":{{json .Id}},"image":{{json .Config.Image}},"label":{{json (index .Config.Labels "org.togetherweown.omb-runtime")}},"#,
     r#""restart":{{json .HostConfig.RestartPolicy.Name}},"state":{{json .State}},"mounts":{{json .Mounts}},"ports":{{json .HostConfig.PortBindings}},"network":{{json .HostConfig.NetworkMode}},"env":{{json .Config.Env}},"#,
@@ -242,7 +242,7 @@ impl Container {
                 }
                 return Ok((id, host_files(settings, docker, deadline).await?));
             }
-            ensure_image(docker, &docker_config, deadline).await?;
+            ensure_image(docker, &docker_config, settings.image(), deadline).await?;
             let files = host_files(settings, docker, deadline).await?;
             let created = create_managed(settings, docker, &docker_config, deadline).await;
             if let Some(id) = find_managed(docker, &docker_config, deadline).await? {
@@ -279,7 +279,7 @@ impl Container {
     fn validate_home(&self, observed: &Inspect, settings: &Settings) -> Result<()> {
         ensure!(
             observed.id == self.id
-                && observed.image == IMAGE
+                && observed.image == settings.image()
                 && observed.label == "home-v1"
                 && observed.network == "bridge"
                 && observed.ports
@@ -316,20 +316,10 @@ impl Container {
         preserve_pause: bool,
         deadline: Instant,
     ) -> Result<()> {
-        if settings.files_mount || settings.sandbox {
-            let docker_config = settings.state_dir.join("docker-cli");
-            validate_docker_config(&docker_config)?;
-            let id = find_managed(docker, &docker_config, deadline)
+        if settings.files_mount || settings.sandbox || settings.image.is_some() {
+            let container = Self::existing(settings, docker, deadline)
                 .await?
                 .context("Home absent")?;
-            let container = Self {
-                files: host_files(settings, docker, deadline).await?,
-                data_dir: settings.data_dir.clone(),
-                docker: docker.to_owned(),
-                docker_config,
-                sandbox: settings.sandbox,
-                id,
-            };
             let observed = container.inspect_until(deadline).await?;
             container.validate_home(&observed, settings)?;
             if container.sandbox {
@@ -337,6 +327,71 @@ impl Container {
             }
             container.verify_state(deadline, preserve_pause).await?;
         }
+        Ok(())
+    }
+
+    async fn existing(
+        settings: &Settings,
+        docker: &Path,
+        deadline: Instant,
+    ) -> Result<Option<Self>> {
+        let docker_config = settings.state_dir.join("docker-cli");
+        validate_docker_config(&docker_config)?;
+        let Some(id) = find_managed(docker, &docker_config, deadline).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            files: host_files(settings, docker, deadline).await?,
+            data_dir: settings.data_dir.clone(),
+            docker: docker.to_owned(),
+            docker_config,
+            sandbox: settings.sandbox,
+            id,
+        }))
+    }
+
+    pub async fn remove_for_switch(
+        settings: &Settings,
+        docker: &Path,
+        rollback: bool,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let Some(container) = Self::existing(settings, docker, deadline).await? else {
+            ensure!(rollback, "Home absent before switch");
+            return Ok(());
+        };
+        let observed = container.inspect_until(deadline).await?;
+        container.validate_home(&observed, settings)?;
+        ensure!(!observed.state.paused, "Home is frozen");
+        if observed.state.running {
+            container
+                .check_files(&observed.state, true, deadline)
+                .await?;
+            capture_until(
+                docker_command(docker, &container.docker_config).args([
+                    "container",
+                    "stop",
+                    "--time",
+                    "60",
+                    &container.id,
+                ]),
+                deadline,
+            )
+            .await?;
+        }
+        let stopped = container.inspect_until(deadline).await?;
+        container.validate_home(&stopped, settings)?;
+        ensure!(
+            !stopped.state.running && !stopped.state.paused,
+            "Home did not stop"
+        );
+        container.effect_until("rm", deadline).await?;
+        ensure!(
+            find_managed(docker, &container.docker_config, deadline)
+                .await?
+                .is_none(),
+            "Home still present"
+        );
         Ok(())
     }
 
@@ -610,10 +665,10 @@ async fn find_managed(docker: &Path, config: &Path, deadline: Instant) -> Result
     Ok(Some(id.to_owned()))
 }
 
-async fn ensure_image(docker: &Path, config: &Path, deadline: Instant) -> Result<()> {
+async fn ensure_image(docker: &Path, config: &Path, image: &str, deadline: Instant) -> Result<()> {
     let inspect = || async {
         capture_until(
-            docker_command(docker, config).args(["image", "inspect", "--format", "{{.Id}}", IMAGE]),
+            docker_command(docker, config).args(["image", "inspect", "--format", "{{.Id}}", image]),
             deadline.min(Instant::now() + COMMAND_TIMEOUT),
         )
         .await
@@ -624,7 +679,7 @@ async fn ensure_image(docker: &Path, config: &Path, deadline: Instant) -> Result
 
     eprintln!("Home startup: pulling the pinned stock image");
     let pulled = capture_until(
-        docker_command(docker, config).args(["image", "pull", "--quiet", IMAGE]),
+        docker_command(docker, config).args(["image", "pull", "--quiet", image]),
         deadline,
     )
     .await;
@@ -686,7 +741,7 @@ async fn create_managed(
     };
     create.args(["--restart", restart]);
     capture_until(
-        create.arg(IMAGE),
+        create.arg(settings.image()),
         deadline.min(Instant::now() + COMMAND_TIMEOUT),
     )
     .await
