@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto"
+import { runInNewContext } from "node:vm"
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { Miniflare, convertV4MiniflareOptions, Response, WebSocketPair } from "miniflare"
@@ -334,7 +335,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
         const mac=createHmac("sha256",bindings.OMB_CLOUD_BOOTSTRAP_SECRET).update(canonical).digest("base64url")
         assert.equal(req.headers.get("x-omb-cloud-signature"),"v1="+mac)
         assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
-        if (lab.report && ["/api/cloud/health","/api/cloud/isolation","/api/cloud/box"].includes(url.pathname)) {
+        if (lab.report && ["/api/cloud/health","/api/cloud/box"].includes(url.pathname)) {
           assert.equal(req.method,"GET")
           return lab.report(url.pathname)
         }
@@ -1091,7 +1092,7 @@ test("concurrent visits, ambiguous resume, eviction and delayed health",async t=
   lab.resumeStatus=502
   for(const r of await Promise.all([lab.visit(),lab.visit()])) {
     assert.equal(r.status,503)
-    assert.equal(r.headers.get("refresh"),"3")
+    assert.equal(r.headers.get("refresh"),"5")
   }
   await lab.restart()
   assert.equal((await lab.visit()).status,503)
@@ -1263,7 +1264,7 @@ test("read-only evidence and bounded reconciliation after an interrupted dispatc
   await lab.restart(91000)
   const waiting=await lab.visit()
   assert.equal(waiting.status,503)
-  assert.equal(waiting.headers.get("refresh"),"3")
+  assert.equal(waiting.headers.get("refresh"),"5")
   await lab.visit()
   assert.equal((await status()).resumeRequests,1)
   await lab.restart(97000)
@@ -1653,7 +1654,7 @@ for(const status of [200,502])test("cold recovery probes independently and holds
   await lab.restart(174000)
   const waiting=await lab.visit("/app")
   assert.equal(waiting.status,503)
-  assert.equal(waiting.headers.get("refresh"),"3")
+  assert.equal(waiting.headers.get("refresh"),"5")
   await lab.restart(350000)
   await lab.tick()
   assert.equal(count("/commands"),1)
@@ -2629,7 +2630,7 @@ test("stock browser polls leave Home's activity and edge storage alone",async t=
     assert.equal(r.status,200)
     await r.text()
     assert.deepEqual(lab.calls.slice(before).map(c=>c.path+c.search),[
-      "/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID,"/api/cloud/power",path,
+      "/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID,"/api/cloud/power?idleMinutes=10",path,
     ])
     assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),"1")
     assert.equal(lab.calls.at(-1).headers.get("cookie"),lab.session+"; _port_auth=synthetic-port")
@@ -2695,7 +2696,7 @@ test("only current origin-bound browser, desktop and phone grants enter quiet re
     await r.text()
     const calls=lab.calls.slice(before)
     assert.deepEqual(calls.map(c=>c.path+c.search),[
-      "/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID,"/api/cloud/power",path,
+      "/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID,"/api/cloud/power?idleMinutes=10",path,
     ])
     const sent=calls.at(-1).headers
     assert.equal(sent.get("x-omb-background"),"1")
@@ -4621,7 +4622,7 @@ function assertPrivate(body) {
   assert.doesNotMatch(body,/omb_sess_|omb_pair_|__Host-omb-edge|pauseId|lastActivation|sha256|signatureHash/i)
 }
 
-async function ownerDocument(response,status,script=true) {
+async function ownerDocument(response,status) {
   assert.equal(response.status,status)
   assert.equal(response.headers.get("x-robots-tag"),"noindex, nofollow")
   assert.match(response.headers.get("cache-control"),/no-store/)
@@ -4631,7 +4632,7 @@ async function ownerDocument(response,status,script=true) {
     assert.ok(csp.includes(directive))
   }
   assert.doesNotMatch(csp,/unsafe-|https?:/)
-  for (const tag of script ? ["style","script"] : ["style"]) {
+  for (const tag of ["style","script"]) {
     const source=text.split("<"+tag+">")[1].split("</"+tag+">")[0]
     assert.ok(csp.includes(tag+"-src 'sha256-"+createHash("sha256").update(source).digest("base64")+"'"))
   }
@@ -4662,12 +4663,15 @@ test("owner login keeps a safe destination through the prompt, cold wake and sto
   const cookie=login.headers.get("set-cookie").split(";")[0]
   const open=()=>lab.send(path,{headers:{...navigationHeaders,cookie},redirect:"manual"},bookmark)
   const waiting=await open()
-  assert.equal(waiting.headers.get("refresh"),"3")
-  assert.equal(waiting.headers.get("retry-after"),"3")
-  const body=await ownerDocument(waiting,503,false)
+  assert.equal(waiting.headers.get("refresh"),"5")
+  assert.equal(waiting.headers.get("retry-after"),"5")
+  assert.match(waiting.headers.get("content-security-policy"),/connect-src 'self'/)
+  const body=await ownerDocument(waiting,503)
   assert.match(body,/Waking your Home…/)
   assert.ok(body.includes('href="'+escaped+'"'))
-  assert.ok(!body.toLowerCase().includes("<script"))
+  assert.ok(body.includes('fetch("/_omb/ready"'))
+  assert.ok(body.includes('location.replace(retryLink.getAttribute("href"))'))
+  assert.ok(body.includes("setInterval(check, 1000)"))
   assert.equal((await lab.send(path,{headers:{cookie,accept:"application/json"}},bookmark)).headers.get("refresh"),null)
   lab.machine.state="idle"
   const paired=await open()
@@ -4707,7 +4711,8 @@ test("owner dashboard and logout enforce host-bound cookies, POST origins and ze
     assert.match(page.headers.get("content-security-policy"),/connect-src 'self'/)
     assert.equal(page.headers.get("referrer-policy"),"same-origin")
     const html=await ownerDocument(page,200)
-    for (const text of ["Refresh","Wake Home Now","Back to Home","Pair Android","Sign Out","/_omb/logout"]) {
+    for (const text of ["Refresh","Wake Home Now","Back to Home","Pair Android","Sign Out","/_omb/logout",
+      "Idle sleep","Stay awake 2h","Allow sleep","Awake Time &amp; Sleep Efficiency","/_omb/manage/settings"]) {
       assert.ok(html.includes(text))
     }
     if (site===origin) {
@@ -4821,10 +4826,7 @@ test("owner dashboard projects signed live reports, handles pinned box and drops
   assert.deepEqual(live,{status:"awake",disk:{totalBytes:9000,freeBytes:1500},clock:{errorMs:-5},
     box:"bwrap",checks:{passed:5,total:7,warnings:1},seccomp:"on",power:{idle:false,busy:1,nextDueAt:lab.power.nextDueAt}})
   assert.deepEqual(lab.calls.slice(n).map(c=>c.path),["/api/v1/sandboxes/"+lab.machine.id,
-    "/api/cloud/power","/api/cloud/health","/api/cloud/isolation"])
-  lab.report=path=>path.endsWith("isolation") ? new Response(null,{status:404}) : reports(path)
-  assert.deepEqual(await read(),live)
-  assert.equal(lab.calls.at(-1).path,"/api/cloud/box")
+    "/api/cloud/power","/api/cloud/health","/api/cloud/box"])
   for (const reply of [()=>new Response("private-report",{status:500}),()=>new Response("x".repeat(65537)),()=>Response.json({})]) {
     lab.report=reply
     assert.deepEqual(await read(),{status:"unavailable"})
@@ -4904,7 +4906,7 @@ test("owner dashboard releases live admission on a stalled report and recovers o
   await lab.idle()
   const gate=Promise.withResolvers()
   lab.report=async path=>{
-    if (path.endsWith("isolation")) await gate.promise
+    if (path.endsWith("/box")) await gate.promise
     return reports(path)
   }
   try {
@@ -4927,6 +4929,8 @@ test("owner dashboard does not contact Home during a protected stop",{timeout:80
     const n=lab.calls.length
     const data=await (await lab.visit(dashboardPath)).json()
     assert.equal(data.phase,"stopping")
+    assert.equal((await lab.visit(settingsPath,settingsRequest({stayAwakeMinutes:120}))).status,409)
+    assert.deepEqual(await (await lab.visit(readyPath)).json(),{ready:false,phase:"stopping"})
     assert.deepEqual(data.home,{status:"asleep"})
     assert.equal(lab.calls.length,n)
   } finally { gate.resolve() }
@@ -4948,4 +4952,257 @@ test("owner dashboard bounds a stalled R2 listing and tolerates an alarm read fa
   assert.equal(data.wakeAt,null)
   assert.deepEqual(data.r2,{available:false})
   assert.equal(data.home.status,"awake")
+})
+
+const readyPath="/_omb/ready"
+const settingsPath=manage+"/settings"
+const settingsRequest=(value,site=origin)=>({
+  method:"POST",headers:{origin:site,"content-type":"application/json"},
+  body:typeof value==="string" ? value : JSON.stringify(value),
+})
+const dashboard=async visit=>(await visit(dashboardPath)).json()
+
+test("owner readiness and settings require canonical routes and host-bound owner authorization",async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark,metrics:true,probeAlarm:true})
+  for (const site of [origin,bookmark]) {
+    const visit=await lab.login(site)
+    const other=site===origin ? bookmark : origin
+    const post=settingsRequest({idleMinutes:5},site)
+    for (const [path,opts] of [[readyPath,{}],[settingsPath,post]]) {
+      assert.equal((await lab.send(path,opts,site)).status,403)
+      assert.equal((await lab.controller(site+path,opts)).status,403)
+      assert.equal((await visit(path,opts,other)).status,403)
+      assert.equal((await visit(path+"?x",opts)).status,403)
+      assert.equal((await visit(path.replace("_","%5F"),opts)).status,403)
+      for (const extra of [{origin:other},{"sec-fetch-site":"cross-site"},{cookie:desktopCookie},
+        {authorization:"Bearer "+bindings.EXPORT_KEY},{"content-encoding":"gzip"}]) {
+        assert.equal((await visit(path,{...opts,headers:{...opts.headers,...extra}})).status,403)
+      }
+    }
+    assert.equal((await visit(settingsPath)).status,403)
+    assert.equal((await visit(readyPath,post)).status,403)
+    for (const headers of [{"content-type":"application/json"},{origin:site,"content-type":"text/plain"}]) {
+      assert.equal((await visit(settingsPath,{...post,headers})).status,403)
+    }
+    const response=await visit(readyPath)
+    assert.match(response.headers.get("cache-control"),/no-store/)
+    assert.equal(response.headers.get("x-robots-tag"),"noindex, nofollow")
+    assert.deepEqual(await response.json(),{ready:false,phase:"asleep"})
+    assert.equal((await visit(settingsPath,post)).status,204)
+  }
+  assert.equal((await lab.status()).visits,0)
+  assert.equal(await lab.alarm(),null)
+  assert.equal(lab.calls.length,0)
+})
+
+test("owner readiness completes an interrupted wake without extra visits, resumes or idle stops",async t=>{
+  const lab=await fixture(t,{metrics:true,probeAlarm:true,bookmarkOrigin:bookmark})
+  const visit=await lab.login(bookmark)
+  const poll=async()=>(await visit(readyPath)).json()
+  const starting={ready:false,phase:"starting"}
+  assert.equal((await visit("/app")).status,503)
+  const retry=await lab.alarm()
+  assert.deepEqual(await poll(),starting)
+  assert.equal(await lab.alarm(),retry)
+  await lab.restart(100_000)
+  assert.deepEqual(await poll(),starting)
+  lab.machine.state="idle"
+  lab.health={}
+  assert.deepEqual(await poll(),starting)
+  assert.deepEqual(await poll(),starting)
+  lab.health={app:"openmausbot"}
+  lab.power={idle:true,busy:[]}
+  assert.deepEqual(await poll(),{ready:true,phase:"awake"})
+  const alarm=await lab.alarm()
+  assert.deepEqual(await poll(),{ready:true,phase:"awake"})
+  assert.equal(await lab.alarm(),alarm)
+  assert.equal((await lab.status()).visits,1)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/commands")).length,1)
+  assert.ok(!lab.calls.some(c=>c.path.endsWith("/sleep")))
+  assert.equal((await visit("/app")).status,200)
+  await lab.restart(110_000)
+  assert.deepEqual(await poll(),{ready:true,phase:"awake"})
+  assert.equal(await lab.alarm(),alarm)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  const n=lab.calls.length
+  assert.deepEqual(await poll(),{ready:false,phase:"paused"})
+  assert.equal(lab.calls.length,n)
+})
+
+test("readiness cannot retry a refused paid start or wake an archived Home",async t=>{
+  const lab=await fixture(t,{metrics:true})
+  const visit=await lab.login()
+  lab.capacity.nextStartDollars=1
+  assert.equal((await visit("/app")).status,503)
+  lab.capacity=limits()
+  assert.equal((await (await visit(readyPath)).json()).ready,false)
+  assert.equal((await lab.status()).resumeRequests,0)
+  await lab.idle()
+  await lab.tick()
+  await lab.tick()
+  const n=lab.calls.length
+  assert.deepEqual(await (await visit(readyPath)).json(),{ready:false,phase:"asleep"})
+  assert.equal(lab.calls.length,n)
+})
+
+test("power settings reject ambiguous inputs and sign the chosen idle time on reads and sleep",async t=>{
+  const lab=await fixture(t,{metrics:true})
+  await lab.idle()
+  const save=value=>lab.visit(settingsPath,settingsRequest(value))
+  const prefs=async()=>(await dashboard(lab.visit)).powerPrefs
+  assert.deepEqual(await prefs(),{idleMinutes:10,stayAwakeUntil:null})
+  assert.equal(lab.calls.find(c=>c.path==="/api/cloud/power").search,"?idleMinutes=10")
+  for (const value of [{},{idleMinutes:"5"},{idleMinutes:null},{idleMinutes:5.5},{idleMinutes:1440},
+    {stayAwakeUntil:123},{stayAwakeMinutes:null},{stayAwakeMinutes:1},{stayAwakeMinutes:-120},
+    {idleMinutes:30,extra:"private-report"},[5,120],'{"idleMinutes":5,"idleMinutes":10}',"{"," ".repeat(256)+"{}"]) {
+    assert.equal((await save(value)).status,400)
+  }
+  assert.deepEqual(await prefs(),{idleMinutes:10,stayAwakeUntil:null})
+  lab.refuse=true
+  for (const idleMinutes of [5,10,30]) {
+    assert.equal((await save({idleMinutes})).status,204)
+    await lab.restart()
+    assert.deepEqual(await prefs(),{idleMinutes,stayAwakeUntil:null})
+    const n=lab.calls.length
+    await lab.tick()
+    const calls=lab.calls.slice(n)
+    assert.equal(calls.find(c=>c.path==="/api/cloud/power").search,"?idleMinutes="+idleMinutes)
+    assert.deepEqual(JSON.parse(calls.find(c=>c.path.endsWith("/sleep")).body),{idleMinutes})
+  }
+  assert.equal((await lab.status()).visits,1)
+})
+
+test("stay awake holds an idle Home, renews TTL and expires across restarts without overriding pause",async t=>{
+  const lab=await fixture(t,{metrics:true})
+  await lab.idle()
+  const save=value=>lab.visit(settingsPath,settingsRequest(value))
+  const before=Date.now()
+  assert.equal((await save({idleMinutes:30,stayAwakeMinutes:120})).status,204)
+  const deadline=Date.now()+7200000
+  assert.equal((await save({idleMinutes:5})).status,204)
+  const prefs=(await dashboard(lab.visit)).powerPrefs
+  assert.equal(prefs.idleMinutes,5)
+  assert.ok(prefs.stayAwakeUntil>=before+7200000 && prefs.stayAwakeUntil<=deadline)
+  assert.equal((await save({stayAwakeMinutes:0})).status,204)
+  assert.deepEqual((await dashboard(lab.visit)).powerPrefs,{idleMinutes:5,stayAwakeUntil:null})
+  assert.equal((await save({stayAwakeMinutes:120})).status,204)
+  lab.machine.archiveAfter=new Date(Date.now()+300000).toISOString()
+  await lab.restart()
+  await lab.tick()
+  assert.equal(lab.calls.filter(c=>c.method==="PATCH").length,1)
+  assert.ok(!lab.calls.some(c=>c.path.endsWith("/sleep")))
+  lab.noWrites=true
+  await lab.restart(7201000)
+  lab.machine.archiveAfter=new Date(Date.now()+8101000).toISOString()
+  lab.report=reports
+  const expired=await dashboard(lab.visit)
+  assert.equal(expired.powerPrefs.stayAwakeUntil,null)
+  assert.equal(expired.home.status,"awake")
+  lab.noWrites=false
+  await lab.restart(7201000)
+  lab.due=null
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
+  await lab.tick()
+  const n=lab.calls.length
+  assert.equal((await dashboard(lab.visit)).powerPrefs.stayAwakeUntil,null)
+  assert.equal((await save({stayAwakeMinutes:120})).status,204)
+  await lab.tick()
+  assert.equal((await lab.admin("pause",{})).status,200)
+  assert.equal((await save({stayAwakeMinutes:120})).status,409)
+  await lab.tick()
+  assert.equal(lab.calls.length,n)
+})
+
+test("a stay-awake update overtaking a delayed power read prevents sleep",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  const gate=Promise.withResolvers()
+  const reading=Promise.withResolvers()
+  lab.onPower=async()=>{reading.resolve(); await gate.promise}
+  const tick=lab.tick()
+  await reading.promise
+  try {
+    assert.equal((await lab.visit(settingsPath,settingsRequest({stayAwakeMinutes:120}))).status,204)
+  } finally { gate.resolve() }
+  await tick
+  assert.ok(!lab.calls.some(c=>c.path.endsWith("/sleep")))
+})
+
+test("awake ledger records one interval per wake, closes on stop and pause, and survives eviction",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  const usage=async()=>(await dashboard(lab.visit)).usage
+  assert.equal((await usage()).intervals,1)
+  await lab.restart(60000)
+  await lab.tick()
+  const closed=await usage()
+  assert.ok(closed.awakeMs24h>=60000 && closed.awakeMs24h<90000)
+  await lab.restart(120000)
+  await lab.tick()
+  const sleeping=await usage()
+  assert.equal(sleeping.awakeMs24h,closed.awakeMs24h)
+  assert.ok(sleeping.sleepPercent30d>40 && sleeping.sleepPercent30d<60)
+  assert.ok(Object.values(sleeping).every(Number.isFinite))
+  await lab.visit("/app")
+  lab.machine.state="idle"
+  assert.equal((await lab.visit("/app")).status,200)
+  await lab.restart(180000)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  const paused=await usage()
+  assert.equal(paused.intervals,2)
+  assert.ok(paused.awakeMs7d>=closed.awakeMs24h+60000)
+  await lab.restart(240000)
+  assert.equal((await usage()).awakeMs30d,paused.awakeMs30d)
+})
+
+test("the hashed poller skips overlapping checks, retries errors and navigates once when ready",async t=>{
+  const lab=await fixture(t)
+  const visit=await lab.login()
+  const path="/inbox?q=first&sort=old"
+  const html=await ownerDocument(await visit(path),503)
+  const source=html.split("<script>")[1].split("</script>")[0]
+  const delayed=Promise.withResolvers()
+  let tick, count=0
+  const destinations=[]
+  runInNewContext(source,{
+    document:{querySelector:selector=>selector===".retry" && {getAttribute:name=>name==="href" && path}},
+    location:{replace:value=>destinations.push(value)},
+    setInterval(callback,ms) { assert.equal(ms,1000); tick=callback; return 1 },
+    clearInterval(id) { assert.equal(id,1); tick=null },
+    fetch(url) {
+      assert.equal(url,readyPath)
+      count++
+      if (count===1) return delayed.promise
+      return Response.json({ready:count===3})
+    },
+  })
+  const pending=tick()
+  await tick()
+  assert.equal(count,1)
+  delayed.reject(Error("offline"))
+  await pending
+  await tick()
+  assert.deepEqual(destinations,[])
+  await tick()
+  assert.deepEqual(destinations,[path])
+  assert.equal(tick,null)
+})
+
+test("replacement keeps prior awake time and opens a new interval only after confirmation",async t=>{
+  const lab=await maintenance(t)
+  await lab.restart(60000)
+  await lab.beginPause()
+  const prior=(await dashboard(lab.visit)).usage
+  assert.equal(prior.intervals,1)
+  assert.ok(prior.awakeMs30d>=60000)
+  lab.machine.id=replacement
+  await lab.restart(120000)
+  assert.equal((await lab.activate()).status,200)
+  const before=(await dashboard(lab.visit)).usage
+  assert.equal(before.awakeMs30d,prior.awakeMs30d)
+  assert.equal(before.intervals,1)
+  assert.equal((await lab.visit("/app")).status,200)
+  assert.equal((await dashboard(lab.visit)).usage.intervals,2)
 })

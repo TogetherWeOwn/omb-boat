@@ -5,6 +5,7 @@ use wasm_bindgen::prelude::*;
 
 const STYLE: &str = include_str!("owner.css");
 const LOGIN: &str = include_str!("login.js");
+const WAKE: &str = include_str!("wake.js");
 const MANAGE: &str = include_str!("manage.js");
 const BRAND: &str = r#"<div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 10 12 3l9 7v10H3z"/><path d="M9 20v-7h6v7"/></svg>OpenMausBot</div>"#;
 
@@ -35,13 +36,15 @@ pub fn owner_csp(manage: bool, waiting: bool) -> String {
         "default-src 'none'; style-src 'sha256-{}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         hash(STYLE)
     );
-    if !waiting {
-        policy.push_str(&format!(
-            "; script-src 'sha256-{}'",
-            hash(if manage { MANAGE } else { LOGIN })
-        ));
-    }
-    if manage {
+    let script = if waiting {
+        WAKE
+    } else if manage {
+        MANAGE
+    } else {
+        LOGIN
+    };
+    policy.push_str(&format!("; script-src 'sha256-{}'", hash(script)));
+    if manage || waiting {
         policy.push_str("; connect-src 'self'");
     }
     policy
@@ -75,11 +78,11 @@ pub fn waking_page(path: &str) -> String {
             r#"<main class="single card">{BRAND}
 <div class="spinner" aria-hidden="true"></div>
 <h1 role="status">Waking your Home…</h1>
-<p>Home is starting. We’ll check again in three seconds and take you back to your page when it’s ready.</p>
+<p>Home is starting. We’ll take you back to your page when it’s ready.</p>
 <a class="retry" href="{}">Try now <span aria-hidden="true">→</span></a></main>"#,
             attribute(path)
         ),
-        "",
+        WAKE,
     )
 }
 

@@ -16,6 +16,8 @@ pub enum Route {
     Manage,
     ManageData,
     ManageWake,
+    ManageSettings,
+    Ready,
     Visit,
     Android,
     PairPage,
@@ -386,6 +388,16 @@ impl Request {
                 match (self.method.as_str(), self.path.as_str()) {
                     ("GET", "/_omb/manage") if !owner_session => return Route::Prompt,
                     ("GET", "/_omb/manage") => return Route::Manage,
+                    ("GET", "/_omb/ready") if owner_session => return Route::Ready,
+                    ("POST", "/_omb/manage/settings")
+                        if owner_session
+                            && !self.content_type.contains(',')
+                            && self.content_type.split(';').next().is_some_and(|s| {
+                                s.trim().eq_ignore_ascii_case("application/json")
+                            }) =>
+                    {
+                        return Route::ManageSettings;
+                    }
                     ("GET", "/_omb/manage/data") if owner_session => return Route::ManageData,
                     ("POST", "/_omb/manage/wake") if owner_session => return Route::ManageWake,
                     ("POST", "/_omb/logout") if owner_session => return Route::Logout,
