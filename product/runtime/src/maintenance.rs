@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
-use tokio::time::Instant;
+use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
@@ -19,6 +19,18 @@ pub type Refusal = StatusCode;
 pub const UNAVAILABLE: Refusal = StatusCode::SERVICE_UNAVAILABLE;
 const CONFLICT: Refusal = StatusCode::CONFLICT;
 const BAD_REQUEST: Refusal = StatusCode::BAD_REQUEST;
+#[cfg(not(test))]
+const CONTAINER_POLL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CONTAINER_POLL: Duration = Duration::from_millis(250);
+#[cfg(not(test))]
+const RECOVERY_RETRY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const RECOVERY_RETRY: Duration = Duration::from_millis(200);
+#[cfg(not(test))]
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const RECOVERY_COOLDOWN: Duration = Duration::from_millis(100);
 
 fn unix_millis() -> u64 {
     SystemTime::now()
@@ -199,6 +211,7 @@ pub struct Maintenance {
     gate: Arc<RwLock<()>>,
     held: Mutex<Option<Held>>,
     active: watch::Sender<Option<(String, CancellationToken)>>,
+    recover: Notify,
 }
 
 impl Maintenance {
@@ -259,7 +272,12 @@ impl Maintenance {
             gate,
             held: Mutex::new(held),
             active,
+            recover: Notify::new(),
         })
+    }
+
+    pub fn note_upstream_failure(&self) {
+        self.recover.notify_one();
     }
 
     pub fn admit(&self) -> Result<OwnedRwLockReadGuard<()>, Refusal> {
@@ -532,8 +550,15 @@ impl Maintenance {
 
     pub async fn watch(&self) {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut next_check = Instant::now() + CONTAINER_POLL;
+        let mut min_next_check = Instant::now();
+        let mut recovery_failed = false;
         loop {
-            tick.tick().await;
+            let notified = tokio::select! {
+                _ = tick.tick() => false,
+                () = self.recover.notified() => true,
+            };
             let Ok(mut held) = self.held.try_lock() else {
                 continue;
             };
@@ -546,7 +571,39 @@ impl Maintenance {
             };
             if expired {
                 let _ = self.release(&mut held).await;
+                continue;
             }
+            if held.is_some() || !self.container.managed_restart() {
+                continue;
+            }
+            let now = Instant::now();
+            if now < min_next_check || (!notified && now < next_check) {
+                continue;
+            }
+            let Ok(_admit) = self.gate.clone().try_read_owned() else {
+                continue;
+            };
+            let ok = match self.container.recover_if_stopped().await {
+                Ok(true) => {
+                    recovery_failed = false;
+                    eprintln!("managed Home container restarted after unexpected exit");
+                    true
+                }
+                Ok(false) => {
+                    recovery_failed = false;
+                    true
+                }
+                Err(error) => {
+                    if !recovery_failed {
+                        eprintln!("Home container recovery pending: {error:#}; retrying");
+                        recovery_failed = true;
+                    }
+                    false
+                }
+            };
+            let finished = Instant::now();
+            min_next_check = finished + RECOVERY_COOLDOWN;
+            next_check = finished + if ok { CONTAINER_POLL } else { RECOVERY_RETRY };
         }
     }
 

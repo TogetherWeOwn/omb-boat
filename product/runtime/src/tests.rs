@@ -1541,3 +1541,42 @@ async fn sandbox_and_files_cold_thaw_require_both_host_checks() {
     assert_eq!(resumed.native(true).await, StatusCode::OK);
     assert_eq!(fixture.trace("docker-actions"), "start\npause\nstart\n");
 }
+
+#[tokio::test]
+async fn sandbox_supervisor_restarts_exited_container_through_host_checks() {
+    let fixture = Fixture::new().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+
+    // Simulate an unexpected container exit while the supervisor stays running
+    // and host policy verification initially fails: container must stay stopped.
+    fs::remove_file(root.join("sandbox-loaded")).unwrap();
+    write(root, "sandbox-fails", "", 0o600);
+    let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    docker["state"] = json!({"Running": false, "Paused": false, "Pid": 0, "StartedAt": "exited"});
+    write(root, "docker.json", &docker.to_string(), 0o600);
+    sleep(Duration::from_millis(450)).await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    assert!(!root.join("sandbox-loaded").exists());
+
+    // Once host policy verification succeeds, the supervisor reloads AppArmor
+    // and restarts Home without needing a supervisor restart.
+    fs::remove_file(root.join("sandbox-fails")).unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if fixture.trace("docker-actions") == "start\nstart\n" {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(root.join("sandbox-loaded").exists());
+    let running: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    assert_eq!(running["state"]["Running"], true);
+    assert_eq!(app.health().await, StatusCode::OK);
+    fixture.assert_start_is_idempotent(&app).await;
+}

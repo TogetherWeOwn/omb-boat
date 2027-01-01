@@ -383,6 +383,24 @@ impl Container {
         Ok(())
     }
 
+    pub fn managed_restart(&self) -> bool {
+        self.sandbox || self.files.is_some()
+    }
+
+    pub async fn recover_if_stopped(&self) -> Result<bool> {
+        if !self.managed_restart() {
+            return Ok(false);
+        }
+        let deadline = Instant::now() + COMMAND_TIMEOUT * 2;
+        let state = self.inspect_until(deadline).await?.state;
+        if state.running || state.paused {
+            return Ok(false);
+        }
+        self.ensure_running(deadline).await?;
+        self.verify_state(deadline, false).await?;
+        Ok(true)
+    }
+
     pub async fn sleep_ready(&self) -> Result<()> {
         if self.files.is_some() {
             self.before_pause().await?;
