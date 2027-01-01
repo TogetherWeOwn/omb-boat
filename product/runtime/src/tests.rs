@@ -1060,7 +1060,17 @@ async fn files_checks_before_and_after_pause_then_releases_and_allows_fresh_atte
     assert_eq!(fixture.trace("docker-actions"), "start\n");
     assert_eq!(app.health().await, StatusCode::OK);
     write(root, "running", "", 0o600);
-    assert_eq!(app.native(true).await, StatusCode::OK);
+    // Wait briefly for hyper to drop the completed /api/health body's read guard
+    // before loopback sleep negotiation runs try_write_owned().
+    let mut consent = StatusCode::CONFLICT;
+    for _ in 0..50 {
+        consent = app.native(true).await;
+        if consent != StatusCode::CONFLICT {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(consent, StatusCode::OK);
     write(root, "paused", "pending", 0o600);
     assert_eq!(
         app.prepare(SECOND, 1, Value::Null, 20_000).await.status(),
@@ -1070,7 +1080,15 @@ async fn files_checks_before_and_after_pause_then_releases_and_allows_fresh_atte
     assert!(!root.join("capture-attempts").exists());
     assert_eq!(app.health().await, StatusCode::OK);
     write(root, "paused", "", 0o600);
-    assert_eq!(app.native(true).await, StatusCode::OK);
+    let mut consent = StatusCode::CONFLICT;
+    for _ in 0..50 {
+        consent = app.native(true).await;
+        if consent != StatusCode::CONFLICT {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(consent, StatusCode::OK);
     assert_eq!(
         app.prepare(THIRD, 1, Value::Null, 20_000).await.status(),
         StatusCode::OK

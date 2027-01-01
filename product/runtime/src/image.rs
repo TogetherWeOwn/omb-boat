@@ -14,7 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{sleep, timeout};
 
 use crate::config::{Config, pinned, protected_file};
-use crate::{Container, Journal, Maintenance, private_open};
+use crate::{Container, FileLock, Journal, Maintenance, private_open};
 
 const SOCKET: &str = "maintenance.sock";
 
@@ -48,10 +48,10 @@ pub async fn shutdown(listener: UnixListener, maintenance: &Maintenance) -> Resu
     }
 }
 
-async fn quiesce(state: &Path) -> Result<File> {
+async fn quiesce(state: &Path) -> Result<FileLock> {
     let lock = private_open(&state.join("runtime.lock"), false)?;
     match lock.try_lock() {
-        Ok(()) => return Ok(lock),
+        Ok(()) => return Ok(FileLock(lock)),
         Err(TryLockError::WouldBlock) => (),
         Err(e) => return Err(e.into()),
     }
@@ -68,7 +68,7 @@ async fn quiesce(state: &Path) -> Result<File> {
         }
         sleep(Duration::from_millis(50)).await;
     }
-    Ok(lock)
+    Ok(FileLock(lock))
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -112,6 +112,7 @@ pub async fn change(
     let state = &settings.state_dir;
     let startup = private_open(&state.join("startup.lock"), false)?;
     startup.try_lock()?;
+    let _startup = FileLock(startup);
     let current = protected_file(path)?;
     ensure!(
         serde_json::from_slice::<crate::config::Settings>(&current)? == settings,

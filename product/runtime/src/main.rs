@@ -167,14 +167,15 @@ async fn serve_until(
             Err(error) => return Err(error).context("could not take startup lock"),
         }
     }
+    let startup = FileLock(startup);
     // A caller can load the old configuration and queue behind an image change.
     ensure!(
         Config::load(&config.source)?.paths == config.paths,
         "configuration changed during startup"
     );
     let lock = private_open(&config.paths.state_dir.join("runtime.lock"), false)?;
-    match lock.try_lock() {
-        Ok(()) => (),
+    let _lock = match lock.try_lock() {
+        Ok(()) => FileLock(lock),
         Err(std::fs::TryLockError::WouldBlock) => {
             let preserve_pause = (config.paths.files_mount || config.paths.sandbox)
                 && Journal::load(&config.paths.state_dir)?.is_some();
@@ -182,7 +183,7 @@ async fn serve_until(
             return ready(listen);
         }
         Err(error) => return Err(error).context("could not take supervisor lock"),
-    }
+    };
     let listener = TcpListener::bind(listen)
         .await
         .context("could not bind private runtime port")?;
@@ -210,6 +211,14 @@ async fn serve_until(
         result = proxy.serve(listener) => result.context("runtime listener failed"),
         result = image::shutdown(control, &maintenance) => result,
         () = maintenance.watch() => bail!("lease watchdog stopped"),
+    }
+}
+
+pub(crate) struct FileLock(pub(crate) File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
