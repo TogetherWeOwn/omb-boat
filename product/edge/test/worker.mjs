@@ -54,7 +54,7 @@ function externalWakeRequest({
   }}
 }
 
-async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSecret}={}) {
+async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSecret,files=false}={}) {
   const calls = []
   const machine = {
     id:bindings.BOAT_MACHINE_ID, team:null, subdomain:"fixture", type:"default", billingMultiplier:1,
@@ -75,6 +75,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
       ...(grantSecret === undefined ? {} : {CLOUD_GRANT_SECRET:grantSecret}),
       ...(lab.bookmarkOrigin === undefined ? {} : {BOOKMARK_ORIGIN:lab.bookmarkOrigin}),
     },
+    r2Buckets:files ? ["FILES_BUCKET"] : [],
     modules:[
       {type:"ESModule",path:"test-clock.mjs",contents:`
         import worker, {Home as Base} from "./worker.mjs"
@@ -97,6 +98,14 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
           externalWakeRequests=0
           constructor(ctx,env) {
             super(ctx,env)
+            if (${!!lab.filePages}) {
+              this.env={...env,FILES_BUCKET:{async list({cursor,limit}) {
+                const index=Number(cursor ?? 0)
+                if (limit!==1000 || index>=5) throw Error("list limit exceeded")
+                return {objects:Array.from({length:limit},()=>({key:"private-key",size:index+1})),
+                  cursor:String(index+1),truncated:true}
+              }}}
+            }
             const oldWake=${JSON.stringify(lab.oldWake)}
             if (oldWake) super.write("lastHomeWake",JSON.stringify(oldWake))
             if (${!!lab.legacyPause})this.write("paused",${JSON.stringify(lab.legacyPause)})
@@ -320,6 +329,10 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
         const mac=createHmac("sha256",bindings.OMB_CLOUD_BOOTSTRAP_SECRET).update(canonical).digest("base64url")
         assert.equal(req.headers.get("x-omb-cloud-signature"),"v1="+mac)
         assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+        if (lab.report && ["/api/cloud/health","/api/cloud/isolation","/api/cloud/box"].includes(url.pathname)) {
+          assert.equal(req.method,"GET")
+          return lab.report(url.pathname)
+        }
         if (url.pathname==="/api/cloud/pairing") {
           assert.deepEqual(JSON.parse(body),{owner:session.owner,purpose:"browser"})
           return Response.json({purpose:"browser",credential:pair,expiresAt:Date.now()+offset+120000})
@@ -374,6 +387,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
     await mf.dispose()
     await rm(persist,{recursive:true,force:true})
   })
+  if (files) lab.files=await mf.getR2Bucket("FILES_BUCKET")
   lab.restart = async(offset=0)=>{await mf.dispose(); mf=launch(offset)}
   lab.send = (path="/",opts={},site=origin)=>mf.dispatchFetch(site+path,opts)
   lab.tick=async()=>await (await mf.getWorker()).scheduled({cron:"*/5 * * * *"})
@@ -4585,4 +4599,332 @@ test("bot-link serializes pairing for the same peer across origins and accepts a
   const exchange=await lab.send(linkSyncPath,linkSync(token,{site:bookmark}),bookmark)
   assert.equal(exchange.status,200)
   await exchange.text()
+})
+
+const manage="/_omb/manage"
+const dashboardPath=manage+"/data"
+const manualWakePath=manage+"/wake"
+const postFrom=origin=>({method:"POST",headers:{origin},redirect:"manual"})
+const navigationHeaders={accept:"text/html","sec-fetch-mode":"navigate","sec-fetch-dest":"document"}
+
+function assertPrivate(body) {
+  for (const secret of [key,bindings.EXPORT_KEY,bindings.BOAT_ORIGIN,bindings.BOAT_API_KEY,
+    bindings.BOAT_PORT_AUTH,bindings.OWNER_EMAIL,bindings.OMB_CLOUD_BOOTSTRAP_SECRET,
+    bindings.RUNTIME_TOKEN,desktopId,phoneToken,desktopCookie,"private-key","private-report"]) {
+    assert.ok(!body.includes(secret))
+  }
+  assert.doesNotMatch(body,/omb_sess_|omb_pair_|__Host-omb-edge|pauseId|lastActivation|sha256|signatureHash/i)
+}
+
+async function ownerDocument(response,status,script=true) {
+  assert.equal(response.status,status)
+  assert.equal(response.headers.get("x-robots-tag"),"noindex, nofollow")
+  assert.match(response.headers.get("cache-control"),/no-store/)
+  const csp=response.headers.get("content-security-policy")
+  const text=await response.text()
+  for (const directive of ["default-src 'none'","frame-ancestors 'none'","base-uri 'none'","form-action 'self'"]) {
+    assert.ok(csp.includes(directive))
+  }
+  assert.doesNotMatch(csp,/unsafe-|https?:/)
+  for (const tag of script ? ["style","script"] : ["style"]) {
+    const source=text.split("<"+tag+">")[1].split("</"+tag+">")[0]
+    assert.ok(csp.includes(tag+"-src 'sha256-"+createHash("sha256").update(source).digest("base64")+"'"))
+  }
+  assert.match(text,/prefers-color-scheme:dark/)
+  assertPrivate(text)
+  return text
+}
+
+test("owner login keeps a safe destination through the prompt, cold wake and stock session redirect",async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark})
+  const path="/inbox/thread%20one?q=a%2Bb&sort=old&sort=new"
+  const escaped=path.replaceAll("&","&amp;")
+  for (const entry of [path,"/_omb/login?"+new URLSearchParams({next:path})]) {
+    const prompt=await lab.send(entry,{headers:navigationHeaders},bookmark)
+    assert.equal(prompt.headers.get("referrer-policy"),"same-origin")
+    const html=await ownerDocument(prompt,401)
+    assert.ok(html.includes('name="next" value="'+escaped+'"'))
+    assert.match(html,/label for="key"/)
+    assert.match(html,/aria-controls="key"/)
+    assert.match(html,/current-password/)
+  }
+  const login=await lab.send("/_omb/login",{method:"POST",redirect:"manual",
+    headers:{origin:bookmark,"content-type":"application/x-www-form-urlencoded"},
+    body:new URLSearchParams({key,next:path}).toString()},bookmark)
+  assert.equal(login.status,303)
+  assert.equal(login.headers.get("location"),path)
+  assert.equal(lab.calls.length,0)
+  const cookie=login.headers.get("set-cookie").split(";")[0]
+  const open=()=>lab.send(path,{headers:{...navigationHeaders,cookie},redirect:"manual"},bookmark)
+  const waiting=await open()
+  assert.equal(waiting.headers.get("refresh"),"3")
+  assert.equal(waiting.headers.get("retry-after"),"3")
+  const body=await ownerDocument(waiting,503,false)
+  assert.match(body,/Waking your Home…/)
+  assert.ok(body.includes('href="'+escaped+'"'))
+  assert.doesNotMatch(body,/<script>/)
+  assert.equal((await lab.send(path,{headers:{cookie,accept:"application/json"}},bookmark)).headers.get("refresh"),null)
+  lab.machine.state="idle"
+  const paired=await open()
+  assert.equal(paired.status,303)
+  assert.equal(paired.headers.get("location"),path)
+  assert.equal(paired.headers.get("set-cookie").split(";")[0],lab.session)
+  const app=await lab.send(path,{headers:{...navigationHeaders,cookie:cookie+"; "+lab.session}},bookmark)
+  assert.equal(await app.text(),"app:"+path)
+})
+
+test("owner login rejects ambiguous, external, secret-bearing and looping return paths on GET and POST",async t=>{
+  const lab=await fixture(t)
+  const submit=(values,query="")=>lab.send("/_omb/login"+query,{method:"POST",redirect:"manual",
+    headers:{origin,"content-type":"application/x-www-form-urlencoded"},
+    body:new URLSearchParams([["key",key],...values.map(v=>["next",v])]).toString()})
+  for (const next of ["", "https://other.invalid/", "//other.invalid", "/\\other.invalid", "/%2fother.invalid",
+    "/%5cevil", "/a/..//other.invalid","/_OMB/login?x", "/%5fomb/login", "/a/../_omb/login",
+    "/_omb/login/retry", "/a\r\nX-Test: x", "/a%0Ab", "/a%00b", "/a?key="+key,
+    "/?omb_page_code="+key, "/?_token="+key, "/api/owner-page-files/"+key+"/file"]) {
+    const form=await lab.send("/_omb/login?"+new URLSearchParams({next}))
+    const html=await ownerDocument(form,401)
+    assert.ok(html.includes('name="next" value="/"'))
+    assert.equal((await submit([next])).headers.get("location"),"/")
+  }
+  assert.equal((await submit(["/one","/two"])).headers.get("location"),"/")
+  assert.equal((await submit([],"?next=/_omb/manage")).headers.get("location"),manage)
+  assert.equal(lab.calls.length,0)
+})
+
+test("owner dashboard and logout enforce host-bound cookies, POST origins and zero-wake reads",async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark,metrics:true,probeAlarm:true})
+  for (const site of [origin,bookmark]) {
+    const prompt=await ownerDocument(await lab.send(manage,{},site),401)
+    assert.ok(prompt.includes('name="next" value="/_omb/manage"'))
+    const visit=await lab.login(site)
+    const page=await visit(manage)
+    assert.match(page.headers.get("content-security-policy"),/connect-src 'self'/)
+    assert.equal(page.headers.get("referrer-policy"),"same-origin")
+    const html=await ownerDocument(page,200)
+    for (const text of ["Refresh","Wake Home Now","Back to Home","Pair Android","Sign Out","/_omb/logout"]) {
+      assert.ok(html.includes(text))
+    }
+    if (site===origin) {
+      const pairPath="/_omb/login?next=/_omb/android"
+      assert.ok(html.includes('href="'+bookmark+pairPath+'"'))
+      const headers={...navigationHeaders,"sec-fetch-site":"cross-site"}
+      const login=await ownerDocument(await lab.send(pairPath,{headers},bookmark),401)
+      assert.ok(login.includes('name="next" value="/_omb/android"'))
+      assert.equal((await lab.send(manage,{headers},bookmark)).status,403)
+    } else {
+      assert.ok(html.includes('href="/_omb/android"'))
+    }
+    const other=site===origin ? bookmark : origin
+    assert.equal((await visit(dashboardPath,{},other)).status,403)
+    assert.equal((await lab.send(dashboardPath,{},site)).status,403)
+    assert.equal((await lab.controller(site+dashboardPath)).status,403)
+    for (const action of [manualWakePath,"/_omb/logout"]) {
+      assert.equal((await visit(action)).status,403)
+      assert.equal((await lab.send(action,postFrom(site),site)).status,403)
+      assert.equal((await lab.controller(site+action,postFrom(site))).status,403)
+      for (const headers of [{},{origin:other},{origin:site,"sec-fetch-site":"cross-site"},
+        {origin:site,cookie:desktopCookie},{origin:site,cookie:visit.cookie+"; "+visit.cookie}]) {
+        assert.equal((await visit(action,{method:"POST",headers,redirect:"manual"})).status,403)
+      }
+    }
+    const response=await visit(dashboardPath)
+    assert.equal(response.status,200)
+    assert.match(response.headers.get("cache-control"),/no-store/)
+    const data=await response.json()
+    assertPrivate(JSON.stringify(data))
+    assert.equal(data.boatMachineId,bindings.BOAT_MACHINE_ID)
+    assert.equal(data.phase,"asleep")
+    assert.equal(data.wakeAt,null)
+    assert.deepEqual(data.home,{status:"asleep"})
+    assert.deepEqual(data.r2,{available:false})
+    assert.equal((await lab.status()).visits,0)
+    assert.equal(await lab.alarm(),null)
+    const out=await visit("/_omb/logout",postFrom(site))
+    assert.equal(out.status,303)
+    assert.equal(out.headers.get("location"),"/")
+    assert.equal(out.headers.get("set-cookie"),"__Host-omb-edge=; Max-Age=0; HttpOnly; Secure; SameSite=Lax; Path=/")
+  }
+  assert.equal(lab.calls.length,0)
+})
+
+test("owner dashboard reads sleeping backup, budget, alarm and wake receipt without changing state",async t=>{
+  const lab=await fixture(t,{metrics:true,probeAlarm:true})
+  await lab.idle()
+  await lab.tick()
+  await lab.tick()
+  assert.equal((await lab.send(wokePath,wokeRequest())).status,204)
+  const n=lab.calls.length
+  lab.noWrites=true
+  await lab.restart()
+  const before=await lab.status()
+  const data=await (await lab.visit(dashboardPath)).json()
+  assertPrivate(JSON.stringify(data))
+  assert.equal(data.phase,"asleep")
+  assert.equal(data.archiveBytes,lab.data.length)
+  assert.equal(data.generation,1)
+  assert.equal(data.stopRequests,1)
+  assert.equal(data.storageBytes,before.dbBytes)
+  assert.deepEqual(data.archiveBudget,{used:3,limit:16384})
+  assert.equal(data.wakeAt,await lab.alarm())
+  assert.deepEqual(data.lastHomeWake,before.lastHomeWake)
+  assert.deepEqual(data.home,{status:"asleep"})
+  assert.equal(lab.calls.length,n)
+  assert.equal((await lab.status()).visits,before.visits)
+})
+
+test("owner dashboard lists a real R2 bucket and caps pagination at five pages",async t=>{
+  const lab=await fixture(t,{files:true})
+  await lab.files.put("private-key","abc")
+  await lab.files.put("another","12345")
+  const visit=await lab.login()
+  const usage=async()=>{
+    const result=await (await visit(dashboardPath)).json()
+    assertPrivate(JSON.stringify(result))
+    return result.r2
+  }
+  assert.deepEqual(await usage(),{available:true,objectCount:2,totalBytes:8,truncated:false})
+  lab.filePages=true
+  await lab.restart()
+  assert.deepEqual(await usage(),{available:true,objectCount:5000,totalBytes:15000,truncated:true})
+  assert.equal(lab.calls.length,0)
+})
+
+function reports(path) {
+  const now=Date.now()
+  if (path==="/api/cloud/health") return Response.json({v:1,version:"private-report",at:now,bootedAt:now-600000,
+    system:{disk:{totalBytes:9000,freeBytes:1500}},clock:{v:1,errorMs:-5,measuredAt:now}})
+  return Response.json({v:1,at:now,box:"bwrap",checks:"5/7",failed:["keyring-denied","private-report"],
+    hardening:{seccomp:"on",hidepid:true}})
+}
+
+test("owner dashboard projects signed live reports, handles pinned box and drops unavailable or oversized replies",async t=>{
+  const lab=await fixture(t,{metrics:true,probeAlarm:true})
+  await lab.idle()
+  const before=await lab.status()
+  const alarm=await lab.alarm()
+  const n=lab.calls.length
+  lab.power={idle:false,busy:["private-report"],nextDueAt:Date.now()+60000}
+  lab.report=reports
+  const read=async()=>{
+    const data=await (await lab.visit(dashboardPath)).json()
+    assertPrivate(JSON.stringify(data))
+    assert.equal(data.phase,"awake")
+    return data.home
+  }
+  const live=await read()
+  assert.deepEqual(live,{status:"awake",disk:{totalBytes:9000,freeBytes:1500},clock:{errorMs:-5},
+    box:"bwrap",checks:{passed:5,total:7,warnings:1},seccomp:"on",power:{idle:false,busy:1,nextDueAt:lab.power.nextDueAt}})
+  assert.deepEqual(lab.calls.slice(n).map(c=>c.path),["/api/v1/sandboxes/"+lab.machine.id,
+    "/api/cloud/power","/api/cloud/health","/api/cloud/isolation"])
+  lab.report=path=>path.endsWith("isolation") ? new Response(null,{status:404}) : reports(path)
+  assert.deepEqual(await read(),live)
+  assert.equal(lab.calls.at(-1).path,"/api/cloud/box")
+  for (const reply of [()=>new Response("private-report",{status:500}),()=>new Response("x".repeat(65537)),()=>Response.json({})]) {
+    lab.report=reply
+    assert.deepEqual(await read(),{status:"unavailable"})
+  }
+  lab.machine.state="archived"
+  assert.deepEqual(await read(),{status:"asleep"})
+  assert.ok(lab.calls.slice(n).every(c=>c.method==="GET"))
+  assert.equal(await lab.alarm(),alarm)
+  assert.equal((await lab.status()).visits,before.visits)
+})
+
+test("owner dashboard stops live reads on a concurrent maintenance pause and hides pause IDs",{timeout:8000},async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  const gate=Promise.withResolvers()
+  const start=Promise.withResolvers()
+  lab.report=async path=>{start.resolve(); await gate.promise; return reports(path)}
+  const pending=lab.visit(dashboardPath)
+  await start.promise
+  try {
+    assert.equal((await lab.admin("pause",{})).status,409)
+  } finally { gate.resolve() }
+  assert.deepEqual((await (await pending).json()).home,{status:"asleep"})
+  assert.equal(lab.calls.at(-1).path,"/api/cloud/health")
+  const {pauseId}=await (await lab.admin("pause",{})).json()
+  const n=lab.calls.length
+  const data=await (await lab.visit(dashboardPath)).json()
+  assertPrivate(JSON.stringify(data))
+  assert.ok(!JSON.stringify(data).includes(pauseId))
+  assert.equal(data.phase,"paused")
+  assert.equal((await lab.visit(manualWakePath,postFrom(origin))).status,409)
+  assert.equal(lab.calls.length,n)
+})
+
+test("manual owner wake shares admission, capacity checks and durable resume suppression",async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark})
+  const visit=await lab.login(bookmark)
+  const wake=()=>visit(manualWakePath,postFrom(bookmark))
+  lab.capacity.nextStartDollars=1
+  assert.equal((await wake()).status,503)
+  assert.ok(lab.calls.every(c=>c.method==="GET"))
+  lab.capacity=limits()
+  assert.equal((await wake()).status,202)
+  await lab.restart()
+  assert.equal((await wake()).status,202)
+  const data=await (await visit(dashboardPath)).json()
+  assert.equal(data.phase,"starting")
+  assert.equal(data.resumeRequests,1)
+  assert.equal(data.resumeAccepted,1)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
+  lab.machine.state="idle"
+  assert.equal((await wake()).status,200)
+})
+
+test("owner dashboard counts only active browser, device and link grants, never their identifiers",async t=>{
+  const lab=await lendingFixture(t,{ownerProfile:true})
+  lab.expectedPair=byCode
+  await lab.open()
+  assert.equal((await lab.mobile("/api/auth/pair",jsonPost(byCode))).status,200)
+  const counts=async lab=>{
+    const data=await (await lab.owner(dashboardPath)).json()
+    assertPrivate(JSON.stringify(data))
+    return data.grants
+  }
+  assert.deepEqual(await counts(lab),{browsers:1,phones:1,desktops:1,botLinks:0,unclassified:0})
+  await lab.restart(3601000)
+  assert.deepEqual(await counts(lab),{browsers:0,phones:0,desktops:0,botLinks:0,unclassified:0})
+  const linked=await linkFixture(t)
+  await linked.pair()
+  assert.equal((await counts(linked)).botLinks,1)
+  await linked.unlink()
+  assert.equal((await counts(linked)).botLinks,0)
+})
+
+test("owner dashboard releases live admission on a stalled report and recovers on refresh",{timeout:10000},async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  const gate=Promise.withResolvers()
+  lab.report=async path=>{
+    if (path.endsWith("isolation")) await gate.promise
+    return reports(path)
+  }
+  try {
+    const data=await (await lab.visit(dashboardPath)).json()
+    assert.deepEqual(data.home,{status:"unavailable"})
+  } finally { gate.resolve() }
+  assert.equal((await (await lab.visit(dashboardPath)).json()).home.status,"awake")
+  assert.equal((await lab.admin("pause",{})).status,200)
+})
+
+test("owner dashboard does not contact Home during a protected stop",{timeout:8000},async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  const gate=Promise.withResolvers()
+  const started=Promise.withResolvers()
+  lab.onArchive=async()=>{started.resolve(); await gate.promise}
+  const tick=lab.tick()
+  await started.promise
+  try {
+    const n=lab.calls.length
+    const data=await (await lab.visit(dashboardPath)).json()
+    assert.equal(data.phase,"stopping")
+    assert.deepEqual(data.home,{status:"asleep"})
+    assert.equal(lab.calls.length,n)
+  } finally { gate.resolve() }
+  await tick
+  assert.equal((await lab.status()).stopRequests,1)
 })

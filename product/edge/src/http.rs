@@ -12,6 +12,10 @@ pub enum Route {
     Deny,
     Prompt,
     Login,
+    Logout,
+    Manage,
+    ManageData,
+    ManageWake,
     Visit,
     Android,
     PairPage,
@@ -53,7 +57,7 @@ fn domain(value: &str, suffix: &str) -> bool {
         })
 }
 
-fn bookmark_origin(value: &str) -> bool {
+pub(crate) fn bookmark_origin(value: &str) -> bool {
     let Some(host) = value.strip_prefix("https://") else {
         return false;
     };
@@ -133,6 +137,7 @@ struct Request {
     cross_site: bool,
     upgrade: bool,
     content_type: String,
+    html: bool,
     cookies: String,
     has_cookie: bool,
     has_authorization: bool,
@@ -198,6 +203,21 @@ impl Request {
                 _ => false,
             };
         if self.cross_site {
+            // The operator dashboard links to Android pairing on the bookmark.
+            // Only the public login document can be opened across these sites.
+            if !primary
+                && self.path == "/_omb/login"
+                && self.canonical_path
+                && self.search == "?next=/_omb/android"
+                && self.method == "GET"
+                && !self.upgrade
+                && self.origin.is_none()
+                && !self.has_authorization
+                && self.fetch_mode.as_deref() == Some("navigate")
+                && self.fetch_dest.as_deref() == Some("document")
+            {
+                return Route::Prompt;
+            }
             return if page_grant
                 && self.origin.is_none()
                 && self.fetch_mode.as_deref() == Some("navigate")
@@ -348,13 +368,30 @@ impl Request {
         {
             return Route::Deny;
         }
-        if path == "/_omb/login"
-            && !self.query
-            && !self.upgrade
-            && self.method == "POST"
-            && self.content_type.split(';').next() == Some("application/x-www-form-urlencoded")
-        {
-            return Route::Login;
+        // The origin check above requires an exact Origin on every POST.
+        if !self.upgrade && !self.has_authorization && !self.content_encoding {
+            if self.path == "/_omb/login" && self.canonical_path {
+                return match self.method.as_str() {
+                    "GET" => Route::Prompt,
+                    "POST"
+                        if self.content_type.split(';').next()
+                            == Some("application/x-www-form-urlencoded") =>
+                    {
+                        Route::Login
+                    }
+                    _ => Route::Deny,
+                };
+            }
+            if self.canonical {
+                match (self.method.as_str(), self.path.as_str()) {
+                    ("GET", "/_omb/manage") if !owner_session => return Route::Prompt,
+                    ("GET", "/_omb/manage") => return Route::Manage,
+                    ("GET", "/_omb/manage/data") if owner_session => return Route::ManageData,
+                    ("POST", "/_omb/manage/wake") if owner_session => return Route::ManageWake,
+                    ("POST", "/_omb/logout") if owner_session => return Route::Logout,
+                    _ => {}
+                }
+            }
         }
         if !primary
             && self.path == "/_omb/android"
@@ -393,7 +430,16 @@ impl Request {
             // Only a candidate. The object checks the exact stock session
             // before a wake. This never grants signed owner bootstrap.
             self.desktop_background_route().unwrap_or(Route::Desktop)
-        } else if path == "/" && !self.query && !self.upgrade && self.method == "GET" {
+        } else if !self.upgrade
+            && self.method == "GET"
+            && ((path == "/" && !self.query)
+                || (self.html
+                    && !self.has_authorization
+                    && !path.starts_with("/api/")
+                    && self.page_codes.is_empty()
+                    && (self.fetch_mode.as_deref() == Some("navigate")
+                        || !self.cookies.contains(crate::auth::COOKIE))))
+        {
             Route::Prompt
         } else {
             Route::Deny

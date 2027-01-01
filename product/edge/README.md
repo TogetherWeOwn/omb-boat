@@ -27,6 +27,56 @@ fetch, WebSocket upgrades, streaming bodies, timers, secrets, SQLite-backed
 Durable Object storage and alarms. Rust owns the session signature,
 admission checks, Boat requests and lifecycle.
 
+## Sign in and manage Home
+
+Open `/_omb/manage` on the bookmark or the primary workers.dev address.
+If prompted, enter your owner key. Each host has a separate sign-in.
+Opening the form, signing in and loading the dashboard leave a sleeping
+Home asleep. Bookmark this page to check on Home without starting it.
+
+- **Refresh** reads the controller phase, next alarm, wake history, resume
+  and stop counters, backup generation and size, SQLite usage and daily
+  archive chunk budget. Times display in your local time zone. Before the
+  first visit the controller shows the configured machine as asleep.
+- **Live health** requires an awake, bound Home outside a drain or pause.
+  A read-only Boat check confirms it is still running. Signed power,
+  health and isolation requests share a four-second deadline with that
+  check. For the pinned Home, the Worker falls back from
+  `/api/cloud/isolation` to `/api/cloud/box` on HTTP 404 or 405.
+  Unavailable readings leave the controller data visible. Busy work is
+  shown as a count so private task descriptions stay in Home.
+- **Connected devices & grants** counts unexpired browser sessions,
+  phone and desktop grants and bot links. Invitations are excluded.
+  Earlier device records have no type and appear under **Older devices**
+  until expiry or re-pairing. These counts do not measure online presence.
+- **Wake Home Now** sends a same-origin `POST /_omb/manage/wake`. It
+  counts as a visit and uses the ordinary pause, binding, billing and
+  capacity checks. A wake can use a Boat start. Refresh to check progress.
+  **Back to Home** also makes an ordinary visit. **Pair Android** uses
+  the configured custom bookmark and may ask you to sign in there.
+- **Sign Out** sends a same-origin `POST /_omb/logout`, clears the host's
+  edge owner cookie and returns to `/`. Paired devices and Home's own
+  sessions remain separate. Use Devices to revoke a pairing.
+
+The uncached `GET /_omb/manage/data` requires the same owner cookie.
+Keep the response private. It omits recovery credentials and device
+identifiers. The optional R2 binding `FILES_BUCKET` should point to the
+dedicated Files bucket if you want usage totals. Leave it unbound to
+skip R2 entirely. Each refresh lists up to five pages of 1,000 objects,
+returning only count and bytes. A partial result has `truncated: true`.
+An unbound or unavailable bucket returns `available: false`. No R2
+binding is required by the checked-in Worker configuration.
+
+### Return to a saved page
+
+Open an app link directly in the browser or use `/_omb/login` with a
+URL-encoded `next` parameter, such as `/_omb/login?next=%2F_omb%2Fmanage`.
+Submit the key only in the form. The Worker validates the return path on
+both GET and POST. It must start with one slash and stay on this host.
+Unsafe, ambiguous, credential-bearing and login destinations fall back
+to `/`. During startup the waiting page refreshes the same URL every
+three seconds. **Try now** retries the same path and query immediately.
+
 ## Pair an Android phone
 
 Use the custom HTTPS bookmark for both devices. The phone needs an
@@ -503,7 +553,8 @@ request and keeps the event queued for Home to collect.
 
 The Worker uses `omb-home` to validate the public health response and
 sign a fresh power read. Opening the root with an authenticated owner
-cookie also checks the stock session. For a new session the Worker
+cookie also checks the stock session. Top-level browser navigations to
+deep-linked app documents use the same check. For a new session the Worker
 redeems a signed pairing window and confirms the owner, scopes and
 session ID before sending the stock cookie to the browser.
 

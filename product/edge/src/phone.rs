@@ -143,6 +143,9 @@ struct Grant {
     id: String,
     digest: String,
     until: i64,
+    // Legacy device fingerprints cannot distinguish cookie from bearer grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desktop: Option<bool>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -202,6 +205,7 @@ fn add(list: &mut Vec<Grant>, limit: usize, id: &str, digest: String, until: i64
         id: id.into(),
         digest,
         until,
+        desktop: None,
     });
     if list.len() > limit {
         list.remove(0);
@@ -244,6 +248,16 @@ impl Registry {
             list.retain(|g| g.id != id);
         }
     }
+}
+
+pub fn active_counts(io: &Io) -> Result<serde_json::Value> {
+    let r = Registry::read(io)?;
+    let count = |kind| r.devices.iter().filter(|g| g.desktop == kind).count();
+    Ok(serde_json::json!({
+        "browsers": r.browsers.len(), "phones": count(Some(false)),
+        "desktops": count(Some(true)), "unclassified": count(None),
+        "botLinks": crate::bot_link::active_count(io)?,
+    }))
 }
 
 pub fn browser_revision(io: &Io) -> Result<u64> {
@@ -433,6 +447,9 @@ pub fn phone_pair(
     if let Some(id) = original {
         r.invites.retain(|g| g.id != id);
         add(&mut r.devices, 32, &device.id, digest, until);
+        if let Some(grant) = r.devices.last_mut() {
+            grant.desktop = Some(desktop);
+        }
         if let Some(key) = retry {
             add(&mut r.retries, 32, &device.id, key, io.ms() + MINUTE);
         }
