@@ -267,28 +267,39 @@ while active or draining and for legacy or malformed pause markers.
 status makes no Boat or app request, schedules no alarm and writes no state.
 Keep the entire response private.
 
-When stock Home's `OMB_CLOUD_ADMIN_URL` points at the primary Worker or its
-configured bookmark, Home v0.1.227 can send
-`POST /api/cloud/machines/woke`. The Worker verifies the configured Home ID,
-the v1 HMAC over the raw body and the signing time within five minutes of
-the Worker's clock before contacting the Durable Object. Home captures
-`wokeAt` before it corrects its signing clock, so the two times may differ
-substantially.
+When `OMB_CLOUD_ADMIN_URL` points at the primary Worker or its configured
+bookmark, stock Home v0.1.227 sends `POST /api/cloud/machines/woke` once
+per wake. The Worker and Durable Object each limit the body to 256 bytes
+and check the configured Home ID and v1 HMAC. The signing time must be
+within 300 seconds of Worker admission. The Worker replaces any supplied
+arrival time before dispatch, so a delay inside the controller cannot age
+out a valid notice.
 
-An authenticated, well-formed notice gets an empty, uncached 204. A bound,
-unpaused controller stores one observation. The signed second must advance
-for that Home ID, so a repeated, older or same-second notice has no effect.
-On the existing export-key status route, `lastHomeWake` contains Home's
-`wokeAt` and the Worker's `receivedAt`, in Unix milliseconds. The field is
-absent until this binding has an observation. It is historical and can
-describe a Home that is now asleep. The signature identifies the logical
-Home even when a replacement reuses the Home ID and secret.
+Private status includes `lastHomeWake` once the current binding has a
+receipt. Its `wokeAt` and `receivedAt` are Unix milliseconds. Home captures
+`wokeAt` before checking its clock. The Worker sets `receivedAt` when it
+admits the request. The signature identifies the logical Home. A replacement
+can share its ID and secret, so a receipt alone cannot establish which
+physical machine sent it or whether Home is still awake.
 
-The receipt handler reads the controller's binding and pause marker and
-writes that one observation. Ordinary readiness checks and the sleep alarm
-continue to govern access and lifecycle. An interrupted or missed notice
-leaves the normal reconciliation path available. The managed desktop's
-`cloud.power` still comes from its own Admin session.
+- **204** acknowledges a recorded notice or a duplicate. Within a binding,
+  older or equal signed seconds also get 204 and leave the receipt alone.
+  A new binding accepts a distinct notice even if its signing clock moved
+  back. The controller checks hashes of previously recorded signatures
+  across replacements. For a legacy receipt it compares the signed second
+  and `wokeAt`.
+- **409** means the controller skipped the write. It may be paused,
+  draining, unbound, or bound to another machine. It also refuses new
+  entries when all 64 replay records are still valid. Each write removes
+  expired entries. A refusal leaves the alarm, visits and binding intact.
+- **503** means the Worker could not confirm storage. On an internal error
+  it retries the same authenticated notice at most once in five seconds.
+  A persistent failure logs only `Home wake receipt storage unavailable`.
+  Home itself sends no retry.
+
+The receipt handler only updates the observation and its replay records.
+Readiness checks and the sleep alarm still govern access and lifecycle.
+The managed desktop gets `cloud.power` from its own Admin session.
 
 The Worker records each resume dispatch before sending it. Boat's documented
 HTTP 202 increments the acceptance count immediately. A quick resume in the

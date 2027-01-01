@@ -113,9 +113,10 @@ has no retry. Reconcile with a fresh power read. This callback cannot start
 a stopped machine.
 [cloud-power.ts L133–138](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L133-L138) [cloud-power.ts L167–178](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L167-L178) [index.ts L14146–14150](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L14146-L14150) [cloud-woke.ts L8–36](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-woke.ts#L8-L36)
 
-The Worker accepts this callback and records it for private operator status.
-The receipt is an observation of the logical Home. Signed power reads and
-provider readiness still determine the controller's lifecycle.
+The Worker checks freshness at admission and records the logical Home's
+notice in private operator status. It retries an internal storage failure
+at most once. A paused or unbound controller returns 409. Signed power
+reads and provider readiness still determine the controller's lifecycle.
 [Worker wake behavior](../product/edge/README.md#wake-behavior)
 
 ## Other parity gaps in v0.1.227
@@ -124,10 +125,10 @@ The private browser flow uses Home's signed pairing and its stock session.
 Native phone pairing uses a Home invitation and bearer session. A paired
 desktop uses its registered Home cookie for quiet status and lending calls.
 The local Worker suite covers these paths, including discovery, pairing,
-session revocation and background admission. The wake receipt checks use
-synthetic requests based on the pinned sender. A stock Home delivery after a
-stop or resume and end-to-end browser and native behavior on this exact
-revision are separate acceptance checks.
+session revocation and background admission. The Worker tests use synthetic
+notices based on the pinned sender. Check the separate [progress record](progress.tsv)
+for stock Home delivery after a stop or resume and for browser and native
+acceptance on specific revisions.
 [Worker pairing and lending](../product/edge/README.md#how-bookmark-pairing-works)
 
 - **Quiet private Home traffic.** The stock web app marks background polls

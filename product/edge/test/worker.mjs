@@ -56,6 +56,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
   lab.session="omb_session_8799_test=omb_sess_"+"B".repeat(43)
   const persist = await mkdtemp(tmpdir()+"/edge-")
   const launch = (offset=0) => new Miniflare(convertV4MiniflareOptions({
+    handleStructuredLogs:lab.captureLog,
     compatibilityDate:"2026-07-01", bindings:{
       ...bindings,BOAT_MACHINE_ID:machine.id,
       ...(lab.bookmarkOrigin === undefined ? {} : {BOOKMARK_ORIGIN:lab.bookmarkOrigin}),
@@ -64,10 +65,16 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
       {type:"ESModule",path:"test-clock.mjs",contents:`
         import worker, {Home as Base} from "./worker.mjs"
         import {initSync} from "./pkg/omb_edge.js"
+        const fixedNow=${lab.workerNow ?? "null"}
+        if (fixedNow!==null) Date.now=()=>fixedNow
         export default worker
         export class Home extends Base {
+          wakeRequests=0
+          wakeWrites=0
           constructor(ctx,env) {
             super(ctx,env)
+            const oldWake=${JSON.stringify(lab.oldWake)}
+            if (oldWake) super.write("lastHomeWake",JSON.stringify(oldWake))
             if (${!!lab.legacyPause})this.write("paused",${JSON.stringify(lab.legacyPause)})
             const oldActivation=${JSON.stringify(lab.oldActivation)}
             if (oldActivation) this.write("activation",JSON.stringify(oldActivation))
@@ -88,11 +95,16 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
               }
               return Response.json(await this.storage.getAlarm())
             }
-            if (${!!lab.failWakeForward} && new URL(req.url).pathname===${JSON.stringify(wokePath)}) {
-              throw new Error("invalid receipt reached the controller")
+            if (origin==="https://test-wake.invalid") {
+              return Response.json({requests:this.wakeRequests,writes:this.wakeWrites})
+            }
+            const wake=new URL(req.url).pathname===${JSON.stringify(wokePath)}
+            if (wake) {
+              this.wakeRequests++
+              if (${!!lab.failWakeForward}) throw new Error("invalid receipt reached the controller")
             }
             const response=await super.fetch(req)
-            if (${!!lab.loseWakeReply} && new URL(req.url).pathname===${JSON.stringify(wokePath)} && response.ok) {
+            if (wake && this.wakeRequests<=${lab.loseWakeReplies ?? 0} && response.ok) {
               return new Response(null,{status:503})
             }
             if (origin==="https://activate.invalid" && ${!!lab.loseReply} && response.ok) {
@@ -130,7 +142,9 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
           }
           write(key,value) {
             if (${!!lab.failQuickCount} && key==="resumeAccepted") throw new Error("interrupted resume count")
-            if (${!!lab.failWakeWrite} && key==="lastHomeWake") throw new Error("interrupted wake receipt")
+            if (key==="lastHomeWake" && ++this.wakeWrites<=${lab.failWakeWrites ?? 0}) {
+              throw new Error("synthetic private storage error")
+            }
             if (${!!lab.noWrites} || (${!!lab.failCommit} && key==="paused" && value==="no"))throw new Error("blocked write")
             super.write(key,value)
           }
@@ -287,10 +301,12 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
   lab.restart = async(offset=0)=>{await mf.dispose(); mf=launch(offset)}
   lab.send = (path="/",opts={},site=origin)=>mf.dispatchFetch(site+path,opts)
   lab.tick=async()=>await (await mf.getWorker()).scheduled({cron:"*/5 * * * *"})
-  lab.alarm=async(method="GET")=>{
+  lab.controller=async(url,options)=>{
     const homes=await mf.getDurableObjectNamespace("HOME")
-    return (await homes.getByName("home").fetch("https://test-alarm.invalid/",{method})).json()
+    return homes.getByName("home").fetch(url,options)
   }
+  lab.alarm=async(method="GET")=>(await lab.controller("https://test-alarm.invalid/",{method})).json()
+  lab.wakeStats=async()=>(await lab.controller("https://test-wake.invalid/")).json()
   lab.admin=(path,body)=>lab.send("/_omb/"+path,{method:body?"POST":"GET",body:body&&JSON.stringify(body),headers:{authorization:"Bearer "+bindings.EXPORT_KEY}})
   lab.status=async()=>await (await lab.admin("status")).json()
   lab.idle=async()=>{
@@ -321,10 +337,16 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
 test("a stock wake receipt on either configured origin is private and leaves an asleep Home alone", async t=>{
   const lab=await fixture(t,{metrics:true,probeAlarm:true,bookmarkOrigin:bookmark})
   const send=(request,site)=>lab.send(wokePath,request,site)
-  assert.equal((await send(wokeRequest())).status,204)
+  lab.noWrites=true
+  await lab.restart()
+  assert.equal((await send(wokeRequest())).status,409)
+  assert.deepEqual(await lab.wakeStats(),{requests:1,writes:0})
+  assert.equal(await lab.alarm(),null)
   assert.equal((await lab.status()).lastHomeWake,undefined,"a receipt cannot bind a fresh controller")
   assert.deepEqual(lab.calls,[])
 
+  lab.noWrites=false
+  await lab.restart()
   await lab.idle()
   await lab.tick()
   const before=await lab.status()
@@ -374,6 +396,7 @@ test("wake receipt rejects wrong identity, authentication, clock, body and route
     [{...request,headers:{"content-type":"application/json"}},401],
     [{...request,body:request.body+" "},401],
     [{...request,body:request.body.slice(0,-1)},401],
+    [wokeRequest({body:'[1,1700000000000]'}),400],
     [wokeRequest({body:'{"v":2,"wokeAt":1}'}),400],
     [wokeRequest({body:'{"v":1,"wokeAt":1,"machineId":"other"}'}),400],
     [wokeRequest({body:'{"v":1,"wokeAt":1,"wokeAt":2}'}),400],
@@ -393,7 +416,51 @@ test("wake receipt rejects wrong identity, authentication, clock, body and route
   }
   assert.equal((await lab.send(wokePath,{headers:request.headers})).status,403)
   assert.equal((await lab.send(wokePath,request,"https://other.example.com")).status,403)
+  assert.deepEqual(await lab.wakeStats(),{requests:0,writes:0})
   assert.deepEqual(await lab.status(),before)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("wake receipt admission uses the Worker's clock through delayed dispatch", async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark,probeAlarm:true})
+  await lab.idle()
+  lab.calls.length=0
+  const alarm=await lab.alarm()
+  const admitted=Date.now()
+  const second=Math.floor(admitted/1000)
+  lab.workerNow=admitted
+  await lab.restart(3000)
+  for (const delta of [-301,301,-300,300]) {
+    const request=wokeRequest({wokeAt:admitted+delta,signedAt:second+delta})
+    request.headers["x-omb-edge-received-at"]=String(admitted+delta*1000)
+    const reply=await lab.send(wokePath,request,bookmark)
+    if (Math.abs(delta)>300) {
+      assert.equal(reply.status,401)
+      assert.equal((await lab.status()).lastHomeWake,undefined)
+    } else {
+      assert.equal(reply.status,204)
+      assert.deepEqual((await lab.status()).lastHomeWake,{wokeAt:admitted+delta,receivedAt:admitted})
+    }
+  }
+  assert.deepEqual(await lab.wakeStats(),{requests:2,writes:2})
+  assert.equal(await lab.alarm(),alarm)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("wake receipt body and signature are checked again at the controller",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.calls.length=0
+  const at=Date.now()
+  const oversized=wokeRequest({body:JSON.stringify({v:1,wokeAt:at}).padEnd(257," ")})
+  const forged=wokeRequest({secret:key})
+  for (const [request,status] of [[oversized,400],[forged,401]]) {
+    request.headers["x-omb-edge-received-at"]=String(at)
+    const response=await lab.controller(origin+wokePath,request)
+    assert.equal(response.status,status)
+  }
+  assert.deepEqual(await lab.wakeStats(),{requests:2,writes:0})
+  assert.equal((await lab.status()).lastHomeWake,undefined)
   assert.deepEqual(lab.calls,[])
 })
 
@@ -413,33 +480,83 @@ test("delayed and concurrent wake receipts cannot overwrite a newer observation"
   const replies=await Promise.all([newer,older,tie,newer].map(r=>lab.send(wokePath,r)))
   assert.ok(replies.every(r=>r.status===204))
   assert.deepEqual(await lab.status(),after)
-  await lab.restart(320000)
+  lab.workerNow=now+320000
+  await lab.restart()
   assert.equal((await lab.send(wokePath,newer)).status,401,"replay outside the clock window")
   assert.deepEqual(await lab.status(),after)
   assert.deepEqual(lab.calls,[])
 })
 
-test("wake receipt can be repeated after an interrupted write or a lost reply", async t=>{
+test("wake receipt replay history keeps live entries and reclaims expired ones",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.calls.length=0
+  lab.workerNow=Date.now()
+  await lab.restart()
+  const first=Math.floor(lab.workerNow/1000)-300
+  for (let i=0;i<64;i++) {
+    const request=wokeRequest({signedAt:first+i,wokeAt:lab.workerNow+i})
+    assert.equal((await lab.send(wokePath,request)).status,204)
+  }
+  const before=await lab.status()
+  const next=wokeRequest({signedAt:first+64,wokeAt:lab.workerNow+64})
+  assert.equal((await lab.send(wokePath,next)).status,409)
+  assert.deepEqual(await lab.wakeStats(),{requests:65,writes:64})
+  assert.deepEqual(await lab.status(),before)
+  lab.workerNow+=1000
+  await lab.restart()
+  assert.equal((await lab.send(wokePath,next)).status,204)
+  assert.equal((await lab.status()).lastHomeWake.wokeAt,JSON.parse(next.body).wokeAt)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("wake receipt storage retries once, and persistent failure logs only the fixed diagnostic", async t=>{
   const lab=await fixture(t,{probeAlarm:true})
   await lab.idle()
   lab.calls.length=0
   const before=await lab.status()
   const alarm=await lab.alarm()
   const request=wokeRequest()
-  lab.failWakeWrite=true
+  const logs=[]
+  lab.captureLog=entry=>logs.push(entry.message)
+  lab.failWakeWrites=2
   await lab.restart()
-  assert.equal((await lab.send(wokePath,request)).status,503)
+  const failure=await lab.send(wokePath,request)
+  assert.equal(failure.status,503)
+  assert.equal(await failure.text(),"")
+  assert.deepEqual(await lab.wakeStats(),{requests:2,writes:2})
   assert.deepEqual(await lab.status(),before)
 
-  lab.failWakeWrite=false
-  lab.loseWakeReply=true
+  lab.failWakeWrites=1
   await lab.restart()
-  assert.equal((await lab.send(wokePath,request)).status,503)
+  assert.deepEqual(logs,["Home wake receipt storage unavailable"])
+  assert.equal((await lab.send(wokePath,request)).status,204)
+  assert.deepEqual(await lab.wakeStats(),{requests:2,writes:2})
   const after=await lab.status()
   assert.equal(after.lastHomeWake.wokeAt,JSON.parse(request.body).wokeAt)
-  lab.loseWakeReply=false
+  assert.deepEqual(logs,["Home wake receipt storage unavailable"])
+  assert.equal(await lab.alarm(),alarm)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("a lost wake receipt reply retries the same admission without a second write",async t=>{
+  const lab=await fixture(t,{probeAlarm:true})
+  await lab.idle()
+  lab.calls.length=0
+  const alarm=await lab.alarm()
+  const admitted=Date.now()
+  lab.workerNow=admitted
+  lab.loseWakeReplies=1
+  await lab.restart(3000)
+  const request=wokeRequest({signedAt:Math.floor(admitted/1000)-300,wokeAt:admitted-1000})
+  assert.equal((await lab.send(wokePath,request)).status,204)
+  assert.deepEqual(await lab.wakeStats(),{requests:2,writes:1})
+  const after=await lab.status()
+  assert.deepEqual(after.lastHomeWake,{wokeAt:admitted-1000,receivedAt:admitted})
+  lab.loseWakeReplies=0
   await lab.restart()
   assert.equal((await lab.send(wokePath,request)).status,204)
+  assert.deepEqual(await lab.wakeStats(),{requests:1,writes:0})
   assert.deepEqual(await lab.status(),after)
   assert.equal(await lab.alarm(),alarm)
   assert.deepEqual(lab.calls,[])
@@ -1304,6 +1421,38 @@ async function maintenance(t,options) {
   return lab
 }
 
+test("wake receipts stop at a mismatched, draining or paused binding",async t=>{
+  const lab=await fixture(t,{probeAlarm:true})
+  await lab.idle()
+  lab.calls.length=0
+  const alarm=await lab.alarm()
+  lab.machine.id=replacement
+  await lab.restart()
+  const request=wokeRequest()
+  const refuse=async requests=>{
+    const reply=await lab.send(wokePath,request)
+    assert.equal(reply.status,409)
+    assert.equal(reply.headers.get("cache-control"),"no-store")
+    assert.equal(await reply.text(),"")
+    assert.deepEqual(await lab.wakeStats(),{requests,writes:0})
+    assert.equal(await lab.alarm(),alarm)
+  }
+  await refuse(1)
+  lab.machine.id=bindings.BOAT_MACHINE_ID
+  lab.legacyPause="draining"
+  await lab.restart()
+  const draining=await lab.status()
+  assert.equal(draining.paused,true)
+  await refuse(1)
+  assert.deepEqual(await lab.status(),draining)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  const paused=await lab.status()
+  assert.ok(paused.pauseId)
+  await refuse(2)
+  assert.deepEqual(await lab.status(),paused)
+  assert.deepEqual(lab.calls,[])
+})
+
 test("wake receipts preserve pause and do not transfer a prior binding's observation", async t=>{
   const lab=await maintenance(t,{probeAlarm:true})
   lab.calls.length=0
@@ -1317,7 +1466,8 @@ test("wake receipts preserve pause and do not transfer a prior binding's observa
   const alarm=await lab.alarm()
   assert.equal(paused.paused,true)
   assert.deepEqual(paused.lastHomeWake,previous)
-  assert.equal((await lab.send(wokePath,newer)).status,204)
+  assert.equal((await lab.send(wokePath,newer)).status,409)
+  assert.deepEqual(await lab.wakeStats(),{requests:1,writes:0})
   assert.deepEqual(await lab.status(),paused)
   assert.equal(await lab.alarm(),alarm)
   assert.equal((await lab.activate()).status,200)
@@ -1327,6 +1477,54 @@ test("wake receipts preserve pause and do not transfer a prior binding's observa
   assert.deepEqual(await lab.status(),active)
   assert.deepEqual(lab.calls,[])
 })
+
+test("a legacy wake receipt stays readable and its redelivery cannot cross replacement",async t=>{
+  const lab=await maintenance(t)
+  lab.calls.length=0
+  const now=Date.now()
+  const stamp=Math.floor(now/1000)
+  lab.oldWake={
+    home_id:bindings.OMB_CLOUD_MACHINE_ID,boat_id:bindings.BOAT_MACHINE_ID,
+    signed_at:stamp,woke_at:now-10,received_at:now,
+  }
+  await lab.replace()
+  lab.oldWake=undefined
+  assert.deepEqual((await lab.status()).lastHomeWake,{wokeAt:now-10,receivedAt:now})
+  assert.equal((await lab.activate()).status,200)
+  const replay=wokeRequest({signedAt:stamp,wokeAt:now-10})
+  assert.equal((await lab.send(wokePath,replay)).status,204)
+  assert.equal((await lab.status()).lastHomeWake,undefined)
+  const distinct=wokeRequest({signedAt:stamp-1,wokeAt:now})
+  assert.equal((await lab.send(wokePath,distinct)).status,204)
+  assert.equal((await lab.send(wokePath,replay)).status,204)
+  assert.equal((await lab.status()).lastHomeWake.wokeAt,now)
+  assert.deepEqual(await lab.wakeStats(),{requests:3,writes:1})
+  assert.deepEqual(lab.calls,[])
+})
+
+for (const delta of [0,-5]) {
+  test("a new binding records a distinct wake receipt even when its signed clock moves by "+delta+" seconds",async t=>{
+    const lab=await maintenance(t)
+    lab.calls.length=0
+    const now=Date.now()
+    const stamp=Math.floor(now/1000)-1
+    const prior=wokeRequest({wokeAt:now,signedAt:stamp})
+    const earlier=wokeRequest({wokeAt:now-1000,signedAt:stamp-1})
+    for (const request of [earlier,prior]) assert.equal((await lab.send(wokePath,request)).status,204)
+    await lab.replace()
+    assert.equal((await lab.activate()).status,200)
+    const distinct=wokeRequest({wokeAt:now,signedAt:stamp+delta})
+    assert.equal((await lab.send(wokePath,distinct)).status,204)
+    const receipt=(await lab.status()).lastHomeWake
+    assert.equal(receipt.wokeAt,now)
+    for (const request of [prior,earlier,distinct]) {
+      assert.equal((await lab.send(wokePath,request)).status,204)
+      assert.deepEqual((await lab.status()).lastHomeWake,receipt)
+    }
+    assert.deepEqual(await lab.wakeStats(),{requests:4,writes:1})
+    assert.deepEqual(lab.calls,[])
+  })
+}
 
 test("a lost activation receipt survives a newer backup without replaying the old write",async t=>{
   const lab=await maintenance(t)
