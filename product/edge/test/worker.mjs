@@ -4662,7 +4662,7 @@ test("owner login keeps a safe destination through the prompt, cold wake and sto
   const body=await ownerDocument(waiting,503,false)
   assert.match(body,/Waking your Home…/)
   assert.ok(body.includes('href="'+escaped+'"'))
-  assert.doesNotMatch(body,/<script>/)
+  assert.ok(!body.toLowerCase().includes("<script"))
   assert.equal((await lab.send(path,{headers:{cookie,accept:"application/json"}},bookmark)).headers.get("refresh"),null)
   lab.machine.state="idle"
   const paired=await open()
