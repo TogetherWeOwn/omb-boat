@@ -121,6 +121,7 @@ pub async fn session(
     path: &str,
     cookies: &str,
     upgrade: bool,
+    site: &str,
     bookmark_cookie_visit: bool,
 ) -> Result<Option<String>> {
     if method != "GET" || path != "/" || upgrade {
@@ -140,6 +141,7 @@ pub async fn session(
         .filter(|v| v.starts_with("omb_session_"))
         .collect::<Vec<_>>()
         .join("; ");
+    let revision = crate::phone::browser_revision(&io)?;
     if !session_cookies.is_empty() {
         let url = format!("{}/api/auth/session", io.setting("BOAT_ORIGIN"));
         let r = io
@@ -156,6 +158,11 @@ pub async fn session(
             match home::parse_browser_session(r.status, &r.body, &owner) {
                 Ok(existing) => {
                     if existing.expires_at() > io.ms() as u64 {
+                        if let Some(cookie) = crate::phone::desktop_cookie(cookies)
+                            && personal_browser(&r.body)
+                        {
+                            crate::phone::remember_browser(&io, site, cookie, &existing, revision)?;
+                        }
                         return Ok(None);
                     }
                 }
@@ -185,7 +192,24 @@ pub async fn session(
     {
         return Err(JsValue::NULL);
     }
+    if personal_browser(&r.body) {
+        crate::phone::remember_browser(
+            &io,
+            site,
+            redemption.cookie.request_cookie(),
+            &active,
+            revision,
+        )?;
+    }
     Ok(Some(redemption.cookie.set_cookie().to_owned()))
+}
+
+fn personal_browser(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|session| {
+        session["team"].is_null()
+            && session["email"].is_null()
+            && matches!(session["hosted"], Value::Null | Value::Bool(false))
+    })
 }
 
 #[cfg(test)]

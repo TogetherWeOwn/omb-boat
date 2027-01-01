@@ -151,6 +151,10 @@ impl BrowserSession {
         self.id == other.id && self.owner == other.owner
     }
 
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     /// Unix time in milliseconds as reported by Home.
     pub fn expires_at(&self) -> u64 {
         self.expires_at

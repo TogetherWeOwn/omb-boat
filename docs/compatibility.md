@@ -131,15 +131,7 @@ for stock Home delivery after a stop or resume and for browser and native
 acceptance on specific revisions.
 [Worker pairing and lending](../product/edge/README.md#how-bookmark-pairing-works)
 
-- **Quiet private Home traffic.** The stock web app marks background polls
-  with `x-omb-background: 1` and holds them while hidden or asleep. The Worker
-  already has a quiet path for specific paired desktop calls. General browser
-  visits and native device requests use the regular visit path, and the proxy
-  strips the stock background header. A Worker can admit specific authenticated
-  background routes without starting a Home and return the stock asleep
-  response. Derive the allowlist from the pinned callers and test it separately
-  from desktop lending.
-  [api.ts L27–39](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/state/api.ts#L27-L39) [cloud-pro.md L2198–2218](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L2198-L2218)
+- **Quiet private Home traffic.** See the [personal Home read contract](#personal-home-background-reads).
 - **Managed desktop power.** The session response can carry `cloud.power`,
   and opening a sleeping managed Cloud uses `POST /api/cloud/desktop/wake`.
   A Worker can produce the power fields from confirmed controller state.
@@ -156,6 +148,72 @@ acceptance on specific revisions.
   could validate and forward them, but delivery requires a configured control
   plane with its own relay credential and phone push infrastructure.
   [Broker wake contract](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/cloudflare/composio-broker/README.md#waking-a-sleeping-cloud) [Phone push L315–357](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/phone-push.md#L315-L357)
+
+## Personal Home background reads
+
+The v0.1.227 renderer and Electron call sites below were checked against
+the `4e0eaa556301a05f2711eba6f79ff804c23f114c` source archive.
+
+| Sender | What goes over the wire |
+| --- | --- |
+| Browser or Electron renderer | `api(path, { background: true })` sends `x-omb-background: 1` on its ordinary same-origin fetch. A hidden tab or minimized renderer holds those requests until visible. Identical held GETs without their own abort signal share one promise. A canceled held read can end without a request. [api.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/state/api.ts) [api-background.test.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/state/api-background.test.ts) |
+| Inbox and conversation renderer | `GET /api/inbox` refreshes with its inbox version and on focus. Preview requests use `/api/threads/<id>/messages?limit=8` or `limit=80`, with the Inbox using `limit=1&around=<id>` or `limit=8&before=<id>`. The job read can include `since` and hold with `wait=25000&version=<version>`. Inbox read, unread, done and read-all use POST and also carry the marker. [inbox.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/state/inbox.ts) [use-ask-context.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/components/inbox/use-ask-context.ts) [use-thread-prefetch.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/state/use-thread-prefetch.ts) [use-bot-exchanges.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/lib/use-bot-exchanges.ts) |
+| Desktop main process | The saved-place badge sends marked `GET /api/inbox/count` about every two minutes with included cookies and no explicit Origin. Two Places sends marked `GET /api/bots?messages=3` and `GET /api/instances` with the same credential mode. The updater can send marked `GET /api/live/call`. Computer sharing has its own explicit same-origin cookie checks and marked POST protocol. [place-inbox-watch.mjs](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/place-inbox-watch.mjs) [places-together.mjs](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/places-together.mjs) [update-when-quiet-main.mjs](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/update-when-quiet-main.mjs) [computer-sharing.mjs](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/computer-sharing.mjs) |
+| Sleep and user activity | Stock clients recognize HTTP `503` with `x-omb-cloud-power: asleep`. Renderers also receive a live `{ "kind": "power", "state": "sleeping" }` event. A pointer, key, focus or touch after that sends unmarked `GET /api/auth/session`. A separate renderer session lookup for the default bot is marked. Electron's `wakes: true` for opening a window is local to its fetch wrapper. Both forms of that health probe carry the same header on the wire. [cloud-power.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/lib/cloud-power.ts) [default-bot.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/lib/default-bot.ts) [home-ask.mjs](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/home-ask.mjs) [cloud-quiet-fetch.mjs](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/cloud-quiet-fetch.mjs) |
+| Native and relayed clients | The server's place proxy can send the marker with a bearer on reads such as `GET /api/instances`. The supplied archive documents Android event streaming and contains the Home-side session and ticket handling. It supplies no Android app sender that verifies this marker on Android polls. The edge tests a marked read with a registered phone bearer and tests the stock foreground pairing, read, event and logout shapes separately. [place-proxy.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/places/place-proxy.ts) [phone-push.md](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/phone-push.md) |
+
+### Edge scope
+
+The [Rust allowlist](../product/edge/src/quiet.rs) matches the observed
+GETs above and the personal renderer's device, pending, time-zone and
+custom-domain reads. Bot previews can use `/api/bots/<id>?messages=80`.
+The fixed paths use an empty query. The Worker validates the exact marker,
+origin, method and target before checking the origin-bound browser owner
+grant or the custom-origin desktop or phone grant. The desktop's own
+explicit lending checks still use their dedicated path. Ordinary reads
+send a single stock credential and preserve Home's session response.
+No lending session view or discovery lookup is needed.
+
+Other routes keep their normal admission. This includes inbox writes,
+pairing and invitations, team APIs, file or event streams, stream
+tickets, and operator routes. Marked GETs that can perform extra work,
+such as plan usage, limit refresh, framing checks and workspace export,
+fall outside this read allowance. The public identity and cached
+discovery checks retain their existing handling. Unmarked phone reads
+and renderer event reconnects keep their foreground routing. Home's
+power header is a response signal. The edge strips incoming special
+headers and supplies the marker itself only after admission.
+
+The read path checks existing stored lifecycle state, provider readiness
+and a signed Home power read. It skips visit registration and writes no
+edge storage, renewals, lease changes or alarms. It admits no new read
+during a power decision, backup, pause or transition. Admitted reads
+hold the existing drain until their body finishes, times out or aborts.
+The edge suppresses redirects and cookie changes. It limits a read to
+4 MiB and 10 seconds, or 30 seconds for the stock held job read. An
+already stopped Home answers without contacting the provider once the
+edge has recorded the stop.
+
+Stock Home still runs its own session authentication while awake.
+`countsAsActivity` ignores the marker for its sleep clock. Stock
+authentication can persist last-seen data and can renew eligible
+sessions. The edge neither invokes a separate session check for these
+reads nor uses a quiet reply to extend its grant. Existing owner tabs
+register during a foreground reload. [cloud-power.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts) [sessions.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/sessions.ts) [request-auth.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/request-auth.ts)
+
+### Local evidence
+
+Against `34d295a61d8fc7b8dabba65460427966f906914a`, the compiled Worker
+dropped the marker and a sleeping Home dispatched one resume on marked
+polls. The same sleep regression now observes zero resumes and zero
+upstream calls before an unmarked session check dispatches one resume.
+The compiled checks also cover idle activity, a write-blocked object
+after restart, pause, power decisions, pending backup, stopping and
+resuming, failed grants, revocation during a read, request cancellation
+delivered inside the Durable Object and defensive routing. These are
+workerd fixtures with synthetic Home and provider replies. Windows and
+Android binaries, a browser and the deployed lifecycle were outside this
+local verification.
 
 ## Dependencies and limits
 

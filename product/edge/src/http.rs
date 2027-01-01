@@ -19,6 +19,7 @@ pub enum Route {
     Desktop,
     DesktopBackground,
     DesktopStatus,
+    QuietRead,
     Identity,
     Discovery,
     Pair,
@@ -115,6 +116,7 @@ struct Request {
     site: String,
     path: String,
     query: bool,
+    search: String,
     token: bool,
     method: String,
     origin: Option<String>,
@@ -124,6 +126,7 @@ struct Request {
     cookies: String,
     authorization: String,
     canonical: bool,
+    canonical_path: bool,
     fetch_site: Option<String>,
     background: Option<String>,
     computer_secret: Option<String>,
@@ -131,6 +134,24 @@ struct Request {
 }
 
 impl Request {
+    fn quiet_read(&self) -> bool {
+        self.method == "GET"
+            && self.background.as_deref() == Some("1")
+            && self.canonical_path
+            && !self.upgrade
+            && !self.content_encoding
+            && self.computer_secret.is_none()
+            && self
+                .origin
+                .as_ref()
+                .is_none_or(|origin| origin == &self.site)
+            && matches!(
+                self.fetch_site.as_deref(),
+                None | Some("none" | "same-origin")
+            )
+            && crate::quiet::read_path(&self.path, &self.search)
+    }
+
     fn route(&self, primary: bool, owner: &str, export: &str, now: f64) -> Route {
         if self.token || self.cross_site {
             return Route::Deny;
@@ -292,19 +313,8 @@ impl Request {
     }
 
     fn desktop_background_route(&self) -> Option<Route> {
-        if !self.canonical || self.upgrade {
+        if !self.canonical || self.query || self.upgrade {
             return None;
-        }
-        // Electron's saved-place inbox badge sends no Origin. It only
-        // needs the count, never the personal lending session view.
-        if self.method == "GET"
-            && self.path == "/api/inbox/count"
-            && self.origin.is_none()
-            && matches!(self.fetch_site.as_deref(), None | Some("none"))
-            && self.background.as_deref() == Some("1")
-            && self.computer_secret.is_none()
-        {
-            return Some(Route::DesktopStatus);
         }
         if self.origin.as_ref() != Some(&self.site)
             || !matches!(
@@ -377,7 +387,14 @@ pub fn ingress(env: &Io, metadata: &str, check_registry: bool) -> Result<Route> 
     {
         return Ok(background);
     }
-    Ok(route)
+    let cookie_read =
+        matches!(route, Route::Visit | Route::Desktop) && req.authorization.is_empty();
+    let bearer_read = route == Route::Device && phone::bearer(&req.authorization).is_some();
+    Ok(if (cookie_read || bearer_read) && req.quiet_read() {
+        Route::QuietRead
+    } else {
+        route
+    })
 }
 
 #[wasm_bindgen]

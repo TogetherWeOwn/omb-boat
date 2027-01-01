@@ -149,6 +149,10 @@ struct Registry {
     retries: Vec<Grant>,
     tickets: Vec<Grant>,
     discovery: Option<Discovery>,
+    #[serde(default)]
+    browsers: Vec<Grant>,
+    #[serde(default)]
+    browser_revision: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,6 +223,7 @@ impl Registry {
             &mut r.devices,
             &mut r.retries,
             &mut r.tickets,
+            &mut r.browsers,
         ] {
             list.retain(|g| g.until > now);
         }
@@ -235,6 +240,59 @@ impl Registry {
             list.retain(|g| g.id != id);
         }
     }
+}
+
+pub fn browser_revision(io: &Io) -> Result<u64> {
+    Ok(Registry::read(io)?.browser_revision)
+}
+
+fn browser_tag(io: &Io, site: &str, cookie: &str) -> String {
+    tag(io, "browser", &format!("{site}\n{cookie}"))
+}
+
+pub fn browser_grant(io: &Io, site: &str, cookie: &str) -> Result<bool> {
+    Ok(find(
+        &Registry::read(io)?.browsers,
+        &browser_tag(io, site, cookie),
+    )
+    .is_some())
+}
+
+pub fn remember_browser(
+    io: &Io,
+    site: &str,
+    cookie: &str,
+    session: &omb_home::BrowserSession,
+    revision: u64,
+) -> Result<()> {
+    let mut registry = Registry::read(io)?;
+    if registry.browser_revision != revision || !identifier(session.id()) {
+        return Ok(());
+    }
+    let digest = browser_tag(io, site, cookie);
+    let until = i64::try_from(session.expires_at()).map_err(|_| JsValue::NULL)?;
+    if registry
+        .browsers
+        .iter()
+        .any(|grant| grant.digest == digest && grant.id == session.id() && grant.until == until)
+    {
+        return Ok(());
+    }
+    registry.browsers.retain(|grant| grant.digest != digest);
+    add(&mut registry.browsers, 32, session.id(), digest, until);
+    registry.save(io)
+}
+
+#[wasm_bindgen]
+pub fn revoke_browser(io: &Io, site: &str, cookies: &str) -> Result<()> {
+    let Some(cookie) = desktop_cookie(cookies) else {
+        return Ok(());
+    };
+    let mut registry = Registry::read(io)?;
+    let digest = browser_tag(io, site, cookie);
+    registry.browsers.retain(|grant| grant.digest != digest);
+    registry.browser_revision += 1;
+    registry.save(io)
 }
 
 pub fn lending_device(io: &Io, cookie: &str) -> Result<Option<(String, String, String)>> {
@@ -412,6 +470,8 @@ pub fn phone_revoke(io: &Io, path: &str, auth: &str) -> Result<()> {
         r.invites.retain(|g| g.id != id);
     } else if let Some(id) = path.strip_prefix("/api/auth/sessions/") {
         r.remove(id);
+        r.browsers.retain(|grant| grant.id != id);
+        r.browser_revision += 1;
     } else if let Some(secret) = bearer(auth)
         && let Some(id) = find(&r.devices, &tag(io, "device", secret)).map(str::to_owned)
     {
