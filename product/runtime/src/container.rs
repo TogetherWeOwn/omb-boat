@@ -13,13 +13,16 @@ use tokio::process::Command;
 use tokio::time::{Instant, sleep_until};
 
 use crate::config::Settings;
+use crate::sandbox::{self, SandboxInspect};
 
 const NAME: &str = "omb-boat-runtime-home";
 const LABEL: &str = "org.togetherweown.omb-runtime=home-v1";
 const IMAGE: &str = "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767";
 const INSPECT: &str = concat!(
     r#"{"id":{{json .Id}},"image":{{json .Config.Image}},"label":{{json (index .Config.Labels "org.togetherweown.omb-runtime")}},"#,
-    r#""restart":{{json .HostConfig.RestartPolicy.Name}},"state":{{json .State}},"mounts":{{json .Mounts}},"ports":{{json .HostConfig.PortBindings}},"network":{{json .HostConfig.NetworkMode}},"env":{{json .Config.Env}}}"#
+    r#""restart":{{json .HostConfig.RestartPolicy.Name}},"state":{{json .State}},"mounts":{{json .Mounts}},"ports":{{json .HostConfig.PortBindings}},"network":{{json .HostConfig.NetworkMode}},"env":{{json .Config.Env}},"#,
+    r#""sandbox":{"apparmor":{{json .AppArmorProfile}},"options":{{json .HostConfig.SecurityOpt}},"masked":{{json .HostConfig.MaskedPaths}},"readonly":{{json .HostConfig.ReadonlyPaths}},"#,
+    r#""privileged":{{json .HostConfig.Privileged}},"init":{{json .HostConfig.Init}},"shm":{{json .HostConfig.ShmSize}},"cap_add":{{json .HostConfig.CapAdd}},"cap_drop":{{json .HostConfig.CapDrop}}}}"#
 );
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const STARTUP_RETRY: Duration = Duration::from_secs(1);
@@ -84,6 +87,7 @@ struct Inspect {
     ports: serde_json::Value,
     network: String,
     env: Vec<String>,
+    sandbox: Option<SandboxInspect>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +123,7 @@ pub struct Container {
     docker_config: PathBuf,
     data_dir: PathBuf,
     files: Option<FilesMount>,
+    sandbox: bool,
     id: String,
 }
 
@@ -174,6 +179,37 @@ async fn files_status(docker: &Path, pid: Option<u32>, deadline: Instant) -> Res
     Ok(status)
 }
 
+async fn require_sandbox(docker: &Path, config: &Path, deadline: Instant) -> Result<()> {
+    let deadline = deadline.min(Instant::now() + COMMAND_TIMEOUT);
+    let options = capture_until(
+        docker_command(docker, config).args(["info", "--format", "{{json .SecurityOptions}}"]),
+        deadline,
+    )
+    .await
+    .context("could not check local Docker sandbox support")?;
+    let options: Vec<String> = serde_json::from_slice(&options)?;
+    for required in ["name=apparmor", "name=seccomp"] {
+        ensure!(
+            options
+                .iter()
+                .any(|option| option.split(',').next() == Some(required)),
+            "local Docker lacks sandbox support: {required}"
+        );
+    }
+
+    #[cfg(not(test))]
+    let mut sudo = command("/usr/bin/sudo");
+    #[cfg(test)]
+    let mut sudo = command(docker.with_file_name("sudo"));
+    capture_until(
+        sudo.args(["-n", "/usr/local/libexec/omb-sandbox-check"]),
+        deadline,
+    )
+    .await
+    .context("could not verify the pinned profiles and load the Home AppArmor policy")?;
+    Ok(())
+}
+
 fn validate_docker_config(docker_config: &Path) -> Result<()> {
     ensure!(
         std::fs::symlink_metadata(docker_config)?.is_dir()
@@ -201,6 +237,9 @@ impl Container {
 
         let (id, files) = retry_startup(deadline, || async {
             if let Some(id) = find_managed(docker, &docker_config, deadline).await? {
+                if settings.sandbox {
+                    require_sandbox(docker, &docker_config, deadline).await?;
+                }
                 return Ok((id, host_files(settings, docker, deadline).await?));
             }
             ensure_image(docker, &docker_config, deadline).await?;
@@ -218,6 +257,7 @@ impl Container {
             docker_config,
             data_dir: settings.data_dir.clone(),
             files,
+            sandbox: settings.sandbox,
             id,
         };
         let observed = retry_startup(deadline, || container.inspect_until(deadline)).await?;
@@ -225,9 +265,9 @@ impl Container {
         if !preserve_pause && (!observed.state.running || observed.state.paused) {
             retry_startup(deadline, || container.ensure_running(deadline)).await?;
         }
-        let pause = if container.files.is_some() {
+        let pause = if container.files.is_some() || container.sandbox {
             retry_startup(deadline, || {
-                container.verify_files_state(deadline, preserve_pause)
+                container.verify_state(deadline, preserve_pause)
             })
             .await?
         } else {
@@ -269,15 +309,14 @@ impl Container {
         Ok(())
     }
 
-    // A second start shares the supervisor lock, but its old readiness receipt
-    // cannot vouch for a bind after the files daemon has restarted.
+    // Recheck the host prerequisites before relying on an old readiness receipt.
     pub async fn check_existing(
         settings: &Settings,
         docker: &Path,
         preserve_pause: bool,
         deadline: Instant,
     ) -> Result<()> {
-        if settings.files_mount {
+        if settings.files_mount || settings.sandbox {
             let docker_config = settings.state_dir.join("docker-cli");
             validate_docker_config(&docker_config)?;
             let id = find_managed(docker, &docker_config, deadline)
@@ -288,18 +327,20 @@ impl Container {
                 data_dir: settings.data_dir.clone(),
                 docker: docker.to_owned(),
                 docker_config,
+                sandbox: settings.sandbox,
                 id,
             };
             let observed = container.inspect_until(deadline).await?;
             container.validate_home(&observed, settings)?;
-            container
-                .verify_files_state(deadline, preserve_pause)
-                .await?;
+            if container.sandbox {
+                require_sandbox(docker, &container.docker_config, deadline).await?;
+            }
+            container.verify_state(deadline, preserve_pause).await?;
         }
         Ok(())
     }
 
-    async fn verify_files_state(
+    async fn verify_state(
         &self,
         deadline: Instant,
         preserve_pause: bool,
@@ -342,6 +383,26 @@ impl Container {
         Ok(())
     }
 
+    pub fn managed_restart(&self) -> bool {
+        self.sandbox || self.files.is_some()
+    }
+
+    pub async fn needs_recovery(&self) -> Result<bool> {
+        if !self.managed_restart() {
+            return Ok(false);
+        }
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let state = self.inspect_until(deadline).await?.state;
+        Ok(!state.running && !state.paused)
+    }
+
+    pub async fn recover_stopped(&self) -> Result<()> {
+        let deadline = Instant::now() + COMMAND_TIMEOUT * 2;
+        self.ensure_running(deadline).await?;
+        self.verify_state(deadline, false).await?;
+        Ok(())
+    }
+
     pub async fn sleep_ready(&self) -> Result<()> {
         if self.files.is_some() {
             self.before_pause().await?;
@@ -359,6 +420,9 @@ impl Container {
             return Ok(());
         };
         self.check_files(&state, false, deadline).await?;
+        if self.sandbox && action == "start" {
+            require_sandbox(&self.docker, &self.docker_config, deadline).await?;
+        }
         let effect = self.effect_until(action, deadline).await;
         let state = self.inspect_until(deadline).await?.state;
         if state.running && !state.paused {
@@ -387,6 +451,17 @@ impl Container {
         .context("could not inspect the managed Home container")?;
         let observed: Inspect =
             serde_json::from_slice(&output).context("invalid managed container status")?;
+        if self.sandbox {
+            ensure!(
+                observed.id == self.id && observed.restart == "no",
+                "sandboxed Home must be started by the runtime"
+            );
+            observed
+                .sandbox
+                .as_ref()
+                .context("missing managed Home sandbox configuration")?
+                .validate()?;
+        }
         if self.files.is_some() {
             ensure!(
                 observed.id == self.id
@@ -455,19 +530,19 @@ impl Container {
         }
     }
 
-    async fn thaw_files(&self, deadline: Instant) -> Result<()> {
+    async fn thaw_checked(&self, deadline: Instant) -> Result<()> {
         self.ensure_running(deadline).await?;
-        self.verify_files_state(deadline, false).await?;
+        self.verify_state(deadline, false).await?;
         Ok(())
     }
 
     pub async fn resume_after_expiry(&self, deadline: Instant) -> Result<()> {
-        retry_startup(deadline, || self.thaw_files(deadline)).await
+        retry_startup(deadline, || self.thaw_checked(deadline)).await
     }
 
     pub async fn thaw(&self) -> Result<()> {
-        if self.files.is_some() {
-            return self.thaw_files(Instant::now() + COMMAND_TIMEOUT).await;
+        if self.files.is_some() || self.sandbox {
+            return self.thaw_checked(Instant::now() + COMMAND_TIMEOUT).await;
         }
         if self.inspect().await?.state.paused {
             self.effect("unpause").await?;
@@ -598,12 +673,18 @@ async fn create_managed(
         create.args([
             "--mount",
             &format!("type=bind,source={FILES},target={DESTINATION}"),
-            "--restart",
-            "no",
         ]);
-    } else {
-        create.args(["--restart", "unless-stopped"]);
     }
+    if settings.sandbox {
+        require_sandbox(docker, config, deadline).await?;
+        sandbox::configure(&mut create);
+    }
+    let restart = if settings.files_mount || settings.sandbox {
+        "no"
+    } else {
+        "unless-stopped"
+    };
+    create.args(["--restart", restart]);
     capture_until(
         create.arg(IMAGE),
         deadline.min(Instant::now() + COMMAND_TIMEOUT),

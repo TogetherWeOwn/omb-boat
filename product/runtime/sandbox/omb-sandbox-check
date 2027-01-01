@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+[ "$#" -eq 0 ] && [ "$(/usr/bin/id -u)" -eq 0 ] || exit 1
+
+apparmor=/etc/apparmor.d/omb-home-narrow
+seccomp=/etc/mausbot/seccomp-omb-home.json
+for path in "$apparmor" "$seccomp"; do
+    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(/usr/bin/stat -c '%u:%g:%a' -- "$path")" = 0:0:644 ] || exit 1
+done
+/usr/bin/sha256sum --check --strict --status <<SUM
+ac9c78c9e570856ee53ed86e6bdcf1c23d54fc8d8227e7423ba2b143a84b55ae  $apparmor
+18ff83942a77d1dd6c460a91c2e024af6b1a008e0a097d8e2541e6d729adb61d  $seccomp
+SUM
+
+# Boat can hydrate /etc after apparmor.service has run. Skip the parser cache
+# so the loaded policy comes from the verified file and current system includes.
+/usr/sbin/apparmor_parser --replace --skip-cache "$apparmor"
+/usr/bin/grep -Fxq 'omb-home-narrow (enforce)' /sys/kernel/security/apparmor/profiles

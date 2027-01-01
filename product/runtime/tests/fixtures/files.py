@@ -6,6 +6,15 @@ import time
 from pathlib import Path
 
 root = Path(__file__).parent
+if sys.argv[1:] == ["-n", "/usr/local/libexec/omb-sandbox-check"]:
+    with (root / "sandbox-checks").open("a") as log:
+        log.write("check\n")
+    if (root / "sandbox-fails").exists():
+        sys.exit(1)
+    if (root / "sandbox-fails-after-create").exists() and (root / "docker.json").exists():
+        sys.exit(1)
+    (root / "sandbox-loaded").touch()
+    sys.exit(0)
 cold_wake = (root / "cold-wake").exists()
 assert sys.argv[1:3] == ["-n", "/usr/local/libexec/omb-files-check"]
 state = root / "docker.json"

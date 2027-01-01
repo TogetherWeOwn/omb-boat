@@ -1202,7 +1202,10 @@ impl Fixture {
         timeout(Duration::from_secs(2), async {
             loop {
                 match lock.try_lock() {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        lock.unlock().unwrap();
+                        break;
+                    }
                     Err(fs::TryLockError::WouldBlock) => sleep(Duration::from_millis(5)).await,
                     Err(error) => panic!("checking supervisor lock: {error}"),
                 }
@@ -1387,4 +1390,281 @@ async fn retained_lease_expiring_during_startup_verifies_home_before_readiness()
     assert!(!root.join("state/freeze.json").exists());
     assert_eq!(resumed.health().await, StatusCode::OK);
     assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
+}
+
+impl Fixture {
+    fn configure_sandbox(&self, value: Value) {
+        let root = self.temp.path();
+        let mut settings: Value = serde_json::from_str(&self.trace("runtime.json")).unwrap();
+        settings["sandbox"] = value;
+        write(root, "runtime.json", &settings.to_string(), 0o600);
+    }
+
+    fn enable_sandbox(&self) {
+        self.configure_sandbox(json!(true));
+        let root = self.temp.path();
+        write(root, "sandbox-enabled", "", 0o600);
+        write(
+            root,
+            "pinned-seccomp.json",
+            include_str!("../sandbox/seccomp-omb-home.json"),
+            0o600,
+        );
+        write(
+            root,
+            "sudo",
+            include_str!("../tests/fixtures/files.py"),
+            0o700,
+        );
+    }
+}
+
+#[tokio::test]
+async fn sandbox_config_defaults_off_and_requires_a_boolean() {
+    let fixture = Fixture::new().await;
+    let config = || Config::load(&fixture.temp.path().join("runtime.json"));
+    assert!(!config().unwrap().paths.sandbox);
+    for value in [json!("true"), Value::Null, json!(1)] {
+        fixture.configure_sandbox(value);
+        assert!(config().is_err());
+    }
+    for value in [false, true] {
+        fixture.configure_sandbox(json!(value));
+        assert_eq!(config().unwrap().paths.sandbox, value);
+    }
+}
+
+#[tokio::test]
+async fn sandbox_checks_host_before_create_start_and_reuse() {
+    let fixture = Fixture::new().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    write(root, "docker-no-apparmor", "", 0o600);
+    fixture.refuse_start().await;
+    assert!(!root.join("sandbox-checks").exists());
+    fs::remove_file(root.join("docker-no-apparmor")).unwrap();
+    write(root, "sandbox-fails", "", 0o600);
+    fixture.refuse_start().await;
+    assert!(!root.join("docker.json").exists());
+    fs::remove_file(root.join("sandbox-fails")).unwrap();
+
+    write(root, "sandbox-fails-after-create", "", 0o600);
+    fixture.refuse_start().await;
+    assert!(root.join("docker.json").exists());
+    assert!(!root.join("docker-actions").exists());
+    fs::remove_file(root.join("sandbox-fails-after-create")).unwrap();
+
+    let app = fixture.start().await;
+    fixture.assert_start_is_idempotent(&app).await;
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    fixture.interrupt(app).await;
+    fixture.cold_wake();
+    fs::remove_file(root.join("sandbox-loaded")).unwrap();
+    let app = fixture.start().await;
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
+    assert!(root.join("sandbox-loaded").exists());
+}
+
+#[tokio::test]
+async fn sandbox_rejects_missing_or_weakened_docker_settings() {
+    let fixture = Fixture::new().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    fixture.interrupt(app).await;
+    fixture.cold_wake();
+    let docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    for (field, bad) in [
+        ("/sandbox", Value::Null),
+        ("/restart", json!("unless-stopped")),
+        ("/sandbox/apparmor", json!("unconfined")),
+        ("/sandbox/options/0", json!("seccomp=unconfined")),
+        (
+            "/sandbox/options/0",
+            json!(
+                docker["sandbox"]["options"][0]
+                    .as_str()
+                    .unwrap()
+                    .replace("SCMP_ACT_ERRNO", "SCMP_ACT_ALLOW")
+            ),
+        ),
+        ("/sandbox/options/1", json!("apparmor=unconfined")),
+        ("/sandbox/options/2", json!("no-new-privileges=false")),
+        ("/sandbox/options", json!([])),
+        ("/sandbox/masked", Value::Null),
+        ("/sandbox/masked", json!(["/proc/kcore"])),
+        ("/sandbox/readonly", json!(["/proc/sys"])),
+        ("/sandbox/privileged", json!(true)),
+        ("/sandbox/init", Value::Null),
+        ("/sandbox/init", json!(false)),
+        ("/sandbox/shm", json!(64 * 1024 * 1024)),
+        ("/sandbox/cap_add/5", json!("SYS_ADMIN")),
+        (
+            "/sandbox/cap_add",
+            json!(["CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID", "KILL"]),
+        ),
+        (
+            "/sandbox/cap_add",
+            json!(["CHOWN", "SETUID", "SETGID", "KILL", "SYS_CHROOT"]),
+        ),
+        ("/sandbox/cap_drop", json!(["NET_RAW"])),
+    ] {
+        let mut invalid = docker.clone();
+        *invalid.pointer_mut(field).unwrap() = bad;
+        write(root, "docker.json", &invalid.to_string(), 0o600);
+        fixture.refuse_start().await;
+        assert_eq!(fixture.trace("docker-actions"), "start\n", "{field}");
+    }
+    let mut invalid = docker.clone();
+    invalid["sandbox"]
+        .as_object_mut()
+        .unwrap()
+        .remove("privileged");
+    write(root, "docker.json", &invalid.to_string(), 0o600);
+    fixture.refuse_start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+}
+
+#[tokio::test]
+async fn sandbox_and_files_cold_thaw_require_both_host_checks() {
+    let fixture = Fixture::files().await;
+    fixture.enable_sandbox();
+    let request = fixture.freeze_and_interrupt().await;
+    fixture.cold_wake();
+    let root = fixture.temp.path();
+    fs::remove_file(root.join("sandbox-loaded")).unwrap();
+    let resumed = fixture.start().await;
+    resumed.assert_artifact_blocked(request).await;
+    write(root, "sandbox-fails", "", 0o600);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::SERVICE_UNAVAILABLE);
+    fs::remove_file(root.join("sandbox-fails")).unwrap();
+    write(root, "start", "unavailable", 0o600);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+    fs::remove_file(root.join("start")).unwrap();
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(resumed.native(true).await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nstart\n");
+}
+
+#[tokio::test]
+async fn sandbox_supervisor_restarts_exited_container_through_host_checks() {
+    let fixture = Fixture::new().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+
+    // Simulate an unexpected container exit while the supervisor stays running
+    // and host policy verification initially fails: container must stay stopped.
+    fs::remove_file(root.join("sandbox-loaded")).unwrap();
+    write(root, "sandbox-fails", "", 0o600);
+    let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    docker["state"] = json!({"Running": false, "Paused": false, "Pid": 0, "StartedAt": "exited"});
+    write(root, "docker.json", &docker.to_string(), 0o600);
+    sleep(Duration::from_millis(450)).await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+    assert!(!root.join("sandbox-loaded").exists());
+
+    // Once host policy verification succeeds, the supervisor reloads AppArmor,
+    // restarts Home, and reopens admission once post-start verification passes.
+    fs::remove_file(root.join("sandbox-fails")).unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if app.health().await == StatusCode::OK {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
+    assert!(root.join("sandbox-loaded").exists());
+    let running: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    assert_eq!(running["state"]["Running"], true);
+    fixture.assert_start_is_idempotent(&app).await;
+}
+
+#[tokio::test]
+async fn files_and_sandbox_recovery_stays_closed_until_post_start_verification_passes() {
+    let fixture = Fixture::files().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+
+    // Simulate container exit while an in-flight stream still holds a gate read
+    // guard, and with the post-start PID-specific files check failing. The
+    // watchdog must wait for the in-flight guard before starting Docker, reject
+    // new admissions and sleep negotiations under the guard, and keep both closed
+    // even after Docker reports Running=true until post-start verification passes.
+    let stream = app
+        .send(
+            app.request(Method::GET, "/stream")
+                .header("x-omb-runtime", TOKEN),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut stream_body = stream.into_body();
+    assert!(stream_body.frame().await.is_some());
+
+    write(root, "running", "unavailable", 0o600);
+    let mut docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    docker["state"] = json!({"Running": false, "Paused": false, "Pid": 0, "StartedAt": "exited"});
+    write(root, "docker.json", &docker.to_string(), 0o600);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if app.health().await == StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+
+    // Release the in-flight stream so the watchdog acquires the exclusive gate
+    // and starts Docker, which then fails post-start PID verification.
+    fixture.stream.notify_waiters();
+    while stream_body.frame().await.is_some() {}
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if fixture.trace("docker-actions") == "start\nstart\n" {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let started: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    assert_eq!(started["state"]["Running"], true);
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
+    sleep(Duration::from_millis(450)).await;
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
+    assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
+
+    // Once the post-start PID check passes, the watchdog re-verifies the running
+    // container and reopens admission without starting Docker a third time.
+    fs::remove_file(root.join("running")).unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if app.health().await == StatusCode::OK {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
+    fixture.assert_start_is_idempotent(&app).await;
 }

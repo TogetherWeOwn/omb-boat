@@ -216,11 +216,10 @@ impl Proxy {
         }
 
         let gate = self.maintenance.admit()?;
-        let mut upstream = self
-            .client
-            .request(request)
-            .await
-            .map_err(|_| BAD_GATEWAY)?;
+        let mut upstream = self.client.request(request).await.map_err(|_| {
+            self.maintenance.note_upstream_failure();
+            BAD_GATEWAY
+        })?;
         let switching = upstream.status() == StatusCode::SWITCHING_PROTOCOLS;
         if switching
             && (!one_header(upstream.headers(), &UPGRADE)

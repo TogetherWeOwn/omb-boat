@@ -15,6 +15,35 @@ assigns provisioning and Cloud sessions to the separate `openmaus-cloud`
 Admin. The desktop expects a device token and a session endpoint there.
 [cloud-pro.md L14–30](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L14-L30) [cloud-pro.md L2269–2282](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L2269-L2282)
 
+## Stock Chrome and per-bot isolation on Boat
+
+Docker's default policy prevented the stock Home image on the disposable
+Boat from using unprivileged user namespaces. Chrome reported
+`No usable sandbox!` and stock isolation reported `userns-refused`.
+Stock Chrome defaults to its full sandbox, and the Cloud Home bootstrap
+passes a fixed set of server environment names.
+[Chrome host setup](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/browser/chrome/host-setup.ts)
+[Cloud Home bootstrap](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home-start.ts)
+
+The Boat profile trial used the [pinned policies](../product/runtime/sandbox/README.md),
+Docker init, 512 MiB of shared memory, no new privileges and the six
+capabilities listed in the [runtime reference](../product/runtime/README.md#container-sandbox).
+Chrome as `maus` exited zero with the sandbox enabled. Stock reported
+`box: "bwrap"`, `seccomp: "on"` and 33/34 checks (33/33 in live runtime
+verification). Chrome's `chroot`
+failed when the trial dropped `SYS_CHROOT`, which is a condition in the
+pinned seccomp policy, and restarting against an existing `0700` `/data` bind
+mount failed without `DAC_OVERRIDE` because `access(2)` checks `ruid=0` while
+`cloud-home-start` prepares the volume under `seteuid(maus)`.
+
+On a cold resume of that Boat, AppArmor's boot service ran before Boat
+restored the custom profile file. Loading the profile repaired Docker
+startup. The runtime now checks and loads the pinned host policy before
+managed create and start. The earlier trial exercised the Docker settings
+and the host boot behavior. Validation of the integrated operator,
+runtime and optional R2 mount on the disposable Boat follows the
+[live runbook](operations.md#verify-the-container-sandbox-on-boat).
+
 ## Reproduce the source check
 
 From this repository, set `OMB_SOURCE` to the root of an unpacked copy of

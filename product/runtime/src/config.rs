@@ -19,6 +19,8 @@ pub struct Settings {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub files_mount: bool,
+    #[serde(default)]
+    pub sandbox: bool,
     pub state_dir: PathBuf,
     pub runtime_token_file: PathBuf,
     pub home_env_file: PathBuf,

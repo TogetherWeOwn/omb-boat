@@ -88,8 +88,13 @@ localhost port 8787. It exchanges the token URL privately for Boat's issued
 port cookie. The operator installs both binaries under
 `/home/user/omb/bin`, verifies their uploaded hashes, and stages the private
 configuration under `/home/user/omb`. The sandbox needs the stock runtime's
-Docker prerequisites and passwordless `sudo -n setcap`. The trusted Vault
+Docker prerequisites, active AppArmor with `apparmor_parser`, and the Boat
+provisioning sudo commands. The trusted Vault
 binary receives `cap_dac_read_search` to read stock-owned data during backup.
+New installs and recoveries stage root-owned, digest-verified sandbox
+profiles and a no-argument sudo helper, verify that AppArmor loads the
+profile, and write `"sandbox": true` to `runtime.json`. Use a runtime
+version that supports that setting.
 
 Some Boat deployments refuse `boat files put` with `inbound_closed`.
 For an approved transfer from the control host, add
@@ -368,6 +373,58 @@ both before and after the Boat readback.
    with the two runtime arguments reversed. If the forward switch never
    reached the journal, restore the executable and manifest that still
    match the journal. Keep the journal intact throughout.
+
+## Enable the container sandbox on an existing Boat
+
+Use the [same-Boat runtime switch](#confirm-a-runtime-switch-on-the-same-boat)
+with the approved Worker pause, independent backup pin and reviewed runtime.
+Finish any active runtime freeze or thaw lease and drain Home writers before
+taking the container down. This is a maintenance operation on one dedicated
+Boat. The new operator's `install` is idempotent on an installed deployment.
+
+1. Stage the four files from [the runtime sandbox directory](../runtime/sandbox)
+   in a root-owned mode-0700 directory on the Boat using the approved transfer
+   procedure. Verify this copy against the reviewed checkout. Check the two
+   [profile digests](../runtime/sandbox/README.md) and compare the helper and
+   sudoers bytes to the reviewed versions. Close the transfer exception.
+2. On the Boat, from that root-owned staging directory, provision the host.
+   The sudoers entry is for the standard Boat account `user`.
+
+   ```sh
+   sudo -n install -d -m 755 -o root -g root /etc/mausbot /usr/local/libexec
+   sudo -n install -m 644 -o root -g root omb-home-narrow.apparmor /etc/apparmor.d/omb-home-narrow
+   sudo -n install -m 644 -o root -g root seccomp-omb-home.json /etc/mausbot/seccomp-omb-home.json
+   sudo -n install -m 755 -o root -g root omb-sandbox-check /usr/local/libexec/omb-sandbox-check
+   sudo -n /usr/sbin/visudo -cf omb-sandbox-sudoers
+   sudo -n install -m 440 -o root -g root omb-sandbox-sudoers /etc/sudoers.d/omb-sandbox
+   sudo -n /usr/local/libexec/omb-sandbox-check
+   ```
+
+3. Stop the identified `omb-runtime` supervisor and confirm it has exited.
+   Inspect `omb-boat-runtime-home`, confirm the managed label and the expected
+   `/data` bind source, then stop and remove only that container.
+
+   ```sh
+   docker stop --time 60 omb-boat-runtime-home
+   docker rm omb-boat-runtime-home
+   ```
+
+   Keep the host data directory, runtime state, Files configuration and
+   cache, `home.env`, and Vault inputs. Save an owner-only rollback copy of
+   `runtime.json` outside the data directory. Publish a mode-0600 replacement
+   `runtime.json` with `"sandbox": true` and the existing settings. Stage
+   and verify the runtime and binary
+   manifest as in the same-Boat switch procedure.
+4. Run `/home/user/omb/bin/omb-runtime start`. It recreates the container
+   with the same `/data` bind. Check stock readiness and Home identity.
+   Confirm the runtime switch, then reconcile and resume the Worker using
+   the same-machine procedure. Run the
+   [live checks](../../docs/operations.md#verify-the-container-sandbox-on-boat).
+5. To roll back, keep or re-establish the Worker pause and verified pin.
+   Stop the supervisor and stop and remove the sandboxed container. Restore
+   the previous config, runtime and manifest, then start and verify Home
+   on the same host data before resuming the Worker. Reconcile the runtime
+   switch receipt using the rollback procedure above.
 
 ## Recover after disk loss or retire the primary
 

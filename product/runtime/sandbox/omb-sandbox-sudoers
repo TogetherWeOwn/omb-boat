@@ -1,0 +1,1 @@
+user ALL=(root) NOPASSWD: /usr/local/libexec/omb-sandbox-check ""
