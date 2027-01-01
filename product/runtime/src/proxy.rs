@@ -32,8 +32,43 @@ type Body = UnsyncBoxBody<Bytes, Error>;
 type Reply = Response<Body>;
 const RUNTIME_AUTH: HeaderName = HeaderName::from_static("x-omb-runtime");
 const LEASE_AUTH: HeaderName = HeaderName::from_static("x-omb-lease");
+const PAGE_ORIGIN: HeaderName = HeaderName::from_static("x-omb-page-origin");
 const BAD_REQUEST: StatusCode = StatusCode::BAD_REQUEST;
 const BAD_GATEWAY: StatusCode = StatusCode::BAD_GATEWAY;
+
+#[derive(PartialEq)]
+enum PageTarget {
+    View,
+    Files,
+}
+
+fn page_target(path: &str) -> Option<PageTarget> {
+    // Stock Home parses the request as a URL. Require the same path on
+    // both sides so a dot segment cannot leave the capability handler.
+    let url = url::Url::parse(&format!("https://home.invalid{path}")).ok()?;
+    if url.path() != path {
+        return None;
+    }
+    if let Some((token, _)) = path
+        .strip_prefix("/api/owner-page-files/")
+        .and_then(|tail| tail.split_once('/'))
+    {
+        return (token.len() == 43
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .then_some(PageTarget::Files);
+    }
+    let id = path
+        .strip_prefix("/api/published-pages/")?
+        .split('/')
+        .next()?;
+    ((20..=63).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+    .then_some(PageTarget::View)
+}
 
 pub struct Proxy {
     config: Arc<Config>,
@@ -96,9 +131,23 @@ impl Proxy {
         if !credential.is_some_and(|value| self.config.authenticates(value)) {
             return Err(StatusCode::UNAUTHORIZED);
         }
+        let page_origin = one_header(headers, &PAGE_ORIGIN)?;
+        let page_read = page_origin.is_some();
+        let mut page_files = false;
+        if let Some(page_origin) = page_origin {
+            if internal
+                || page_origin != self.config.public.url
+                || !matches!(*request.method(), Method::GET | Method::HEAD)
+                || headers.contains_key(UPGRADE)
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            page_files = page_target(uri.path()).ok_or(StatusCode::FORBIDDEN)? == PageTarget::Files;
+        }
         let origin = one_header(headers, &ORIGIN)?;
+        let opaque = page_files && origin.is_some_and(|origin| origin == "null");
         if origin.is_some_and(|origin| {
-            origin != self.config.public.url && origin != self.config.boat.url
+            !opaque && origin != self.config.public.url && origin != self.config.boat.url
         }) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -125,8 +174,12 @@ impl Proxy {
             .path_and_query(path)
             .build()
             .map_err(|_| BAD_REQUEST)?;
-        let origin = request.headers().contains_key(ORIGIN);
+        let origin = request.headers().contains_key(ORIGIN) && !opaque;
         self.rewrite_request(request.headers_mut(), websocket, origin)?;
+        if page_files {
+            request.headers_mut().remove(COOKIE);
+            request.headers_mut().remove(AUTHORIZATION);
+        }
 
         if native_sleep {
             request.headers_mut().insert(
@@ -180,6 +233,11 @@ impl Proxy {
             return Err(BAD_GATEWAY);
         }
         remove_hop_headers(upstream.headers_mut(), switching).map_err(|_| BAD_GATEWAY)?;
+        if page_read {
+            upstream
+                .headers_mut()
+                .insert(PAGE_ORIGIN, self.config.public.url.clone());
+        }
         if switching {
             let inbound = inbound_upgrade.ok_or(BAD_GATEWAY)?;
             let outbound = hyper::upgrade::on(&mut upstream);
@@ -233,6 +291,7 @@ impl Proxy {
                     || name.starts_with("x-original-")
                     || name == "x-omb-runtime"
                     || name == "x-omb-lease"
+                    || name == PAGE_ORIGIN.as_str()
             })
             .cloned()
             .collect();

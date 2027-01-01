@@ -42,6 +42,24 @@ Use literal `KEY=value` lines in `home.env`. Supply `OMB_CLOUD_ROLE=home`, `OMB_
 
 For each app request, the Worker supplies the Boat `_port_auth` cookie and `X-Omb-Runtime` with the runtime token. It validates the browser Origin against the public origin and replaces a present Origin with the Boat origin for the private hop. The runtime validates Origin, removes both origin credentials, and sets Home's Host and HTTPS forwarding headers. It restores a present Origin to the public origin and preserves the signed request target and body. Home response bodies stream back to the Worker. WebSockets use the same authorization and forwarding rules.
 
+The [owner-page grant transport](../edge/README.md#open-owner-only-published-pages)
+also supplies `X-Omb-Page-Origin` on its authenticated private hop. The
+runtime requires that value to match its configured app origin and accepts
+only GET and HEAD on the stock page routes. It strips the marker before
+forwarding and echoes the validated origin to the Worker. Only
+`/api/owner-page-files/<token>/<file>` can carry the literal
+`Origin: null` past this check. On this hop the runtime strips Cookie and
+Authorization from file reads, and maintains its normal sleep admission
+guard while the response streams. The Worker and runtime changes are both
+required for owner-page grant reads.
+
+For an approved upgrade, install the runtime that understands the page hop
+before switching the Worker. For rollback, switch back the Worker first.
+The updated runtime accepts ordinary traffic from the previous Worker. An
+updated Worker only delivers a page-hop reply after the runtime returns the
+validated origin. If a browser loses a reply during a mixed-version
+interval, have Home issue a fresh code after both components match.
+
 Use the native signed `POST /api/cloud/power/sleep` route immediately before preparing a backup. The runtime returns 409 while a proxied response or tunnel is active. It grants one prepare attempt when Home returns 200 with `ok: true`. The grant expires after ten seconds. App admission returns 503 during the grant and freeze. A refusal reopens admission. The Worker can thaw to cancel unused consent.
 
 All `/_omb/*` runtime requests require `Authorization: Bearer RUNTIME_TOKEN` and use the Boat cookie. These routes stay private to the Worker. Treat any status besides 200 as a failed operation.
