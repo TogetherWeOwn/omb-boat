@@ -107,9 +107,34 @@ impl State {
         Ok(())
     }
 
-    async fn suspend(&mut self, io: &Io, visits: u64, until: i64) -> Result<()> {
+    async fn suspend(
+        &mut self,
+        io: &Io,
+        visits: u64,
+        until: i64,
+        cancelled_sync: bool,
+    ) -> Result<()> {
         let start = io.ms();
-        let omb_home::SleepDecision::Consent { next_due_at } = io.sleep(until).await? else {
+        let mut decision = io.sleep(until).await?;
+        if cancelled_sync {
+            // Cancellation can reach the runtime's read guard just after
+            // the first negotiation arrives. Retry that proxy refusal only.
+            for delay in [100, 250, 500] {
+                if decision.is_some() {
+                    break;
+                }
+                io.delay(delay).await;
+                if io.ms() + 3000 >= until || visits != counter(io, "visits")? || paused(io)? {
+                    return Ok(());
+                }
+                decision = io.sleep(until).await?;
+            }
+            if decision.is_none() {
+                return Ok(());
+            }
+        }
+        let omb_home::SleepDecision::Consent { next_due_at } = decision.ok_or(JsValue::NULL)?
+        else {
             return Ok(());
         };
         let wake_at = next_due_at.map(|t| t as i64 - COLD_WAKE_MS);
@@ -291,6 +316,7 @@ impl State {
                 && io.archive_budget(1)?.is_some()
             {
                 controller.draining.set(true);
+                let cancelled_sync = io.abort_link_sync();
                 if background {
                     if !controller.drain_background(io, visits, until).await? {
                         return Ok(true);
@@ -305,7 +331,7 @@ impl State {
                         return Ok(true);
                     }
                 }
-                self.suspend(io, visits, until).await?;
+                self.suspend(io, visits, until, cancelled_sync).await?;
                 return Ok(false);
             }
             return Ok(true);
@@ -533,12 +559,26 @@ impl Controller {
         Ok(true)
     }
 
+    pub fn link_available(&self, io: &Io) -> Result<bool> {
+        Ok(!self.draining.get() && self.background_available(io, false)?)
+    }
+
+    pub async fn begin_link_sync(&self, io: Io, path: &str) -> Result<bool> {
+        let ready = self.begin_background(io, path, true).await?;
+        if ready {
+            // Like stock Home, the edge never waits out standing exchanges.
+            self.end_background();
+        }
+        Ok(ready)
+    }
+
     pub fn end_background(&self) {
         self.background.set(self.background.get() - 1);
     }
 
     pub fn pause(&self, io: &Io) -> Result<Option<String>> {
         self.ready_until.set(0);
+        io.abort_link_sync();
         if self.busy.get() || self.background.get() != 0 {
             io.write("paused", "draining")?;
             return Ok(None);
