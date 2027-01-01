@@ -12,6 +12,7 @@ use crate::tree::{Blobs, Content, Tree, verify_content};
 use crate::{Receipt, private_file};
 
 const FORMAT: &str = "omb-vault:1";
+const JUICEFS_FORMAT: &str = "omb-vault:juicefs:1";
 const MANIFEST_LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -55,6 +56,8 @@ pub struct Manifest {
     generation: NonZeroU64,
     parent_sha256: Option<Digest>,
     pub tree: Tree,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    juicefs_marker: Option<Content>,
     payloads: Vec<Content>,
 }
 
@@ -63,23 +66,46 @@ impl Manifest {
         generation: NonZeroU64,
         parent_sha256: Option<Digest>,
         tree: Tree,
+        juicefs_marker: Option<Content>,
         parent: Option<&Self>,
     ) -> Result<Self> {
-        let payloads = Self::delta(&tree, parent)?;
-        Ok(Self {
-            format: FORMAT.into(),
+        let mut manifest = Self {
+            format: if juicefs_marker.is_some() {
+                JUICEFS_FORMAT
+            } else {
+                FORMAT
+            }
+            .into(),
             generation,
             parent_sha256,
             tree,
-            payloads,
-        })
+            juicefs_marker,
+            payloads: Vec::new(),
+        };
+        manifest.payloads = manifest.delta(parent)?;
+        Ok(manifest)
     }
 
-    fn delta(tree: &Tree, parent: Option<&Self>) -> Result<Vec<Content>> {
-        let current = tree.contents();
+    pub fn is_juicefs(&self) -> bool {
+        self.juicefs_marker.is_some()
+    }
+
+    pub fn verify(&self, blobs: &Blobs) -> Result<()> {
+        crate::tree::verify(&self.tree, blobs, self.is_juicefs())
+    }
+
+    fn marker(&self) -> Result<Content> {
+        match self.juicefs_marker {
+            Some(marker) => Ok(marker),
+            None => self.tree.marker(),
+        }
+    }
+
+    fn delta(&self, parent: Option<&Self>) -> Result<Vec<Content>> {
+        let current = self.tree.contents();
         if let Some(parent) = parent {
             ensure!(
-                tree.marker()? == parent.tree.marker()?,
+                self.marker()? == parent.marker()?,
                 "volume identity changed between generations"
             );
             let previous = parent.tree.contents();
@@ -100,12 +126,18 @@ impl Manifest {
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes)?;
         let manifest: Self = serde_json::from_slice(&bytes).context("invalid artifact manifest")?;
-        ensure!(manifest.format == FORMAT, "unsupported vault format");
+        ensure!(
+            matches!(
+                (manifest.format.as_str(), manifest.juicefs_marker),
+                (FORMAT, None) | (JUICEFS_FORMAT, Some(Content { size: 1..=4096, .. }))
+            ),
+            "unsupported vault format"
+        );
         ensure!(
             manifest.generation == generation,
             "artifact generation differs from the pin"
         );
-        manifest.tree.validate()?;
+        manifest.tree.validate(manifest.is_juicefs())?;
         Pin::parent(generation, manifest.parent_sha256)?;
         let contents = manifest.tree.contents();
         ensure!(
@@ -159,7 +191,7 @@ pub fn replay(
         let manifest = Manifest::parse(&mut reader, current.generation)?;
         if let Some(child) = child.take() {
             ensure!(
-                child.payloads == Manifest::delta(&child.tree, Some(&manifest))?,
+                child.payloads == child.delta(Some(&manifest))?,
                 "incremental payload does not match the parent"
             );
             if head_manifest.is_none() {
@@ -187,7 +219,7 @@ pub fn replay(
             path = parent.path(vault);
         } else {
             ensure!(
-                manifest.payloads == Manifest::delta(&manifest.tree, None)? && needed.is_empty(),
+                manifest.payloads == manifest.delta(None)? && needed.is_empty(),
                 "incomplete base generation or missing file bytes"
             );
             return Ok(head_manifest.unwrap_or(manifest));

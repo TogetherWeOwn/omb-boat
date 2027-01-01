@@ -2,11 +2,11 @@
 
 Set `"filesMount": true` in `runtime.json` only after [provisioning the host](files/README.md).
 Omitting it or setting it to false preserves the single Home data bind.
-Docker uses `unless-stopped` when both Files and the
+Docker uses `unless-stopped` when Files, the [JuiceFS data mount](data-mount/README.md) and the
 [container sandbox](../product/runtime/README.md#container-sandbox) are off.
 Files-enabled Homes require exactly two writable binds, the usual
 `/data` and `/srv/omb-files` at `/mnt/omb-files`, with Docker restart policy
-`no`. Vault still snapshots only `/data`. The runtime refuses mismatched
+`no`. Vault captures local `/data` or the JuiceFS metadata dump. The runtime refuses mismatched
 containers. Changing modes requires a controlled container replacement.
 
 ## Host contract

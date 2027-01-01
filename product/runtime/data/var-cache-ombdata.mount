@@ -1,0 +1,12 @@
+[Unit]
+Description=Dedicated 15 GiB JuiceFS writeback cache for Home
+
+[Mount]
+What=/var/lib/omb-data/cache.img
+Where=/var/cache/ombdata
+Type=ext4
+Options=loop,nodev,nosuid,noexec,noatime
+TimeoutSec=30
+
+[Install]
+WantedBy=multi-user.target

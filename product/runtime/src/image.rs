@@ -92,7 +92,7 @@ pub fn info(path: &Path) -> Result<()> {
     println!(
         "{}",
         json!({"image":settings.image(), "sandbox":settings.sandbox,
-        "filesMount":settings.files_mount})
+        "filesMount":settings.files_mount, "dataMount":settings.data_mount})
     );
     Ok(())
 }

@@ -1804,3 +1804,249 @@ async fn image_switch_rejects_a_foreign_container_and_stale_startup() {
     assert_eq!(upgraded.health().await, StatusCode::OK);
     fixture.interrupt(upgraded).await;
 }
+
+const DATA_HOST: &str = "30 1 0:65 / /srv/omb-data rw - fuse.juicefs JuiceFS:omb-boat-data rw\n31 1 7:2 / /var/cache/ombdata rw - ext4 /dev/loop2 rw";
+
+impl Fixture {
+    fn configure_data(&self, value: Value) {
+        let root = self.temp.path();
+        let mut settings: Value = serde_json::from_str(&self.trace("runtime.json")).unwrap();
+        settings["dataMount"] = value;
+        write(root, "runtime.json", &settings.to_string(), 0o600);
+    }
+
+    fn enable_data(&self) {
+        self.configure_data(json!(true));
+        let root = self.temp.path();
+        write(root, "data-enabled", "", 0o600);
+        write(root, "data-mountinfo", DATA_HOST, 0o600);
+        for name in ["omb-data-check", "omb-data-snapshot"] {
+            write(root, name, include_str!("../tests/fixtures/data.py"), 0o700);
+        }
+    }
+
+    async fn wait_for_file(&self, name: &str) {
+        timeout(Duration::from_secs(5), async {
+            while !self.temp.path().join(name).exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn assert_no_dumps(&self) {
+        assert_eq!(
+            fs::read_dir(self.temp.path().join("state/meta-snapshots"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn data_mount_defaults_off_and_rejects_unsafe_docker_or_helper_state() {
+    let fixture = Fixture::new().await;
+    let root = fixture.temp.path();
+    let config = || Config::load(&root.join("runtime.json"));
+    assert!(!config().unwrap().paths.data_mount);
+    for value in [json!("true"), Value::Null, json!(1)] {
+        fixture.configure_data(value);
+        assert!(config().is_err());
+    }
+    fixture.enable_data();
+    write(root, "data-host", "malformed", 0o600);
+    fixture.refuse_start().await;
+    assert!(!root.join("docker.json").exists());
+    fs::remove_file(root.join("data-host")).unwrap();
+    let app = fixture.start().await;
+    fixture.assert_start_is_idempotent(&app).await;
+    fixture.interrupt(app).await;
+    let docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    assert_eq!(docker["restart"], "no");
+    for (field, bad) in [
+        ("restart", json!("unless-stopped")),
+        ("mounts", json!([])),
+        ("mounts", json!([docker["mounts"][0], docker["mounts"][0]])),
+    ] {
+        let mut updated = docker.clone();
+        updated[field] = bad;
+        write(root, "docker.json", &updated.to_string(), 0o600);
+        fixture.refuse_start().await;
+    }
+    write(root, "docker.json", &docker.to_string(), 0o600);
+    write(root, "data-running", "changed", 0o600);
+    fixture.refuse_start().await;
+}
+
+#[tokio::test]
+async fn data_and_files_drain_before_dump_and_recheck_replayed_receipts() {
+    let fixture = Fixture::files().await;
+    fixture.enable_data();
+    let root = fixture.temp.path();
+    write(root, "data-paused", "drain", 0o600);
+    let request = fixture.freeze_and_interrupt().await;
+    fixture.assert_no_dumps();
+    assert_eq!(
+        fixture.trace("data-checks").matches("sync paused").count(),
+        2
+    );
+    assert_eq!(fixture.trace("data-dumps"), format!("{FIRST}\n"));
+    let journal: Value = serde_json::from_str(&fixture.trace("state/freeze.json")).unwrap();
+    assert_eq!(journal["artifact"]["stamp"]["data"]["fuse"]["id"], 30);
+    let stale = root.join("state/meta-snapshots").join(FIRST);
+    private_dir(&stale).unwrap();
+    write(&stale, "meta.json.gz", "interrupted", 0o600);
+    let app = fixture.start().await;
+    fixture.assert_no_dumps();
+    for mode in ["dirty", "changed", "malformed", ""] {
+        write(root, "data-paused", mode, 0o600);
+        let expected = if mode.is_empty() {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(
+            app.internal(Method::POST, "/_omb/prepare", FIRST, request.clone())
+                .await
+                .status(),
+            expected
+        );
+        assert_eq!(
+            app.internal(Method::HEAD, "/_omb/archive", FIRST, Value::Null)
+                .await
+                .status(),
+            expected
+        );
+    }
+    assert_eq!(fixture.trace("data-dumps"), format!("{FIRST}\n"));
+    write(root, "data-paused", "unavailable", 0o600);
+    assert_eq!(app.thaw(FIRST).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    fs::remove_file(root.join("data-paused")).unwrap();
+    assert_eq!(app.thaw(FIRST).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn data_flush_deadline_and_cancellation_thaw_without_a_snapshot() {
+    let fixture = Fixture::new().await;
+    fixture.enable_data();
+    let root = fixture.temp.path();
+    let app = Arc::new(fixture.start().await);
+    write(root, "data-paused", "dirty", 0o600);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    let worker = app.clone();
+    let pending =
+        tokio::spawn(async move { worker.prepare(FIRST, 1, Value::Null, 20_000).await.status() });
+    fixture.wait_for_file("sync-entered").await;
+    assert_eq!(app.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(pending.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    assert_eq!(
+        app.prepare(SECOND, 1, Value::Null, 1500).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(!root.join("data-dumps").exists());
+    assert!(!root.join("capture-attempts").exists());
+    assert_eq!(app.health().await, StatusCode::OK);
+    fixture.assert_no_dumps();
+}
+
+#[tokio::test]
+async fn invalid_or_interrupted_dumps_are_removed_before_thaw() {
+    let fixture = Fixture::new().await;
+    fixture.enable_data();
+    let root = fixture.temp.path();
+    let app = Arc::new(fixture.start().await);
+    for (lease, mode) in [(FIRST, "fail"), (SECOND, "empty"), (THIRD, "link")] {
+        write(root, "dump-mode", mode, 0o600);
+        assert_eq!(app.native(true).await, StatusCode::OK);
+        assert_eq!(
+            app.prepare(lease, 1, Value::Null, 20_000).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        fixture.assert_no_dumps();
+    }
+    assert!(!root.join("capture-attempts").exists());
+    write(root, "dump-mode", "stall", 0o600);
+    fs::remove_file(root.join("data-dumps")).unwrap();
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    let worker = app.clone();
+    let lease = "dddddddddddddddddddddddddddddddd";
+    let pending =
+        tokio::spawn(async move { worker.prepare(lease, 1, Value::Null, 20_000).await.status() });
+    fixture.wait_for_file("data-dumps").await;
+    assert_eq!(app.thaw(lease).await, StatusCode::OK);
+    assert_eq!(pending.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    fixture.assert_no_dumps();
+    assert_eq!(app.health().await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn data_remount_closes_admission_until_pid_proof_recovers() {
+    let fixture = Fixture::new().await;
+    fixture.enable_data();
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    write(root, "data-running", "unavailable", 0o600);
+    write(
+        root,
+        "data-mountinfo",
+        &DATA_HOST.replace("0:65", "0:66"),
+        0o600,
+    );
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_ne!(app.native(true).await, StatusCode::OK);
+    write(root, "data-mountinfo", DATA_HOST, 0o600);
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    fs::remove_file(root.join("data-running")).unwrap();
+    timeout(Duration::from_secs(4), async {
+        while app.health().await != StatusCode::OK {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+}
+
+#[tokio::test]
+async fn recovered_data_stamp_must_match_before_replaying_a_receipt() {
+    let fixture = Fixture::new().await;
+    fixture.enable_data();
+    let root = fixture.temp.path();
+    let request = fixture.freeze_and_interrupt().await;
+    let mut journal: Value = serde_json::from_str(&fixture.trace("state/freeze.json")).unwrap();
+    journal["artifact"]["stamp"]["data"]["cache"]["id"] = json!(17);
+    write(root, "state/freeze.json", &journal.to_string(), 0o600);
+    let app = fixture.start().await;
+    app.assert_artifact_blocked(request).await;
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(app.health().await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn data_mount_refuses_overlapping_state_and_unsafe_dump_parent() {
+    let fixture = Fixture::new().await;
+    fixture.enable_data();
+    let root = fixture.temp.path();
+    let original = fixture.trace("runtime.json");
+    for path in [
+        "/srv/omb-data",
+        "/srv",
+        "/var/cache/ombdata/state",
+        "/var/cache",
+    ] {
+        let mut settings: Value = serde_json::from_str(&original).unwrap();
+        settings["stateDir"] = json!(path);
+        write(root, "runtime.json", &settings.to_string(), 0o600);
+        let error = Config::load(&root.join("runtime.json")).err().unwrap();
+        assert!(error.to_string().contains("data mounts must be separate"));
+    }
+    write(root, "runtime.json", &original, 0o600);
+    std::os::unix::fs::symlink(root.join("data"), root.join("state/meta-snapshots")).unwrap();
+    fixture.refuse_start().await;
+}

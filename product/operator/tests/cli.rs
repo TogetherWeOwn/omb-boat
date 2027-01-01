@@ -3191,9 +3191,25 @@ fn upgrade_pulls_before_pause_preserves_mounts_and_reconciles_lost_activation() 
     ] {
         assert!(lines.any(|call| call == event), "missing {event}: {calls}");
     }
+    assert_eq!(lab.count("data:checked"), 0); // Older image-info omits dataMount.
     assert_eq!(lab.upgrade(true)["stage"], "already_current");
     assert_eq!(lab.count("image:switch"), 1);
     assert_eq!(lab.count("https:/_omb/pause"), 1);
+}
+
+#[test]
+fn upgrade_checks_opted_in_data_mount_after_switch_and_rollback() {
+    let lab = upgrade_lab();
+    let path = lab.root.path().join("bx_sample1/omb/runtime.json");
+    let mut config = read_json(&path);
+    config["dataMount"] = json!(true);
+    private_json(&path, &config);
+    lab.provider_change(|p| p["failNewData"] = json!(true));
+    let report = lab.upgrade(false);
+    assert_eq!(report["stage"], "verify");
+    assert_eq!(report["rollback"], "verified");
+    assert_eq!(lab.count("data:checked"), 2);
+    assert_eq!(read_json(&path), config);
 }
 
 #[test]

@@ -39,6 +39,9 @@ enum Command {
     Snapshot {
         #[arg(long)]
         source: PathBuf,
+        /// Capture a JuiceFS metadata dump and bind it to this live Home directory.
+        #[arg(long)]
+        juicefs_data: Option<PathBuf>,
         #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
         quiesced: bool,
         #[arg(long)]
@@ -75,6 +78,9 @@ enum Command {
         sha256: Digest,
         #[arg(long)]
         destination: PathBuf,
+        /// Restore a metadata dump for JuiceFS load, never a stock data tree.
+        #[arg(long)]
+        juicefs: bool,
     },
 }
 
@@ -93,6 +99,7 @@ fn main() -> Result<()> {
         }
         Command::Snapshot {
             source,
+            juicefs_data,
             quiesced,
             vault,
             key,
@@ -116,6 +123,7 @@ fn main() -> Result<()> {
             disjoint(&source, chain)?;
             serde_json::to_value(snapshot(
                 &source,
+                juicefs_data.as_deref(),
                 &vault,
                 chain,
                 &key,
@@ -135,7 +143,7 @@ fn main() -> Result<()> {
             let work = TempDir::new_in(&vault)?;
             let blobs = tree::Blobs::new(work.path().join("blobs"))?;
             let manifest = artifact::replay(&vault, &key, pin, None, &blobs)?;
-            tree::verify(&manifest.tree, &blobs)?;
+            manifest.verify(&blobs)?;
             serde_json::to_value(pin.receipt())?
         }
         Command::Restore {
@@ -144,6 +152,7 @@ fn main() -> Result<()> {
             generation,
             sha256,
             destination,
+            juicefs,
         } => {
             let vault = protected_dir(&vault)?;
             let key = load_key(&entry_path(&key)?)?;
@@ -155,7 +164,11 @@ fn main() -> Result<()> {
             let work = TempDir::new_in(&parent)?;
             let blobs = tree::Blobs::new(work.path().join("blobs"))?;
             let manifest = artifact::replay(&vault, &key, pin, None, &blobs)?;
-            tree::verify(&manifest.tree, &blobs)?;
+            manifest.verify(&blobs)?;
+            ensure!(
+                manifest.is_juicefs() == juicefs,
+                "restore mode does not match the pinned generation"
+            );
             let staged = work.path().join("data");
             tree::install(&manifest.tree, &blobs, &staged)?;
             renameat_with(CWD, staged, CWD, destination, RenameFlags::NOREPLACE)
@@ -174,6 +187,7 @@ fn main() -> Result<()> {
 
 fn snapshot(
     source: &Path,
+    juicefs_data: Option<&Path>,
     vault: &Path,
     chain: &Path,
     key: &SecretKey,
@@ -183,11 +197,18 @@ fn snapshot(
     let parent_pin = Pin::parent(generation, parent_sha256)?;
     let work = TempDir::new_in(vault)?;
     let blobs = tree::Blobs::new(work.path().join("capture"))?;
-    let capture = tree::capture(source, &blobs)?;
+    let marker = juicefs_data.map(tree::live_marker).transpose()?;
+    let capture = tree::capture(source, &blobs, marker.is_some())?;
     let parent = parent_pin
         .map(|pin| artifact::read_manifest(&pin.path(chain), key, pin.generation))
         .transpose()?;
-    let manifest = Manifest::build(generation, parent_sha256, capture.tree, parent.as_ref())?;
+    let manifest = Manifest::build(
+        generation,
+        parent_sha256,
+        capture.tree,
+        marker,
+        parent.as_ref(),
+    )?;
 
     let target = vault.join(artifact::name(generation));
     let candidate = match fs::symlink_metadata(&target) {
@@ -211,7 +232,11 @@ fn snapshot(
         found == manifest,
         "published generation differs from this capture"
     );
-    tree::verify(&found.tree, &verified)?;
+    found.verify(&verified)?;
+    ensure!(
+        marker == juicefs_data.map(tree::live_marker).transpose()?,
+        "live Home changed during capture"
+    );
     capture.stamps.recheck(source)?;
 
     if let Some(pending) = candidate {

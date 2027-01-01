@@ -1,5 +1,7 @@
 # Back up and restore a stock Cloud Home
 
+For a JuiceFS Home, see [metadata snapshots and restore](../../docs/data-mount/README.md#restore). A metadata generation requires `restore --juicefs`, the retained R2 blocks and a JuiceFS load before startup.
+
 Build `omb-vault` on Linux with stable Rust, a C compiler, and Cargo.
 The lockfile is local to this crate. The build bundles SQLite.
 

@@ -91,7 +91,7 @@ impl Tree {
             .collect()
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self, juicefs: bool) -> Result<()> {
         ensure!(
             self.0
                 .first()
@@ -165,6 +165,16 @@ impl Tree {
                     );
                 }
             }
+        }
+        if juicefs {
+            ensure!(
+                self.0.len() == 2
+                    && self.0[0].mode == 0o700
+                    && self.0[1].mode == 0o600
+                    && matches!(self.get("meta.json.gz"), Some(Kind::File {sqlite:false, content}) if content.size > 0),
+                "expected only a private JuiceFS dump"
+            );
+            return Ok(());
         }
         ensure!(
             self.get(MESSAGES).is_some(),
@@ -263,7 +273,7 @@ impl Stamps {
     }
 }
 
-pub fn capture(source: &Path, blobs: &Blobs) -> Result<Capture> {
+pub fn capture(source: &Path, blobs: &Blobs, juicefs: bool) -> Result<Capture> {
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let root = File::from(open(source, dir_flags, Mode::empty())?);
     let root_stamp = Stamp::from(&root.metadata()?);
@@ -370,27 +380,69 @@ pub fn capture(source: &Path, blobs: &Blobs) -> Result<Capture> {
     }
 
     let tree = Tree(entries.into_values().collect());
-    tree.validate()?;
+    tree.validate(juicefs)?;
     Ok(Capture {
         tree,
         stamps: Stamps(stamps),
     })
 }
 
-pub fn verify(tree: &Tree, blobs: &Blobs) -> Result<()> {
+// Keep the same identity across full-volume and metadata-only generations.
+pub fn live_marker(data: &Path) -> Result<Content> {
+    let dir = openat2(
+        rustix::fs::CWD,
+        data,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let file = File::from(openat2(
+        &dir,
+        MARKER,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?);
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= 4096, "invalid live marker");
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 == meta.len(), "live marker changed");
+    verify_marker(bytes.as_slice())?;
+    Ok(Content {
+        sha256: crate::crypto::checksum(bytes.as_slice())?,
+        size: meta.len(),
+    })
+}
+
+fn verify_marker(reader: impl Read) -> Result<()> {
     #[derive(Deserialize)]
     struct VolumeMarker {
         version: u32,
         machine: String,
     }
 
-    let marker: VolumeMarker = serde_json::from_reader(File::open(blobs.path(tree.marker()?))?)
-        .context("invalid Cloud Home volume marker")?;
+    let marker: VolumeMarker =
+        serde_json::from_reader(reader).context("invalid Cloud Home volume marker")?;
     ensure!(
         marker.version == 1 && !marker.machine.is_empty(),
         "invalid Cloud Home volume marker"
     );
 
+    Ok(())
+}
+
+pub fn verify(tree: &Tree, blobs: &Blobs, juicefs: bool) -> Result<()> {
+    if juicefs {
+        let Some(Kind::File { content, .. }) = tree.get("meta.json.gz") else {
+            anyhow::bail!("missing metadata dump");
+        };
+        let mut header = [0; 3];
+        File::open(blobs.path(*content))?.read_exact(&mut header)?;
+        ensure!(header == [0x1f, 0x8b, 8], "expected gzip dump");
+        return Ok(());
+    }
+    verify_marker(File::open(blobs.path(tree.marker()?))?)?;
     for entry in &tree.0 {
         if let Kind::File {
             sqlite: true,

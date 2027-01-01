@@ -26,6 +26,8 @@ pub struct Settings {
     #[serde(default)]
     pub files_mount: bool,
     #[serde(default)]
+    pub data_mount: bool,
+    #[serde(default)]
     pub sandbox: bool,
     pub state_dir: PathBuf,
     pub runtime_token_file: PathBuf,
@@ -52,6 +54,10 @@ fn image<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D
 }
 
 impl Settings {
+    pub fn managed_restart(&self) -> bool {
+        self.data_mount || self.files_mount || self.sandbox
+    }
+
     pub fn image(&self) -> &str {
         self.image.as_deref().unwrap_or(crate::container::IMAGE)
     }
@@ -90,6 +96,23 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let paths: Settings =
             serde_json::from_slice(&protected_file(path)?).context("invalid runtime config")?;
+        if paths.data_mount {
+            #[cfg(not(test))]
+            ensure!(
+                paths.data_dir == Path::new(omb_runtime::DATA_DIR),
+                "unexpected JuiceFS data directory"
+            );
+            for (dir, mount) in [
+                (&paths.state_dir, omb_runtime::DATA_MOUNT),
+                (&paths.state_dir, omb_runtime::DATA_CACHE),
+                (&paths.data_dir, omb_runtime::DATA_CACHE),
+            ] {
+                ensure!(
+                    !dir.starts_with(mount) && !Path::new(mount).starts_with(dir),
+                    "data mounts must be separate"
+                );
+            }
+        }
         for dir in [&paths.data_dir, &paths.state_dir] {
             if paths.files_mount {
                 for mount in [omb_runtime::FILES, omb_runtime::CACHE] {

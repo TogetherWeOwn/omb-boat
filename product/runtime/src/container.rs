@@ -6,11 +6,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use omb_runtime::{DESTINATION, FILES, FilesMount, FilesStatus};
+use omb_runtime::{DATA_DEST, DESTINATION, DataMount, DataStatus, FILES, FilesMount, FilesStatus};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Settings;
 use crate::sandbox::{self, SandboxInspect};
@@ -116,6 +117,8 @@ pub struct PauseStamp {
     started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files: Option<FilesMount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<DataMount>,
 }
 
 pub struct Container {
@@ -123,6 +126,7 @@ pub struct Container {
     docker_config: PathBuf,
     data_dir: PathBuf,
     files: Option<FilesMount>,
+    data: Option<DataMount>,
     sandbox: bool,
     id: String,
 }
@@ -175,6 +179,61 @@ async fn files_status(docker: &Path, pid: Option<u32>, deadline: Instant) -> Res
     ensure!(
         host_mounts(docker)? == status.mounts,
         "Home files mount changed"
+    );
+    Ok(status)
+}
+
+async fn host_data(
+    settings: &Settings,
+    docker: &Path,
+    deadline: Instant,
+) -> Result<Option<DataMount>> {
+    if !settings.data_mount {
+        return Ok(None);
+    }
+    Ok(Some(
+        data_status(docker, None, false, deadline).await?.mounts,
+    ))
+}
+
+fn host_data_mounts(_docker: &Path) -> Result<DataMount> {
+    #[cfg(test)]
+    return DataMount::parse(&std::fs::read_to_string(
+        _docker.with_file_name("data-mountinfo"),
+    )?);
+    #[cfg(not(test))]
+    DataMount::host()
+}
+
+async fn data_status(
+    docker: &Path,
+    pid: Option<u32>,
+    sync: bool,
+    deadline: Instant,
+) -> Result<DataStatus> {
+    #[cfg(not(test))]
+    let mut check = {
+        let mut sudo = command("/usr/bin/sudo");
+        sudo.args(["-n", "/usr/local/libexec/omb-data-check"]);
+        sudo
+    };
+    #[cfg(test)]
+    let mut check = command(docker.with_file_name("omb-data-check"));
+    if sync {
+        check.arg("--sync");
+    }
+    if let Some(pid) = pid {
+        ensure!(pid != 0, "missing Home PID");
+        check.arg(pid.to_string());
+    }
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(2500));
+    let bytes = capture_until(&mut check, deadline)
+        .await
+        .context("data check failed")?;
+    let status: DataStatus = serde_json::from_slice(&bytes).context("invalid data check")?;
+    ensure!(
+        host_data_mounts(docker)? == status.mounts,
+        "Home data mount changed"
     );
     Ok(status)
 }
@@ -235,18 +294,23 @@ impl Container {
         }
         validate_docker_config(&docker_config)?;
 
-        let (id, files) = retry_startup(deadline, || async {
+        let (id, files, data) = retry_startup(deadline, || async {
             if let Some(id) = find_managed(docker, &docker_config, deadline).await? {
                 if settings.sandbox {
                     require_sandbox(docker, &docker_config, deadline).await?;
                 }
-                return Ok((id, host_files(settings, docker, deadline).await?));
+                return Ok((
+                    id,
+                    host_files(settings, docker, deadline).await?,
+                    host_data(settings, docker, deadline).await?,
+                ));
             }
             ensure_image(docker, &docker_config, settings.image(), deadline).await?;
             let files = host_files(settings, docker, deadline).await?;
+            let data = host_data(settings, docker, deadline).await?;
             let created = create_managed(settings, docker, &docker_config, deadline).await;
             if let Some(id) = find_managed(docker, &docker_config, deadline).await? {
-                return Ok((id, files));
+                return Ok((id, files, data));
             }
             created?;
             bail!("managed Home container was not visible after creation");
@@ -257,6 +321,7 @@ impl Container {
             docker_config,
             data_dir: settings.data_dir.clone(),
             files,
+            data,
             sandbox: settings.sandbox,
             id,
         };
@@ -265,7 +330,7 @@ impl Container {
         if !preserve_pause && (!observed.state.running || observed.state.paused) {
             retry_startup(deadline, || container.ensure_running(deadline)).await?;
         }
-        let pause = if container.files.is_some() || container.sandbox {
+        let pause = if container.managed_restart() {
             retry_startup(deadline, || {
                 container.verify_state(deadline, preserve_pause)
             })
@@ -316,7 +381,7 @@ impl Container {
         preserve_pause: bool,
         deadline: Instant,
     ) -> Result<()> {
-        if settings.files_mount || settings.sandbox || settings.image.is_some() {
+        if settings.managed_restart() || settings.image.is_some() {
             let container = Self::existing(settings, docker, deadline)
                 .await?
                 .context("Home absent")?;
@@ -342,6 +407,7 @@ impl Container {
         };
         Ok(Some(Self {
             files: host_files(settings, docker, deadline).await?,
+            data: host_data(settings, docker, deadline).await?,
             data_dir: settings.data_dir.clone(),
             docker: docker.to_owned(),
             docker_config,
@@ -367,6 +433,9 @@ impl Container {
             container
                 .check_files(&observed.state, true, deadline)
                 .await?;
+            container
+                .check_data(&observed.state, true, true, deadline)
+                .await?;
             capture_until(
                 docker_command(docker, &container.docker_config).args([
                     "container",
@@ -385,6 +454,9 @@ impl Container {
             !stopped.state.running && !stopped.state.paused,
             "Home did not stop"
         );
+        container
+            .check_data(&stopped.state, true, true, deadline)
+            .await?;
         container.effect_until("rm", deadline).await?;
         ensure!(
             find_managed(docker, &container.docker_config, deadline)
@@ -409,6 +481,7 @@ impl Container {
             "unexpected Home state"
         );
         self.check_files(&state, false, deadline).await?;
+        self.check_data(&state, false, false, deadline).await?;
         Ok(state.paused.then(|| self.pause_stamp(state)))
     }
 
@@ -428,7 +501,66 @@ impl Container {
         Ok(())
     }
 
-    pub fn current_files(&self) -> Result<()> {
+    async fn check_data(
+        &self,
+        state: &State,
+        sync: bool,
+        require_clean: bool,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let Some(expected) = self.data else {
+            return Ok(true);
+        };
+        let pid = (state.running || state.paused).then_some(state.pid);
+        let status = data_status(&self.docker, pid, sync, deadline).await?;
+        ensure!(
+            status.mounts == expected && (!require_clean || status.clean),
+            "Home data not ready"
+        );
+        ensure!(
+            self.inspect_until(deadline).await?.state == *state,
+            "Home changed during data check"
+        );
+        Ok(status.clean)
+    }
+
+    #[cfg(test)]
+    pub fn snapshot_fixture(&self) -> Command {
+        command(self.docker.with_file_name("omb-data-snapshot"))
+    }
+
+    pub async fn wait_data_clean(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if self.data.is_none() {
+            return Ok(());
+        }
+        let interval = Duration::from_millis(if cfg!(test) { 25 } else { 200 });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => bail!("data flush cancelled"),
+            () = sleep_until(deadline) => bail!("data flush expired"),
+            result = async {
+                let state = self.inspect_until(deadline).await?.state;
+                ensure!(state.running && state.paused, "Home not frozen");
+                while !self.check_data(&state, true, false, deadline).await? {
+                    tokio::time::sleep(interval).await;
+                }
+                ensure!(Instant::now() < deadline && !cancel.is_cancelled(), "data flush expired");
+                Ok(())
+            } => result,
+        }
+    }
+
+    pub fn check_host_mounts(&self) -> Result<()> {
+        if let Some(expected) = self.data {
+            ensure!(
+                host_data_mounts(&self.docker)? == expected,
+                "Home data mount changed"
+            );
+        }
         if let Some(expected) = self.files {
             ensure!(
                 host_mounts(&self.docker)? == expected,
@@ -439,7 +571,7 @@ impl Container {
     }
 
     pub fn managed_restart(&self) -> bool {
-        self.sandbox || self.files.is_some()
+        self.sandbox || self.files.is_some() || self.data.is_some()
     }
 
     pub async fn needs_recovery(&self) -> Result<bool> {
@@ -448,6 +580,12 @@ impl Container {
         }
         let deadline = Instant::now() + COMMAND_TIMEOUT;
         let state = self.inspect_until(deadline).await?.state;
+        if self.data.is_some() && state.running && !state.paused {
+            return Ok(self
+                .check_data(&state, false, false, deadline)
+                .await
+                .is_err());
+        }
         Ok(!state.running && !state.paused)
     }
 
@@ -459,7 +597,7 @@ impl Container {
     }
 
     pub async fn sleep_ready(&self) -> Result<()> {
-        if self.files.is_some() {
+        if self.files.is_some() || self.data.is_some() {
             self.before_pause().await?;
         }
         Ok(())
@@ -475,6 +613,7 @@ impl Container {
             return Ok(());
         };
         self.check_files(&state, false, deadline).await?;
+        self.check_data(&state, false, false, deadline).await?;
         if self.sandbox && action == "start" {
             require_sandbox(&self.docker, &self.docker_config, deadline).await?;
         }
@@ -517,20 +656,21 @@ impl Container {
                 .context("missing managed Home sandbox configuration")?
                 .validate()?;
         }
-        if self.files.is_some() {
+        if self.files.is_some() || self.data.is_some() {
             ensure!(
                 observed.id == self.id
                     && observed.restart == "no"
-                    && observed.mounts.len() == 2
+                    && observed.mounts.len() == 1 + usize::from(self.files.is_some())
                     && observed
                         .mounts
                         .iter()
-                        .any(|m| m.bind(&self.data_dir, "/data"))
-                    && observed
-                        .mounts
-                        .iter()
-                        .any(|m| m.bind(Path::new(FILES), DESTINATION)),
-                "unexpected files-enabled Home configuration"
+                        .any(|m| m.bind(&self.data_dir, DATA_DEST))
+                    && (self.files.is_none()
+                        || observed
+                            .mounts
+                            .iter()
+                            .any(|m| m.bind(Path::new(FILES), DESTINATION))),
+                "unexpected mounted Home configuration"
             );
         }
         Ok(observed)
@@ -552,21 +692,22 @@ impl Container {
     }
 
     pub async fn before_pause(&self) -> Result<PauseStamp> {
-        self.stamp(false).await
+        self.stamp(false, false).await
     }
 
     pub async fn pause(&self, before: PauseStamp) -> Result<PauseStamp> {
         self.effect("pause").await?;
-        let after = self.paused().await?;
+        // Dirty writeback is allowed until the writer has been frozen.
+        let after = self.stamp(true, false).await?;
         ensure!(before == after, "Home changed process during pause");
         Ok(after)
     }
 
     pub async fn paused(&self) -> Result<PauseStamp> {
-        self.stamp(true).await
+        self.stamp(true, true).await
     }
 
-    async fn stamp(&self, paused: bool) -> Result<PauseStamp> {
+    async fn stamp(&self, paused: bool, require_clean: bool) -> Result<PauseStamp> {
         let state = self.inspect().await?.state;
         ensure!(
             state.running && state.paused == paused && state.pid != 0,
@@ -574,6 +715,13 @@ impl Container {
         );
         self.check_files(&state, true, Instant::now() + COMMAND_TIMEOUT)
             .await?;
+        self.check_data(
+            &state,
+            false,
+            require_clean,
+            Instant::now() + COMMAND_TIMEOUT,
+        )
+        .await?;
         Ok(self.pause_stamp(state))
     }
 
@@ -582,6 +730,7 @@ impl Container {
             pid: state.pid,
             started_at: state.started_at,
             files: self.files,
+            data: self.data,
         }
     }
 
@@ -596,7 +745,7 @@ impl Container {
     }
 
     pub async fn thaw(&self) -> Result<()> {
-        if self.files.is_some() || self.sandbox {
+        if self.managed_restart() {
             return self.thaw_checked(Instant::now() + COMMAND_TIMEOUT).await;
         }
         if self.inspect().await?.state.paused {
@@ -734,7 +883,7 @@ async fn create_managed(
         require_sandbox(docker, config, deadline).await?;
         sandbox::configure(&mut create);
     }
-    let restart = if settings.files_mount || settings.sandbox {
+    let restart = if settings.managed_restart() {
         "no"
     } else {
         "unless-stopped"

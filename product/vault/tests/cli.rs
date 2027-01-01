@@ -569,3 +569,64 @@ fn concurrent_different_captures_cannot_overwrite_the_winner() {
     run(&mut lab.restore(1, &pin, &restored));
     assert_messages(&restored, &[value]);
 }
+
+#[test]
+fn juicefs_snapshots_preserve_home_identity_and_require_explicit_restore() {
+    let lab = Lab::new();
+    drop(lab.writer());
+    let first = run(lab.snapshot(1).arg("--quiesced"));
+    let parent = lab.receive(&first, &lab.vault);
+    let live = lab.root.path().join("live");
+    fs::rename(&lab.home, &live).unwrap();
+    private_dir(lab.home.clone());
+    let dump = lab.home.join("meta.json.gz");
+    let bytes = |s: &str| {
+        let path = lab.root.path().join("json");
+        fs::write(&path, s).unwrap();
+        let gzip = Command::new("gzip").arg("-nc").arg(&path).output().unwrap();
+        assert!(gzip.status.success());
+        gzip.stdout
+    };
+    let snapshot = |n, sha: &str| {
+        let mut cmd = lab.snapshot(n);
+        cmd.args(["--quiesced", "--parent-sha256", sha]);
+        cmd
+    };
+    let capture = |n, sha: &str| {
+        let mut cmd = snapshot(n, sha);
+        cmd.arg("--juicefs-data").arg(&live);
+        cmd
+    };
+    private_file(&dump, "invalid");
+    failure(&mut capture(2, &parent));
+    private_file(&dump, bytes("{}"));
+    failure(&mut snapshot(2, &parent));
+    private_file(&lab.home.join("extra"), "unexpected");
+    failure(&mut capture(2, &parent));
+    fs::remove_file(lab.home.join("extra")).unwrap();
+    let marker = live.join(MARKER);
+    let original = fs::read(&marker).unwrap();
+    private_file(&marker, r#"{"version":1,"machine":"other"}"#);
+    failure(&mut capture(2, &parent));
+    private_file(&marker, original);
+    let second = run(&mut capture(2, &parent));
+    let sha = lab.receive(&second, &lab.vault);
+    let latest = bytes(r#"{"Setting":{"SecretKey":"removed"}}"#);
+    private_file(&dump, &latest);
+    let third = run(&mut capture(3, &sha));
+    let sha = lab.receive(&third, &lab.vault);
+    run(&mut lab.pinned("verify", 3, &sha));
+    let dest = lab.replacement.join("metadata");
+    failure(&mut lab.restore(3, &sha, &dest));
+    failure(lab.restore(1, &parent, &dest).arg("--juicefs"));
+    assert!(!dest.exists());
+    run(lab.restore(3, &sha, &dest).arg("--juicefs"));
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+    assert_eq!(fs::read(dest.join("meta.json.gz")).unwrap(), latest);
+
+    fs::remove_dir_all(&lab.home).unwrap();
+    fs::rename(live, &lab.home).unwrap();
+    let fourth = run(&mut snapshot(4, &sha));
+    let sha = lab.receive(&fourth, &lab.vault);
+    run(&mut lab.restore(4, &sha, &lab.replacement.join("data")));
+}
