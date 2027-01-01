@@ -83,6 +83,16 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
+    pub fn matches_runtime_origin(&self, origin: &str) -> bool {
+        !self.subdomain.is_empty()
+            && self.subdomain.len() <= 58
+            && self
+                .subdomain
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && origin == format!("https://{}-8787.on.boat.dev", self.subdomain)
+    }
+
     pub fn running(&self) -> bool {
         matches!(self.state.as_str(), "ready" | "running" | "idle")
             && self.stop.as_ref().is_none_or(|stop| {
@@ -712,7 +722,7 @@ impl Boat {
         let origin = url.origin().ascii_serialization();
         https_origin(&origin)?;
         ensure!(
-            origin == format!("https://{}-8787.on.boat.dev", sandbox.subdomain)
+            sandbox.matches_runtime_origin(&origin)
                 && url.path() == "/"
                 && url.fragment().is_none()
                 && url.username().is_empty()

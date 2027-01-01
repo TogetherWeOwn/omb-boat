@@ -1,0 +1,255 @@
+//! Signed report reads and a projection of the stock v1 responses.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, Request, Signer, Signing, read_bounded_object};
+
+pub const MAX_REPORT_BYTES: usize = 128 * 1024;
+
+impl Signer<'_> {
+    pub fn health(&self, signing: Signing<'_>) -> Request {
+        self.signed(Request::empty("GET", "/api/cloud/health"), signing)
+    }
+
+    pub fn box_report(&self, signing: Signing<'_>) -> Request {
+        self.signed(Request::empty("GET", "/api/cloud/box"), signing)
+    }
+
+    pub fn diagnose(&self, signing: Signing<'_>) -> Request {
+        self.signed(Request::empty("GET", "/api/cloud/diagnose"), signing)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disk {
+    total_bytes: u64,
+    free_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Clock {
+    error_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct Health {
+    disk: Option<Disk>,
+    clock: Option<Clock>,
+    #[serde(skip)]
+    booted_at: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BoxKind {
+    Bwrap,
+    Gvisor,
+    User,
+    Off,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Seccomp {
+    On,
+    Off,
+    Unsupported,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Hardening {
+    seccomp: Seccomp,
+    hidepid: bool,
+}
+
+#[derive(Serialize)]
+struct Checks {
+    passed: u32,
+    total: u32,
+}
+
+#[derive(Serialize)]
+pub struct Isolation {
+    #[serde(rename = "box")]
+    kind: BoxKind,
+    checks: Option<Checks>,
+    hardening: Hardening,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Walk {
+    entries: u64,
+    too_deep: u64,
+    unreadable: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnose {
+    #[serde(skip)]
+    booted_at: u64,
+    pub incomplete: bool,
+    reused: bool,
+    took_ms: u64,
+    available_memory_bytes: u64,
+    walk: Option<Walk>,
+}
+
+impl Diagnose {
+    pub fn from_same_boot(&self, health: &Health) -> bool {
+        self.booted_at == health.booted_at
+    }
+}
+
+fn report<T: serde::de::DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Error> {
+    if status != 200 {
+        return Err(Error::UnexpectedStatus(status));
+    }
+    read_bounded_object(body, MAX_REPORT_BYTES)
+}
+
+pub fn parse_health(status: u16, body: &[u8]) -> Result<Health, Error> {
+    #[derive(Deserialize)]
+    struct System {
+        #[serde(deserialize_with = "Option::deserialize")]
+        disk: Option<Disk>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ClockReport {
+        v: u8,
+        #[serde(deserialize_with = "Option::deserialize")]
+        error_ms: Option<i64>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        measured_at: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Body {
+        v: u8,
+        #[serde(rename = "version")]
+        _version: String,
+        at: u64,
+        booted_at: u64,
+        system: System,
+        clock: Option<ClockReport>,
+    }
+
+    let body: Body = report(status, body)?;
+    if body.v != 1
+        || body.booted_at == 0
+        || body.at == 0
+        || body
+            .system
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.free_bytes > disk.total_bytes)
+        || body.clock.as_ref().is_some_and(|clock| {
+            clock.v != 1 || clock.error_ms.is_some() != clock.measured_at.is_some()
+        })
+    {
+        return Err(Error::InvalidResponse);
+    }
+    // The wall clock can move back after boot, so at need not be >= bootedAt.
+    Ok(Health {
+        disk: body.system.disk,
+        clock: body.clock.map(|clock| Clock {
+            error_ms: clock.error_ms,
+        }),
+        booted_at: body.booted_at,
+    })
+}
+
+pub fn parse_box(status: u16, body: &[u8]) -> Result<Isolation, Error> {
+    #[derive(Deserialize)]
+    struct Body {
+        v: u8,
+        at: u64,
+        #[serde(rename = "box")]
+        kind: BoxKind,
+        #[serde(deserialize_with = "Option::deserialize")]
+        checks: Option<String>,
+        hardening: Hardening,
+    }
+
+    let body: Body = report(status, body)?;
+    if body.v != 1 || body.at == 0 {
+        return Err(Error::InvalidResponse);
+    }
+    let checks = body
+        .checks
+        .map(|counts| {
+            let (passed, total) = counts.split_once('/').ok_or(Error::InvalidResponse)?;
+            let count = |value: &str| {
+                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(Error::InvalidResponse);
+                }
+                value.parse().map_err(|_| Error::InvalidResponse)
+            };
+            let passed = count(passed)?;
+            let total = count(total)?;
+            if passed > total {
+                return Err(Error::InvalidResponse);
+            }
+            Ok(Checks { passed, total })
+        })
+        .transpose()?;
+    Ok(Isolation {
+        kind: body.kind,
+        checks,
+        hardening: body.hardening,
+    })
+}
+
+pub fn parse_diagnose(status: u16, body: &[u8]) -> Result<Diagnose, Error> {
+    #[derive(Deserialize)]
+    struct DiagnoseDisk {
+        #[serde(deserialize_with = "Option::deserialize")]
+        detail: Option<Walk>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Memory {
+        available_bytes: u64,
+        total_bytes: u64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Body {
+        v: u8,
+        #[serde(rename = "version")]
+        _version: String,
+        at: u64,
+        booted_at: u64,
+        incomplete: bool,
+        reused: bool,
+        took_ms: u64,
+        disk: DiagnoseDisk,
+        memory: Memory,
+    }
+
+    let body: Body = report(status, body)?;
+    if body.v != 1
+        || body.booted_at == 0
+        || body.at == 0
+        || body.memory.available_bytes > body.memory.total_bytes
+        || (!body.incomplete && body.disk.detail.is_none())
+    {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(Diagnose {
+        booted_at: body.booted_at,
+        incomplete: body.incomplete,
+        reused: body.reused,
+        took_ms: body.took_ms,
+        available_memory_bytes: body.memory.available_bytes,
+        walk: body.disk.detail,
+    })
+}

@@ -41,6 +41,17 @@ development and test terms, without a license key, account or model.
 
 [Browser pairing and signing](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#pairing-the-admins-signed-request)
 
+## Signed Home reports
+
+`Signer::health`, `Signer::box_report`, and `Signer::diagnose` sign empty GETs
+with separate fresh nonces. Send them only to the authenticated private
+runtime for the current Home. The `health` module parses the version 1
+response shapes from stock 0.1.227. It exposes clock and volume
+measurements, isolation and self-check status, and a small set of
+diagnostic counts. The diagnostic walk is for explicit on-demand use.
+See the [operator health check](../operator/README.md#check-the-active-home)
+for the command, output, and stock cache behavior.
+
 ## Power and sleep
 
 Use `Signer::power` to read native activity, work and the next deadline.

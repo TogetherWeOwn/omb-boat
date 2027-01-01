@@ -1,0 +1,338 @@
+use std::fs::TryLockError;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, anyhow};
+use omb_home::health::{self, Diagnose, Health, Isolation};
+use omb_home::{Request, Signer, Signing};
+use serde::{Deserialize, Serialize};
+
+use crate::boat::{Boat, Hosting};
+use crate::{
+    Activation, Maintenance, Operator, Phase, WorkerKey, http, load_state, private, token,
+};
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Ok,
+    Partial,
+    Offline,
+    Busy,
+    Paused,
+    Changed,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Reading<T> {
+    Ok {
+        #[serde(flatten)]
+        report: T,
+    },
+    Busy,
+    Unavailable,
+    Unsupported,
+    Refused,
+    ClockSkew {
+        #[serde(rename = "errorMs")]
+        error_ms: Option<i64>,
+    },
+    InvalidResponse,
+    Changed,
+}
+
+impl<T> Reading<T> {
+    fn report(&self) -> Option<&T> {
+        match self {
+            Self::Ok { report } => Some(report),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Summary {
+    v: u8,
+    status: Status,
+    #[serde(flatten)]
+    reports: Option<Reports>,
+}
+
+#[derive(Serialize)]
+struct Reports {
+    health: Reading<Health>,
+    isolation: Reading<Isolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnose: Option<Reading<Diagnose>>,
+}
+
+impl Reports {
+    fn status(&self) -> Status {
+        if self.health.report().is_some()
+            && self.isolation.report().is_some()
+            && self
+                .diagnose
+                .as_ref()
+                .is_none_or(|reading| reading.report().is_some_and(|report| !report.incomplete))
+        {
+            Status::Ok
+        } else if self.health.report().is_some()
+            || self.isolation.report().is_some()
+            || self.diagnose.as_ref().and_then(Reading::report).is_some()
+        {
+            Status::Partial
+        } else if matches!(self.health, Reading::Busy) || matches!(self.isolation, Reading::Busy) {
+            Status::Busy
+        } else {
+            Status::Unavailable
+        }
+    }
+}
+
+type Inspection<T> = std::result::Result<T, Status>;
+
+pub fn run(dir: PathBuf, boat: Option<PathBuf>, diagnose: bool) -> Result<()> {
+    let reports = inspect(dir, boat, diagnose);
+    let summary = Summary {
+        v: 1,
+        status: match &reports {
+            Ok(reports) => reports.status(),
+            Err(status) => *status,
+        },
+        reports: reports.ok(),
+    };
+    writeln!(io::stdout().lock(), "{}", serde_json::to_string(&summary)?)
+        .map_err(|_| anyhow!("could not write health summary"))
+}
+
+fn inspect(dir: PathBuf, boat: Option<PathBuf>, diagnose: bool) -> Inspection<Reports> {
+    let unavailable = |_| Status::Unavailable;
+    if !dir.is_absolute() {
+        return Err(Status::Unavailable);
+    }
+    private::directory(&dir).map_err(unavailable)?;
+    // Share the existing operator lock with lifecycle commands without ever creating it.
+    let lock = private::file(&dir.join("operator.lock")).map_err(unavailable)?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(TryLockError::WouldBlock) => return Err(Status::Busy),
+        Err(TryLockError::Error(_)) => return Err(Status::Unavailable),
+    }
+    let state = load_state(&dir.join("state.json"))
+        .map_err(unavailable)?
+        .ok_or(Status::Unavailable)?;
+    let operator = Operator {
+        state,
+        dir,
+        boat: Boat::open(boat).map_err(unavailable)?,
+    };
+    let target = Target::new(&operator)?;
+    target.check_current(true)?;
+    let health = target.read(10, Signer::health, health::parse_health)?;
+    target.check_current(false)?;
+    let isolation = target.read(10, Signer::box_report, health::parse_box)?;
+    let diagnose = if diagnose {
+        target.check_current(false)?;
+        let report = target.read(20, Signer::diagnose, health::parse_diagnose)?;
+        Some(match (health.report(), report.report()) {
+            (Some(health), Some(diagnose)) if !diagnose.from_same_boot(health) => Reading::Changed,
+            _ => report,
+        })
+    } else {
+        None
+    };
+    // A reply in flight can outlast an external pause, stop or replacement.
+    target.check_current(false)?;
+    Ok(Reports {
+        health,
+        isolation,
+        diagnose,
+    })
+}
+
+struct Target<'a> {
+    operator: &'a Operator,
+    id: &'a str,
+    host: &'a Hosting,
+    signer: Signer<'a>,
+}
+
+impl<'a> Target<'a> {
+    fn new(operator: &'a Operator) -> Inspection<Self> {
+        let machine = operator.machine();
+        let id = machine.id().map_err(|_| Status::Unavailable)?;
+        if matches!(machine.phase, Phase::Fencing | Phase::Fenced)
+            || operator.state.fenced.iter().any(|retired| retired.id == id)
+        {
+            return Err(Status::Changed);
+        }
+        let maintenance = &operator.state.maintenance;
+        if matches!(
+            maintenance,
+            Maintenance::Paused(_) | Maintenance::Requesting
+        ) {
+            return Err(Status::Paused);
+        }
+        if machine.resume_pending || machine.transfer.is_some() {
+            return Err(Status::Busy);
+        }
+        if machine.phase != Phase::Ready
+            || !matches!(machine.worker_key, WorkerKey::Issued { .. })
+            || machine.activation == Activation::Pending
+            || (machine.restore.is_some()
+                && machine.activation != Activation::Confirmed
+                && !matches!(maintenance, Maintenance::Resumed(_)))
+        {
+            return Err(Status::Unavailable);
+        }
+        let host = machine.host.as_ref().ok_or(Status::Unavailable)?;
+        let home = &operator.state.home;
+        if !http::cookie_value(&host.port_auth)
+            || !http::credential(&machine.runtime_token)
+            || !http::credential(&home.export_key)
+            || http::https_origin(&host.origin).is_err()
+            || http::https_origin(&operator.state.settings.public_origin).is_err()
+            || host.origin == operator.state.settings.public_origin
+        {
+            return Err(Status::Unavailable);
+        }
+        Ok(Self {
+            operator,
+            id,
+            host,
+            signer: Signer::new(&home.bootstrap).map_err(|_| Status::Unavailable)?,
+        })
+    }
+
+    fn check_current(&self, check_network: bool) -> Inspection<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Binding {
+            paused: bool,
+            boat_machine_id: String,
+        }
+
+        let sandbox = self
+            .operator
+            .boat
+            .lookup(crate::TASK_LABEL, &self.operator.machine().incarnation)
+            .map_err(|_| Status::Unavailable)?
+            .ok_or(Status::Unavailable)?;
+        if sandbox.id != self.id || !sandbox.matches_runtime_origin(&self.host.origin) {
+            return Err(Status::Changed);
+        }
+        if check_network && sandbox.running() {
+            self.operator
+                .boat
+                .require_network(self.id)
+                .map_err(|_| Status::Unavailable)?;
+        }
+        let binding: Binding = self
+            .operator
+            .edge()
+            .status()
+            .map_err(|_| Status::Unavailable)?;
+        if binding.boat_machine_id != self.id {
+            return Err(Status::Changed);
+        }
+        if binding.paused {
+            return Err(Status::Paused);
+        }
+        if !sandbox.running() {
+            return Err(match sandbox.state.as_str() {
+                "stopped" | "archived" => Status::Offline,
+                "starting" | "stopping" => Status::Busy,
+                _ => Status::Unavailable,
+            });
+        }
+        Ok(())
+    }
+
+    fn read<T>(
+        &self,
+        timeout: u32,
+        build: impl FnOnce(&Signer<'a>, Signing<'_>) -> Request,
+        parse: fn(u16, &[u8]) -> Result<T, omb_home::Error>,
+    ) -> Inspection<Reading<T>> {
+        let nonce = token().map_err(|_| Status::Unavailable)?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Status::Unavailable)?
+            .as_secs();
+        let signing = Signing::new(timestamp, &nonce).map_err(|_| Status::Unavailable)?;
+        let request = build(&self.signer, signing);
+        let cookie = format!("_port_auth={}", self.host.port_auth);
+        let mut headers: Vec<_> = request
+            .headers()
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        headers.extend([
+            ("Cookie", cookie.as_str()),
+            ("X-Omb-Runtime", &self.operator.machine().runtime_token),
+        ]);
+        let transport = http::Request {
+            origin: &self.host.origin,
+            path: request.target(),
+            headers: &headers,
+            body: None,
+        };
+        Ok(
+            match transport.response_bytes(health::MAX_REPORT_BYTES as u64, timeout) {
+                Ok((200, body)) => match parse(200, &body) {
+                    Ok(report) => Reading::Ok { report },
+                    Err(_) => Reading::InvalidResponse,
+                },
+                Ok((status, body)) => refusal(status, &body),
+                Err(_) => Reading::Unavailable,
+            },
+        )
+    }
+}
+
+fn refusal<T>(status: u16, body: &[u8]) -> Reading<T> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Code {
+        Busy,
+        StaleRequest,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Refusal {
+        error: Code,
+        clock_error_ms: Option<i64>,
+    }
+
+    let refusal = body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .filter(|&&byte| byte == b'{')
+        .and_then(|_| serde_json::from_slice::<Refusal>(body).ok());
+    match (status, refusal) {
+        (
+            503,
+            Some(Refusal {
+                error: Code::Busy, ..
+            }),
+        )
+        | (429, _) => Reading::Busy,
+        (
+            401,
+            Some(Refusal {
+                error: Code::StaleRequest,
+                clock_error_ms,
+            }),
+        ) => Reading::ClockSkew {
+            error_ms: clock_error_ms,
+        },
+        (401 | 403, _) => Reading::Refused,
+        (404 | 405 | 501, _) => Reading::Unsupported,
+        (500..=599, _) => Reading::Unavailable,
+        _ => Reading::InvalidResponse,
+    }
+}
