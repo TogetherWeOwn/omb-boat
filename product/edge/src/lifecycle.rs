@@ -382,8 +382,9 @@ impl State {
             {
                 return Ok(Progress::Ready);
             }
-            if let Some(fence) =
-                reconcile_deadline(io, LIMIT_RESET_FENCE_KEY, LIMIT_RESET_FENCE_MS)?
+            if !controller.limit_resets_in_flight.get()
+                && let Some(fence) =
+                    reconcile_deadline(io, LIMIT_RESET_FENCE_KEY, LIMIT_RESET_FENCE_MS)?
             {
                 io.arm(fence as f64).await?;
                 return Ok(Progress::Ready);
@@ -829,11 +830,16 @@ impl Controller {
         {
             return Ok("unconfirmed".into());
         }
-        // Persist the bounded five-minute cooldown at admission so restarts,
-        // clock rollbacks, or error replies cannot bypass it.
+        // Persist the bounded five-minute cooldown and a write-ahead 90-second
+        // sleep fence at admission so restarts, clock rollbacks, errors, or a
+        // mid-flight object eviction before cleanup cannot race sleep consent.
         io.write(
             LIMIT_RESET_NEXT_KEY,
             &(now.saturating_add(LIMIT_RESET_POLL_MS)).to_string(),
+        )?;
+        io.write(
+            LIMIT_RESET_FENCE_KEY,
+            &(now.saturating_add(LIMIT_RESET_FENCE_MS)).to_string(),
         )?;
         slot.defuse();
         self.background.set(self.background.get() + 1);
@@ -844,7 +850,7 @@ impl Controller {
         self.limit_resets_in_flight.set(false);
         self.background.set(self.background.get().saturating_sub(1));
         if completed {
-            return Ok(());
+            return clear_deadline(io, LIMIT_RESET_FENCE_KEY);
         }
         if !paused(io)? && matches!(State::load(io)?.phase, Phase::Awake) {
             io.write(

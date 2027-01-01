@@ -3018,6 +3018,45 @@ test("concurrent limit-resets polls serialize before Boat and Home checks",async
   assert.equal(calls.filter(c=>c.path==="/api/limit-resets").length,1)
 })
 
+test("limit-resets write-ahead fence holds sleep even if the object restarts before cleanup",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true,probeAlarm:true})
+  const renderer=await browserPolls(lab)
+  const started=Promise.withResolvers()
+  const release=Promise.withResolvers()
+  const updatedDue=Date.now()+16*60_000
+  lab.power={idle:false,busy:["recent-activity"]}
+  lab.due=Date.now()+48*3600_000
+  lab.onHome=async(_req,url)=>{
+    if (url.pathname==="/api/limit-resets") {
+      started.resolve()
+      await release.promise
+      return Response.json({checkedAt:Date.now(),engines:[]})
+    }
+  }
+  const inflight=lab.mobile("/api/limit-resets",renderer).catch(()=>null)
+  try {
+    await started.promise
+    // Evict/restart the Durable Object before finish_limit_resets cleanup can run.
+    await lab.restart(5_000)
+    lab.power={idle:true,busy:[]}
+    await lab.tick()
+    assert.equal((await lab.status()).stopRequests,0)
+    assert.ok((await lab.alarm())>Date.now()+5_000)
+
+    lab.onHome=undefined
+    lab.due=updatedDue
+    await lab.restart(96_000)
+    lab.power={idle:true,busy:[]}
+    await lab.tick()
+    const status=await lab.status()
+    assert.equal(status.stopRequests,1)
+    assert.equal(status.wakeAt,updatedDue-420_000)
+  } finally {
+    release.resolve()
+    await inflight
+  }
+})
+
 test("quiet reads stay outside the power decision, backup, stop and pause",async t=>{
   const lab=await phoneFixture(t,{ownerProfile:true})
   const renderer=await browserPolls(lab)
