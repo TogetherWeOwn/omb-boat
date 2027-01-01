@@ -3285,6 +3285,8 @@ test("only the current Home binding receives well-formed read-only page capabili
   stock.code=true
   assert.equal((await lab.send(code,{redirect:"manual"},bookmark)).status,403)
   assert.equal(stock.code,true)
+  assert.equal((await lab.send(code,{method:"HEAD",redirect:"manual"})).status,403)
+  assert.equal(stock.code,true)
   stock.codeExpired=true
   assert.equal((await lab.send(code,{redirect:"manual"})).status,401)
   assert.equal(stock.exchanges,0)

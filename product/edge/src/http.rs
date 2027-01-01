@@ -186,7 +186,7 @@ impl Request {
                 .is_none_or(|origin| *origin == self.site)
             && match self.page_codes.as_slice() {
                 [] => pages::page_cookie(&self.cookies).is_some(),
-                [code] => auth::key_shape(code),
+                [code] => self.method == "GET" && auth::key_shape(code),
                 _ => false,
             };
         if self.cross_site {

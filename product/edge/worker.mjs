@@ -204,7 +204,14 @@ async function pageRead(io, req, url, file) {
     "cache-control":"private, no-store, no-transform","referrer-policy":"no-referrer",
   }
   const empty=status=>new Response(null,{status,headers:privateHeaders})
-  if (!io.controller.begin_page_read(io)) return empty(503)
+  let admitted=false
+  try {
+    admitted=io.controller.begin_page_read(io)
+  } catch {
+    pageWarning("admission")
+    return empty(503)
+  }
+  if (!admitted) return empty(503)
   const abort=new AbortController()
   const signal=AbortSignal.any([req.signal,abort.signal])
   const timer=setTimeout(()=>abort.abort(),6000)
@@ -218,6 +225,7 @@ async function pageRead(io, req, url, file) {
     io.controller.end_background()
   }
   signal.addEventListener("abort",release,{once:true})
+  let stage="home"
   try {
     const headers=new Headers()
     for (const name of ["origin","sec-fetch-mode","sec-fetch-dest"]) {
@@ -227,11 +235,15 @@ async function pageRead(io, req, url, file) {
     if (cookie) headers.set("cookie",cookie)
     const clean=new Request(req.url,{method:req.method,headers})
     const response=await proxy(clean,io.env,{signal,pageRead:true})
+    stage="admission"
     const discard=status=>{
       response.body?.cancel().catch(()=>{})
       return empty(status)
     }
-    if (signal.aborted || !io.controller.background_available(io,false)) return discard(503)
+    if (signal.aborted || !io.controller.background_available(io,false)) {
+      if (abort.signal.aborted) pageWarning("timeout")
+      return discard(503)
+    }
     if (response.headers.get(pageOriginHeader)!==url.origin) return discard(403)
 
     const out=new Headers(privateHeaders)
@@ -267,10 +279,14 @@ async function pageRead(io, req, url, file) {
     // backpressure from the caller. Cancel upstream when the pipe ends.
     const {readable,writable}=new TransformStream()
     const reply=new Response(readable,{status,headers:out})
-    response.body.pipeTo(writable,{signal}).then(release,release)
+    response.body.pipeTo(writable,{signal}).then(release,()=>{
+      if (abort.signal.aborted) pageWarning("timeout")
+      release()
+    })
     streaming=true
     return reply
   } catch {
+    if (!req.signal.aborted) pageWarning(abort.signal.aborted ? "timeout" : stage)
     return empty(503)
   } finally {
     if (!streaming) release()
@@ -304,12 +320,15 @@ const authRefused = status => status===401 || status===403
 
 // Fixed labels only. Bound noisy failures without writing anything to storage.
 const nextWarning=new Map()
-function quietWarning(stage) {
+function boundedWarning(event,stage) {
+  const key=event+":"+stage
   const now=Date.now()
-  if (now < (nextWarning.get(stage) ?? 0)) return
-  nextWarning.set(stage,now+60_000)
-  console.warn(JSON.stringify({event:"quiet_read_failed",stage}))
+  if (now < (nextWarning.get(key) ?? 0)) return
+  nextWarning.set(key,now+60_000)
+  console.warn(JSON.stringify({event,stage}))
 }
+const quietWarning=stage=>boundedWarning("quiet_read_failed",stage)
+const pageWarning=stage=>boundedWarning("page_read_failed",stage)
 
 async function quietRead(io,req,url) {
   const {origin,pathname}=url
