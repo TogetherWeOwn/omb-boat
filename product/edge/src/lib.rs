@@ -9,3 +9,4 @@ mod lending;
 mod lifecycle;
 mod phone;
 mod transport;
+mod wake;

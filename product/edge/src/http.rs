@@ -1,6 +1,7 @@
 use crate::{
     auth, phone,
     transport::{Io, Result},
+    wake,
 };
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
@@ -26,6 +27,7 @@ pub enum Route {
     Export,
     Pause,
     Activate,
+    Wake,
 }
 
 fn domain(value: &str, suffix: &str) -> bool {
@@ -134,6 +136,23 @@ impl Request {
             return Route::Deny;
         }
         let path = self.path.to_ascii_lowercase();
+        if path == wake::PATH {
+            return if self.path == wake::PATH
+                && self.canonical
+                && !self.query
+                && !self.upgrade
+                && self.method == "POST"
+                && self.origin.is_none()
+                && self.cookies.is_empty()
+                && self.authorization.is_empty()
+                && self.content_type == "application/json"
+                && !self.content_encoding
+            {
+                Route::Wake
+            } else {
+                Route::Deny
+            };
+        }
         if !primary && !self.query && !self.upgrade && self.authorization.is_empty() {
             if self.path == "/pair" && self.method == "GET" && self.origin.is_none() {
                 return Route::PairPage;

@@ -267,6 +267,40 @@ while active or draining and for legacy or malformed pause markers.
 status makes no Boat or app request, schedules no alarm and writes no state.
 Keep the entire response private.
 
+When `OMB_CLOUD_ADMIN_URL` points at the primary Worker or its configured
+bookmark, stock Home v0.1.227 sends `POST /api/cloud/machines/woke` once
+per wake. The Worker and Durable Object each limit the body to 256 bytes
+and check the configured Home ID and v1 HMAC. The signing time must be
+within 300 seconds of Worker admission. The Worker replaces any supplied
+arrival time before dispatch, so a delay inside the controller cannot age
+out a valid notice.
+
+Private status includes `lastHomeWake` once the current binding has a
+receipt. Its `wokeAt` and `receivedAt` are Unix milliseconds. Home captures
+`wokeAt` before checking its clock. The Worker sets `receivedAt` when it
+admits the request. The signature identifies the logical Home. A replacement
+can share its ID and secret, so a receipt alone cannot establish which
+physical machine sent it or whether Home is still awake.
+
+- **204** acknowledges a recorded notice or a duplicate. Within a binding,
+  older or equal signed seconds also get 204 and leave the receipt alone.
+  A new binding accepts a distinct notice even if its signing clock moved
+  back. The controller checks hashes of previously recorded signatures
+  across replacements. For a legacy receipt it compares the signed second
+  and `wokeAt`.
+- **409** means the controller skipped the write. It may be paused,
+  draining, unbound, or bound to another machine. It also refuses new
+  entries when all 64 replay records are still valid. Each write removes
+  expired entries. A refusal leaves the alarm, visits and binding intact.
+- **503** means the Worker could not confirm storage. On an internal error
+  it retries the same authenticated notice at most once in five seconds.
+  A persistent failure logs only `Home wake receipt storage unavailable`.
+  Home itself sends no retry.
+
+The receipt handler only updates the observation and its replay records.
+Readiness checks and the sleep alarm still govern access and lifecycle.
+The managed desktop gets `cloud.power` from its own Admin session.
+
 The Worker records each resume dispatch before sending it. Boat's documented
 HTTP 202 increments the acceptance count immediately. A quick resume in the
 live pilot returned HTTP 200. For that response the Worker requires a
