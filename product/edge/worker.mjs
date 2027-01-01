@@ -1,4 +1,5 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
+  owner_csp, login_page, waking_page, manage_page,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
   page_cookie, page_redirect, page_sandbox, page_set_cookie,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
@@ -21,14 +22,56 @@ const page = (status, body, extra = {}) => new Response(
 )
 const denied = () => page(403, "Access denied.")
 const wakeReply = status => new Response(null,{status,headers:{"cache-control":"no-store"}})
-// A no-referrer document sends Origin: null on a form POST.
-const prompt = () => page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>', {"referrer-policy":"same-origin"})
+function ownerPage(status, body, extra={}) {
+  return new Response(body,{status,headers:{
+    "content-type":"text/html;charset=UTF-8","cache-control":"private, no-store, no-transform",
+    // A no-referrer document sends Origin: null on a form POST.
+    "referrer-policy":status===503 ? "no-referrer" : "same-origin",
+    "x-content-type-options":"nosniff","x-robots-tag":"noindex, nofollow",
+    "content-security-policy":owner_csp(status===200,status===503), ...extra,
+  }})
+}
+
+// Validate again on POST. URL parsing alone would silently normalize
+// backslashes, controls and dot segments before checking the destination.
+function returnPath(site, value) {
+  if (!value?.startsWith("/") || /^\/(?:\/|_omb\/login)/i.test(value) || value.includes("#")) return "/"
+  try {
+    const target=URL.parse(value,site)
+    if (!target || target.origin!==site || target.pathname.startsWith("//")) return "/"
+    const path=decodeURIComponent(target.pathname)
+    if (/^\/(?:\/|_omb\/login)/i.test(path) || /[\p{Cc}\\]/u.test(decodeURIComponent(value))) return "/"
+    if (path.includes("%") || path.startsWith("/api/owner-page-files/")) return "/"
+    for (const name of target.searchParams.keys()) {
+      if (/^(?:key|_?token|ticket|omb_page_code|credential|owner_key)$/i.test(name)) return "/"
+    }
+    return target.pathname+target.search
+  } catch { return "/" }
+}
+
+function loginTarget(url, form) {
+  const values=url.searchParams.getAll("next").concat(form?.getAll("next") ?? [])
+  return values.length===1 ? returnPath(url.origin,values[0]) : "/"
+}
+
+function prompt(url) {
+  const next=url.pathname==="/_omb/login" ? loginTarget(url) : returnPath(url.origin,url.pathname+url.search)
+  return ownerPage(401,login_page(next))
+}
+
+// An empty href retries the current document without echoing a private query.
+function retryPath(req) {
+  const url=new URL(req.url)
+  const current=url.pathname+url.search
+  const path=returnPath(url.origin,current)
+  return path===current ? path : ""
+}
 const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
 const powerUnavailable = (state="asleep",extra) => Response.json({error:state,...extra},{status:503,headers:{
   "cache-control":"no-store", "x-omb-cloud-power":state,
 }})
 const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
-  ? page(503, 'Home is starting. This page will refresh in three seconds. <a href="/">Try now</a>.', {refresh:"3", "retry-after":"3"})
+  ? ownerPage(503,waking_page(retryPath(req)),{refresh:"3","retry-after":"3"})
   : unavailable()
 
 async function bounded(body, max) {
@@ -119,6 +162,7 @@ function classify(req,env,url,io) {
     token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
     page_codes:url.searchParams.getAll("omb_page_code"),
     cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
+    html:waiting_page(req.method,h.has("upgrade"),h.get("accept") || ""),
     content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
     authorization:h.get("authorization") || "",
     has_cookie:h.has("cookie"), has_authorization:h.has("authorization"),
@@ -149,11 +193,15 @@ export default {
       if (route === Route.Pause) return await home(env).fetch("https://pause.invalid/")
       if (route === Route.Activate) return await home(env).fetch("https://activate.invalid/",{method:"POST",body:await bounded(req.body,512)})
       if (route === Route.Login) {
-        const form = new URLSearchParams(new TextDecoder().decode(await bounded(req.body, 128)))
+        const form = new URLSearchParams(utf8(await bounded(req.body, 64*1024)))
         const cookie = login(env.OWNER_KEY, url.origin, form.get("key") || "", Date.now()/1000)
-        return cookie ? page(303, "", {location:"/", "set-cookie":cookie}) : denied()
+        return cookie ? page(303, "", {location:loginTarget(url,form), "set-cookie":cookie}) : denied()
       }
-      if (route === Route.Prompt) return prompt()
+      if (route === Route.Prompt) return prompt(url)
+      if (route === Route.Logout) return page(303,"",{location:"/",
+        "set-cookie":"__Host-omb-edge=; Max-Age=0; HttpOnly; Secure; SameSite=Lax; Path=/",
+      })
+      if (route === Route.Manage) return ownerPage(200,manage_page(env.BOOKMARK_ORIGIN ?? "",url.origin))
       return await home(env).fetch(req)
     } catch { return unavailable() }
   },
@@ -682,6 +730,57 @@ async function devicesShell(response) {
   }}).transform(new Response(body,{headers}))
 }
 
+async function filesUsage(bucket, timeoutMs = 3000) {
+  if (!bucket) return {available:false}
+  let cursor, objectCount=0, totalBytes=0, fetched=false
+  const deadline=Date.now()+timeoutMs
+  try {
+    for (let page=0;page<5;page++) {
+      const remaining=deadline-Date.now()
+      if (remaining<=0) return fetched ? {available:true,objectCount,totalBytes,truncated:true} : {available:false}
+      let timer
+      const result=await Promise.race([
+        bucket.list({limit:1000,cursor}),
+        new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error("timeout")),remaining) }),
+      ]).finally(()=>clearTimeout(timer))
+      fetched=true
+      for (const object of result.objects) {
+        totalBytes+=object.size
+        objectCount++
+      }
+      if (!result.truncated) return {available:true,objectCount,totalBytes,truncated:false}
+      cursor=result.cursor
+    }
+    return {available:true,objectCount,totalBytes,truncated:true}
+  } catch { return fetched ? {available:true,objectCount,totalBytes,truncated:true} : {available:false} }
+}
+
+async function dashboard(io) {
+  const snapshot=()=>JSON.parse(io.controller.dashboard(io))
+  const initial=snapshot()
+  const live=initial.phase==="awake"
+    ? io.controller.live_home(io).then(JSON.parse).catch(()=>({status:"unavailable"}))
+    : {status:"asleep"}
+  const [report,r2,wakeAt]=await Promise.all([
+    live,
+    filesUsage(io.env.FILES_BUCKET),
+    Promise.resolve().then(()=>io.alarm_time()).catch(()=>null),
+  ])
+  const data=snapshot()
+  // A pause, drain or replacement may have overtaken the reads.
+  const home=data.phase==="awake" && initial.boatMachineId===data.boatMachineId
+    ? report : {status:"asleep"}
+  return Response.json({...data,wakeAt,home,r2},{headers:{
+    "cache-control":"private, no-store", "x-content-type-options":"nosniff",
+    "x-robots-tag":"noindex, nofollow",
+  }})
+}
+
+async function manualWake(io) {
+  try { return wakeReply(await io.controller.manual_wake(io)) }
+  catch { return wakeReply(503) }
+}
+
 // Read only small JSON replies involved in admission. Leave all other
 // responses, including the live event stream, on the streaming path.
 async function visit(io, req) {
@@ -698,6 +797,8 @@ async function visit(io, req) {
     }
     return response
   }
+  if (route===Route.ManageData) return dashboard(io)
+  if (route===Route.ManageWake) return manualWake(io)
   if (route===Route.QuietRead) return quietRead(io,req,url)
   if ([Route.LinkOwner,Route.LinkInvite,Route.LinkSync,Route.LinkFile,Route.LinkDiscovery].includes(route)) {
     return botLink(io,req,url,route)
@@ -727,8 +828,9 @@ async function visit(io, req) {
     const cookie=desktop_session(io,req.headers.get("cookie"),false)
     // The owner key expires before the stock browser session. Keep its
     // ordinary sign-in prompt available when that cookie remains.
-    if (!cookie) return path==="/" && req.method==="GET" && !url.search &&
-      !req.headers.has("upgrade") ? prompt() : denied()
+    if (!cookie) return req.method==="GET" && !req.headers.has("upgrade") &&
+      ((path==="/" && !url.search) || (!path.startsWith("/api/") &&
+        req.headers.get("sec-fetch-mode")==="navigate")) ? prompt(url) : denied()
     req = new Request(req.url,req)
     req.headers.set("cookie",cookie)
   } else if (device) {
@@ -738,8 +840,11 @@ async function visit(io, req) {
   } else if (route !== Route.Visit) return denied()
   if (!await io.controller.cycle(io,true)) return waiting(req)
   if (route===Route.Visit) {
-    const cookie = await session(io,req.method,path,req.headers.get("cookie") || "",req.headers.has("upgrade"),url.origin,bookmarkCookieVisit)
-    if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
+    // A deep-linked app document needs the same verified stock session as /.
+    const appDocument=path==="/" || (req.headers.get("sec-fetch-mode")==="navigate" &&
+      req.headers.get("sec-fetch-dest")==="document" && !decodeURIComponent(path).toLowerCase().startsWith("/api/"))
+    const cookie = await session(io,req.method,appDocument,req.headers.get("cookie") || "",req.headers.has("upgrade"),url.origin,bookmarkCookieVisit)
+    if (cookie) return page(303,"",{location:retryPath(req) || "/", "set-cookie":cookie})
   }
   const response = await proxy(req,io.env,{native:device || (pairing && !redeem)})
   // Only extend the signed-in app shell. Never rewrite a JS bundle, user

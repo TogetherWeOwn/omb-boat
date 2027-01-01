@@ -1,0 +1,21 @@
+<main>
+<header>{BRAND}
+<nav><a href="/">Back to Home</a>{PAIR}
+<form method="post" action="/_omb/logout"><button class="plain">Sign Out</button></form></nav></header>
+<h1>Manage Home</h1>
+<p id="notice" role="status">Loading your latest readings…</p>
+<noscript>Enable JavaScript to see the dashboard and wake Home.</noscript>
+<section class="card machine">
+<div><h2>Machine status</h2><span id="phase">Checking</span><code id="machine"></code></div>
+<div class="actions"><button id="refresh" class="secondary">Refresh</button><button id="wake" disabled>Wake Home Now</button></div>
+<p>Refreshing won’t wake Home. Waking a sleeping Home uses a Boat start.</p>
+</section>
+<div class="grid">
+<section class="card"><h2>Live health &amp; sandbox</h2>
+<p id="health">Waiting for Home status…</p>
+<dl id="live"></dl><progress id="disk" aria-label="Disk space used" hidden></progress></section>
+<section class="card"><h2>Storage</h2><dl id="storage"></dl></section>
+<section class="card"><h2>Wake &amp; sleep activity</h2><dl id="activity"></dl></section>
+<section class="card"><h2>Connected devices &amp; grants</h2><dl id="devices"></dl>
+<small>Active grants can include devices that are offline.</small></section>
+</div></main>

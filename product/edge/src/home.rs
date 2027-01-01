@@ -51,7 +51,7 @@ fn paired_cookie_session(status: u16, body: &[u8]) -> bool {
 }
 
 impl Io {
-    async fn app(&self, request: home::Request, until: i64) -> Result<Reply> {
+    pub(crate) async fn app(&self, request: home::Request, until: i64) -> Result<Reply> {
         let mut headers = json!({"x-omb-runtime":self.setting("RUNTIME_TOKEN")});
         let mut cookies = format!("_port_auth={}", self.setting("BOAT_PORT_AUTH"));
         for (name, value) in request.headers() {
@@ -85,7 +85,7 @@ impl Io {
             .is_ok_and(|r| home::parse_readiness(r.status, &r.body).is_ok() && self.ms() < until)
     }
 
-    fn signed(
+    pub(crate) fn signed(
         &self,
         build: impl FnOnce(&Signer<'_>, Signing<'_>) -> home::Request,
     ) -> Result<home::Request> {
@@ -123,13 +123,13 @@ impl Io {
 pub async fn session(
     io: Io,
     method: &str,
-    path: &str,
+    app_document: bool,
     cookies: &str,
     upgrade: bool,
     site: &str,
     bookmark_cookie_visit: bool,
 ) -> Result<Option<String>> {
-    if method != "GET" || path != "/" || upgrade {
+    if method != "GET" || !app_document || upgrade {
         return Ok(None);
     }
     // The paired app's cookie already authenticates to Home. Its session

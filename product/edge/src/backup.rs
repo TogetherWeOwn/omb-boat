@@ -10,7 +10,7 @@ const CHUNK: usize = 64 * 1024;
 // charging the full chunk count before transfer, including failed attempts.
 const MAX: usize = 128 * 1024 * 1024;
 const STORAGE_LIMIT: f64 = 800_000_000.0;
-const DAILY_CHUNKS: usize = 16_384;
+pub(crate) const DAILY_CHUNKS: usize = 16_384;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,13 +119,20 @@ fn fits_storage(used: f64, count: usize) -> bool {
 }
 
 impl Io {
-    pub fn archive_budget(&self, count: usize) -> Result<Option<(i64, usize)>> {
+    pub fn archive_usage(&self) -> Result<(i64, usize)> {
         let day = self.ms().div_euclid(86_400_000);
         let (last, used): (i64, usize) = self.read("archiveBudget")?.map_or(Ok((day, 0)), |v| {
             serde_json::from_str(&v).map_err(|_| JsValue::NULL)
         })?;
-        let used = if last < day { 0 } else { used };
-        if day < last || used > DAILY_CHUNKS - count || !fits_storage(self.storage_bytes(), count) {
+        Ok((last.max(day), if last < day { 0 } else { used }))
+    }
+
+    pub fn archive_budget(&self, count: usize) -> Result<Option<(i64, usize)>> {
+        let (day, used) = self.archive_usage()?;
+        if self.ms().div_euclid(86_400_000) < day
+            || used > DAILY_CHUNKS - count
+            || !fits_storage(self.storage_bytes(), count)
+        {
             return Ok(None);
         }
         Ok(Some((day, used + count)))

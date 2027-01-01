@@ -735,6 +735,37 @@ impl Controller {
     }
 
     pub fn status(&self, io: &Io) -> Result<String> {
+        self.report(io, false)
+    }
+
+    pub async fn manual_wake(&self, io: Io) -> Result<u16> {
+        if paused(&io)? {
+            return Ok(409);
+        }
+        Ok(if self.cycle(io, true).await? {
+            200
+        } else {
+            202
+        })
+    }
+
+    pub fn dashboard(&self, io: &Io) -> Result<String> {
+        self.report(io, true)
+    }
+
+    pub async fn live_home(&self, io: Io) -> Result<String> {
+        if !self.begin_page_read(&io)? {
+            return Err(JsValue::NULL);
+        }
+        let result = io.live_reports(self).await;
+        self.end_background();
+        result
+    }
+}
+
+impl Controller {
+    // The owner projection ends before any operator-only recovery data.
+    fn report(&self, io: &Io, owner: bool) -> Result<String> {
         let configured = io.setting("BOAT_MACHINE_ID");
         let marker = pause_marker(io)?;
         let paused = marker.is_some();
@@ -744,6 +775,50 @@ impl Controller {
             None if head.is_none() => configured.clone(),
             _ => return Err(JsValue::NULL),
         };
+        let state = State::load(io)?;
+        let mut status = json!({
+            "boatMachineId":machine,
+            "resumeRequests":counter(io,"resumeRequests")?,
+            "resumeAccepted":counter(io,"resumeAccepted")?,
+            "stopRequests":counter(io,"stopRequests")?,
+            "paused":paused, "generation":head.as_ref().map_or(0,|p|p.generation),
+            "wakeAt":state.sleep_plan().and_then(|(_,at)|at)
+        });
+        let home_wake = crate::wake::observation(io, &machine)?;
+        let external_wake = Attempt::load(io)?.and_then(|wake| wake.observation(io, &machine));
+        if owner || home_wake.is_some() {
+            status["lastHomeWake"] = json!(home_wake);
+        }
+        if owner || external_wake.is_some() {
+            status["lastExternalWake"] = json!(external_wake);
+        }
+        if owner {
+            let phase = if paused {
+                "paused"
+            } else if io.read("machine")?.is_none() {
+                "asleep"
+            } else {
+                match state.phase {
+                    Phase::Asleep { .. } => "asleep",
+                    Phase::Stopping { .. } => "stopping",
+                    Phase::Resuming { .. } => "starting",
+                    // A completed stop retains its lease until the next thaw.
+                    Phase::Awake if self.draining.get() || state.lease.is_some() => "stopping",
+                    Phase::Awake if state.start_pending || state.waiting_since.is_some() => {
+                        "starting"
+                    }
+                    Phase::Awake => "awake",
+                }
+            };
+            status["phase"] = json!(phase);
+            status["archiveBytes"] = json!(head.map(|p| p.bytes));
+            status["storageBytes"] = json!(io.storage_bytes());
+            status["archiveBudget"] = json!({
+                "used":io.archive_usage()?.1, "limit":crate::backup::DAILY_CHUNKS
+            });
+            status["grants"] = crate::phone::active_counts(io)?;
+            return Ok(status.to_string());
+        }
         let last_activation = if !paused && machine == configured && head.is_some() {
             // Pre-pause-ID receipts cannot confirm a retry. Only the stored
             // form may omit the ID. New activation requests still require it.
@@ -764,30 +839,14 @@ impl Controller {
             None
         };
         let last_status = counter(io, "lastResumeHttpStatus")?;
-        let mut status = json!({
-            "boatMachineId":machine,
-            "lastActivation":last_activation,
-            "lastResumeHttpStatus":(last_status != 0).then_some(last_status),
-            "resumeRequests":counter(io,"resumeRequests")?,
-            "resumeAccepted":counter(io,"resumeAccepted")?,
-            "stopRequests":counter(io,"stopRequests")?,
-            "paused":paused, "generation":head.map_or(0,|p|p.generation),
-            "wakeAt":State::load(io)?.sleep_plan().and_then(|(_,at)|at)
-        });
+        status["lastActivation"] = json!(last_activation);
+        status["lastResumeHttpStatus"] = json!((last_status != 0).then_some(last_status));
         if let Some(id) = marker.filter(|id| valid_pause_id(id)) {
             status["pauseId"] = json!(id);
         }
-        if let Some(wake) = crate::wake::observation(io, &machine)? {
-            status["lastHomeWake"] = wake;
-        }
-        if let Some(at) = Attempt::load(io)?.and_then(|wake| wake.observation(io, &machine)) {
-            status["lastExternalWake"] = json!(at);
-        }
         Ok(status.to_string())
     }
-}
 
-impl Controller {
     async fn run_cycle(&self, io: &Io, trigger: Trigger) -> Result<Progress> {
         self.busy.set(true);
         self.ready_until.set(0);

@@ -175,11 +175,19 @@ fn digest(io: &Io, purpose: &str, values: &[&str]) -> String {
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
+pub fn active_count(io: &Io) -> Result<usize> {
+    Ok(Registry::read(io, false)?.map_or(0, |r| r.grants.iter().filter(|g| !g.invite).count()))
+}
+
 impl Registry {
     fn load(io: &Io) -> Result<Option<Self>> {
+        Self::read(io, true)
+    }
+
+    fn read(io: &Io, reset_stale: bool) -> Result<Option<Self>> {
         let machine = io.setting("BOAT_MACHINE_ID");
         if io.read("machine")?.as_deref() != Some(&machine) {
-            if io.read(KEY)?.is_some() {
+            if reset_stale && io.read(KEY)?.is_some() {
                 Self::default().save(io)?;
             }
             return Ok(None);
@@ -207,7 +215,7 @@ impl Registry {
                 scope,
                 ..Self::default()
             };
-            if !r.grants.is_empty() || !r.scope.is_empty() {
+            if reset_stale && (!r.grants.is_empty() || !r.scope.is_empty()) {
                 fresh.save(io)?;
             }
             return Ok(Some(fresh));
