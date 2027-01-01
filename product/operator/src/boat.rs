@@ -870,6 +870,25 @@ impl Boat {
         Ok(key)
     }
 
+    pub fn key_days(&self, id: &str, name: &str, key: &Key) -> Result<i64> {
+        let inventory = self.key_inventory(id)?;
+        let record = inventory
+            .record(id, name, Some(&key.id))?
+            .context("missing Worker key")?;
+        key.verify_record(record)?;
+        let expires = key_expiry(record)?;
+        if record["expired"] == true {
+            return Ok(0);
+        }
+        let remaining = expires - OffsetDateTime::now_utc();
+        // Round positive fractions up, so a valid key never looks expired.
+        Ok(remaining.whole_days()
+            + i64::from(
+                remaining.is_positive()
+                    && remaining != time::Duration::days(remaining.whole_days()),
+            ))
+    }
+
     pub fn verify_renewal_key(
         &self,
         id: &str,
@@ -880,22 +899,13 @@ impl Boat {
         let record = inventory
             .record(id, name, Some(&key.id))?
             .context("Boat did not list the renewal key")?;
-        let timestamp = |value: &Value| {
-            value
-                .as_str()
-                .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
-        };
         let created = timestamp(&record["createdAt"])
             .context("Boat renewal key creation time is missing or invalid")?;
-        let expires = timestamp(&record["expiresAt"])
-            .context("Boat renewal key must have a finite expiry")?;
+        let expires = key_expiry(record)?;
         ensure!(
             expires > OffsetDateTime::now_utc()
                 && expires > created
-                && expires - created <= time::Duration::days(30)
-                && record["scope"]
-                    .get("expiresAt")
-                    .is_none_or(|value| timestamp(value) == Some(expires)),
+                && expires - created <= time::Duration::days(30),
             "Boat renewal key must be active and scoped to at most 30 days"
         );
         self.verify_key(id, key, record)
@@ -1058,6 +1068,22 @@ fn scoped_key_id(id: &str) -> bool {
 
 fn valid_key_id(id: &str) -> bool {
     scoped_key_id(id) || (id.starts_with("sak_") && credential(id))
+}
+
+fn timestamp(value: &Value) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(value.as_str()?, &Rfc3339).ok()
+}
+
+fn key_expiry(record: &Value) -> Result<OffsetDateTime> {
+    let expires =
+        timestamp(&record["expiresAt"]).context("Boat renewal key must have a finite expiry")?;
+    ensure!(
+        record["scope"]
+            .get("expiresAt")
+            .is_none_or(|value| timestamp(value) == Some(expires)),
+        "Boat renewal key must be active and scoped to at most 30 days"
+    );
+    Ok(expires)
 }
 
 fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {

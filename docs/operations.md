@@ -346,6 +346,56 @@ the configured app URL. If activation remains unresolved, follow the
 recovery reconciliation below and keep the retired writer fenced. Taking
 the app origin back to workers.dev requires a separate managed transition.
 
+## Schedule a read-only check
+
+Run `op check` once as the control-host owner. A normal sleeping Home
+passes without a wake. Exit 1 flags warnings or errors, including the
+seven-day Worker key warning. Review the [JSON fields and thresholds](../product/operator/README.md#monitor-without-waking-home).
+For a separate decryption drill, run
+`op check --verify-backup --vault "$vault_bin"` after an independent
+export. It downloads the full chain without advancing the pin.
+
+For unattended monitoring, install these two user units under
+`~/.config/systemd/user/`. Replace the absolute paths with the installed
+operator, official Boat CLI and private state directory. Use the same
+personal sign-in and hold file as interactive maintenance.
+
+```ini
+# omb-check.service
+[Unit]
+Description=Read-only Home health check
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/opt/omb/omb-operator --state-dir %h/.local/state/omb/private --boat /usr/local/bin/boat check --warn-key-days 7
+```
+
+```ini
+# omb-check.timer
+[Unit]
+Description=Check Home every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=3m
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start omb-check.service
+systemctl --user enable --now omb-check.timer
+journalctl --user -u omb-check.service -n 10
+```
+
+Keep the user manager running for unattended checks. Connect failed units
+to your private alerting system. Review the owner journal after failures.
+A check during another operator command may report `busy`.
+
 ## Sleep, alarms and independent backups
 
 When native power reports idle, the Worker requests fresh, signed sleep
@@ -728,6 +778,34 @@ After confirmation is journaled, retry retirement or use normal fencing.
 Keep the upgraded operator once the journal has begun renewal. For
 Worker code rollback after a completed renewal, keep the current key
 and namespace.
+
+### Upgrade an awake Home on the same Boat
+
+Follow the [image upgrade procedure](../product/operator/README.md#upgrade-the-stock-home-image)
+with a compatible runtime, approved stock image digest, independently
+recoverable Vault key and at least one committed Worker backup. Confirm
+the previous release can still read the data after the change. Drain
+other writers and finish any key renewal or prior maintenance.
+
+```sh
+op upgrade-image --image "$image_ref" --vault "$vault_bin"
+op upgrade-image --image "$image_ref" --vault "$vault_bin" --confirm-upgrade
+op check --verify-backup --vault "$vault_bin"
+```
+
+The first invocation only prints the plan. Confirmation pulls the image
+before pausing, verifies the final Worker export and a separate fresh
+off-Boat Vault capture, then recreates Home with the existing mounts and
+sandbox settings. Keep the independent `pre-upgrade/` chain and receipt.
+The Worker pin stays authoritative for activation. After a successful
+switch, check the next protected sleep and wake and export the new pin.
+
+On failure, inspect `rollback` and `paused` in the JSON reply. A verified
+rollback still exits 1. If pause or rollback is uncertain, keep clients
+out and reconcile the exact container, configuration, freeze and Worker
+receipt before using [same-machine activation](#cancel-a-planned-pause-or-roll-back-code).
+Image rollback preserves the live data directory. It cannot undo data
+migrations or R2 writes.
 
 ### Cancel a planned pause or roll back code
 

@@ -25,6 +25,7 @@ expected_image = (
     "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:"
     "34cb29d2950ffb674a9a154d42986e7bede1a7cfddf909281fe158c59ae7b767"
 )
+expected_image = json.loads((root / "runtime.json").read_text()).get("image", expected_image)
 container_id = "f" * 64
 state = json.loads(state_file.read_text()) if state_file.exists() else None
 
@@ -123,6 +124,17 @@ elif action == "create":
     if cold:
         sys.exit(1)
     print(container_id)
+elif action == "stop":
+    assert args == ["--time", "60", container_id]
+    assert not state["state"]["Paused"]
+    state["state"].update(Running=False, Pid=0)
+    record("docker-actions", action)
+    save()
+elif action == "rm":
+    assert args == [container_id]
+    assert not state["state"]["Running"]
+    record("docker-actions", action)
+    state_file.unlink()
 elif action == "inspect":
     assert args[-1] == container_id
     print(json.dumps(state))

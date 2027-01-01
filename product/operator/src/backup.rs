@@ -314,24 +314,31 @@ impl Vault<'_> {
         self.verify_in(&self.root.join("archives"), pin)
     }
 
-    pub fn export(&self, edge: &Edge<'_>) -> Result<Pin> {
+    // Fetch even already-pinned generations from the Worker for an independent audit.
+    pub fn audit(&self, edge: &Edge<'_>) -> Result<(Pin, bool)> {
+        let prior = self.pin()?.context("missing independent pin")?;
         let remote = edge.head()?;
-        let prior = self.pin()?;
-        let last = prior.as_ref().map_or(0, |pin| pin.generation);
-        ensure!(remote.generation >= last, "Worker export head regressed");
-        if remote.generation == last {
-            ensure!(
-                prior.as_ref() == Some(&remote),
-                "Worker changed a pinned generation"
-            );
-            self.verify(&remote)?;
-            return Ok(remote);
-        }
+        ensure!(remote.generation >= prior.generation, "regressed head");
+        let staging = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        self.fetch(edge, staging.path(), &remote, 0)?;
+        let accepted = staging.path().join(format!("{}.ombv", prior.generation));
+        ensure!(
+            private::digest(private::file(&accepted)?)? == (prior.bytes, prior.sha256.clone()),
+            "pinned ancestor changed"
+        );
+        self.verify_in(staging.path(), &remote)?;
+        ensure!(remote == edge.head()?, "head moved during verification");
+        staging.close()?;
+        let current = remote == prior;
+        Ok((remote, current))
+    }
 
-        let staging = tempfile::tempdir_in(self.root)?;
+    fn fetch(&self, edge: &Edge<'_>, directory: &Path, remote: &Pin, last: u64) -> Result<()> {
         let auth = format!("Bearer {}", edge.export_key);
         for generation in 1..=remote.generation {
-            let staged = staging.path().join(format!("{generation}.ombv"));
+            let staged = directory.join(format!("{generation}.ombv"));
             if generation <= last {
                 let accepted = self.archive(generation);
                 private::file(&accepted)?;
@@ -351,10 +358,31 @@ impl Vault<'_> {
             } else {
                 MAX_ARTIFACT
             };
-            let download = request.download(staging.path(), max_bytes)?;
+            let download = request.download(directory, max_bytes)?;
             private::publish(download, &staged, false)?;
         }
 
+        Ok(())
+    }
+
+    pub fn export(&self, edge: &Edge<'_>) -> Result<Pin> {
+        let remote = edge.head()?;
+        let prior = self.pin()?;
+        let last = prior.as_ref().map_or(0, |pin| pin.generation);
+        ensure!(remote.generation >= last, "Worker export head regressed");
+        if remote.generation == last {
+            ensure!(
+                prior.as_ref() == Some(&remote),
+                "Worker changed a pinned generation"
+            );
+            self.verify(&remote)?;
+            return Ok(remote);
+        }
+
+        let staging = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(self.root)?;
+        self.fetch(edge, staging.path(), &remote, last)?;
         self.verify_in(staging.path(), &remote)?;
         let archives = self.root.join("archives");
         for generation in last + 1..=remote.generation {
@@ -399,4 +427,88 @@ pub fn binary(path: &Path) -> Result<PathBuf> {
         "expected a regular executable"
     );
     Ok(path)
+}
+
+// The Worker cannot publish a new generation during maintenance. Retain the
+// runtime's fresh candidate separately, never as the Worker's activation pin.
+impl crate::Operator {
+    pub fn capture_upgrade(&self, program: &Path, parent: &Pin) -> Result<u64> {
+        use serde_json::json;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let vault = self.vault(program);
+        let root = self.dir.join("pre-upgrade");
+        private::create_directory(&root)?;
+        let staging = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&root)?;
+        for generation in 1..=parent.generation {
+            let archive = vault.archive(generation);
+            private::file(&archive)?;
+            fs::hard_link(&archive, staging.path().join(format!("{generation}.ombv")))?;
+        }
+        let generation = parent
+            .generation
+            .checked_add(1)
+            .context("generation overflow")?;
+        let lease = crate::uuid()?.replace('-', "");
+        let host = self.machine().host.as_ref().context("missing host")?;
+        let auth = format!("Bearer {}", self.machine().runtime_token);
+        let cookie = format!("_port_auth={}", host.port_auth);
+        let headers = [
+            ("Cookie", cookie.as_str()),
+            ("Authorization", auth.as_str()),
+        ];
+        let post = |path: &str, body: Value, seconds| -> Result<Value> {
+            Request {
+                origin: &host.origin,
+                path,
+                headers: &headers,
+                body: Some(&body.to_string()),
+            }
+            .json_with_timeout(seconds)
+        };
+        crate::health_check::consent(self, parent)?;
+        let captured = (|| -> Result<Pin> {
+            let expires = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64 + 80_000;
+            let receipt = post(
+                "/_omb/prepare",
+                json!({"lease":lease,"generation":generation,
+                "parentSha256":parent.sha256,"expiresAt":expires}),
+                85,
+            )?;
+            ensure!(
+                receipt["lease"] == lease
+                    && receipt["expiresAt"] == expires
+                    && receipt["generation"] == generation,
+                "unexpected lease"
+            );
+            let pin: Pin = serde_json::from_value(receipt)?;
+            pin.validate()?;
+            let download = Request {
+                origin: &host.origin,
+                path: "/_omb/archive",
+                headers: &[headers[0], headers[1], ("X-Omb-Lease", &lease)],
+                body: None,
+            }
+            .download(staging.path(), pin.bytes)?;
+            private::publish(
+                download,
+                &staging.path().join(format!("{generation}.ombv")),
+                false,
+            )?;
+            Ok(pin)
+        })();
+        let thaw = post("/_omb/thaw", json!({"lease":lease}), 20)?;
+        ensure!(thaw["ok"] == true, "thaw failed");
+        let pin = captured?;
+        vault.verify_in(staging.path(), &pin)?;
+        private::write(&staging.path().join("receipt.json"), &pin)?;
+        fs::rename(
+            staging.path(),
+            root.join(format!("{generation}-{}", crate::uuid()?)),
+        )?;
+        private::sync(&root)?;
+        Ok(generation)
+    }
 }

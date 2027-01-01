@@ -189,7 +189,7 @@ impl Operator {
         }
     }
 
-    fn renewal_target(&self) -> Result<String> {
+    pub(crate) fn active_target(&self) -> Result<String> {
         let resumed_pause = match &self.state.maintenance {
             Maintenance::Unrequested
                 if self.machine().restore.is_none()
@@ -214,7 +214,7 @@ impl Operator {
     }
 
     fn prepare_renewal(&mut self) -> Result<()> {
-        let sandbox = self.renewal_target()?;
+        let sandbox = self.active_target()?;
         let inventory = self.boat.key_inventory(&sandbox)?;
         ensure!(self.owner_key_visible(&inventory)?, KEY_VISIBILITY);
         if self.machine().renewal.is_none() {
@@ -264,7 +264,7 @@ impl Operator {
     }
 
     fn stage_renewal(&mut self, reply: Value) -> Result<()> {
-        let sandbox = self.renewal_target()?;
+        let sandbox = self.active_target()?;
         let renewal = self.pending_renewal()?;
         let name = renewal.id.key_name(&self.machine().incarnation);
         let key = Key::from_reply(&sandbox, &name, &reply)?;
@@ -318,7 +318,7 @@ impl Operator {
             candidate.id == deployed_id,
             "the confirmed deployment must use the exact staged key ID"
         );
-        let sandbox = self.renewal_target()?;
+        let sandbox = self.active_target()?;
         let inventory = self.boat.key_inventory(&sandbox)?;
         self.current_key_visible(&inventory)?;
         self.boat.verify_renewal_key(

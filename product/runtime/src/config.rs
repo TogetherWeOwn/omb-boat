@@ -11,9 +11,15 @@ use subtle::ConstantTimeEq;
 
 pub const DEFAULT_PATH: &str = "/home/user/omb/runtime.json";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
+    #[serde(
+        default,
+        deserialize_with = "image",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub image: Option<String>,
     pub public_origin: String,
     pub boat_origin: String,
     pub data_dir: PathBuf,
@@ -26,6 +32,29 @@ pub struct Settings {
     pub home_env_file: PathBuf,
     pub vault_key_file: PathBuf,
     pub vault_bin: PathBuf,
+}
+
+pub const STOCK: &str = "ghcr.io/milind-soni/openmausbot-cloud-home";
+
+pub fn pinned(image: &str) -> bool {
+    image
+        .strip_prefix(STOCK)
+        .and_then(|s| s.strip_prefix("@sha256:"))
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f')))
+}
+
+fn image<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let image = String::deserialize(input)?;
+    if !pinned(&image) {
+        return Err(serde::de::Error::custom("expected pinned stock Home image"));
+    }
+    Ok(Some(image))
+}
+
+impl Settings {
+    pub fn image(&self) -> &str {
+        self.image.as_deref().unwrap_or(crate::container::IMAGE)
+    }
 }
 
 pub struct Origin {
@@ -50,6 +79,7 @@ impl Origin {
 }
 
 pub struct Config {
+    pub source: PathBuf,
     pub paths: Settings,
     pub public: Origin,
     pub boat: Origin,
@@ -109,6 +139,7 @@ impl Config {
         validate_home_env(&protected_file(&paths.home_env_file)?, &paths.public_origin)?;
         protected_metadata(&paths.vault_key_file)?;
         Ok(Self {
+            source: path.to_owned(),
             paths,
             public,
             boat,
@@ -133,7 +164,7 @@ fn protected_metadata(path: &Path) -> Result<fs::Metadata> {
     Ok(metadata)
 }
 
-fn protected_file(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn protected_file(path: &Path) -> Result<Vec<u8>> {
     ensure!(
         protected_metadata(path)?.len() <= 16_384,
         "runtime file is too large"

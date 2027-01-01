@@ -1,5 +1,6 @@
 mod config;
 mod container;
+mod image;
 mod maintenance;
 mod proxy;
 mod sandbox;
@@ -45,9 +46,31 @@ fn run() -> Result<()> {
         config = args.next().context(USAGE)?.into();
         action = args.next();
     }
+    if matches!(
+        action.as_deref().and_then(|a| a.to_str()),
+        Some("switch-image" | "rollback-image")
+    ) {
+        let old = args.next().context(USAGE)?;
+        let new = args.next().context(USAGE)?;
+        ensure!(
+            args.next().is_none() && config == Path::new(config::DEFAULT_PATH),
+            USAGE
+        );
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(image::change(
+                &config,
+                Path::new("docker"),
+                old.to_str().context(USAGE)?,
+                new.to_str().context(USAGE)?,
+                action.as_deref() == Some("rollback-image".as_ref()),
+            ));
+    }
     ensure!(args.next().is_none(), USAGE);
     match action.as_deref().and_then(|action| action.to_str()) {
         Some("--help" | "-h") => println!("{USAGE}"),
+        Some("image-info") => image::info(&config)?,
         Some("start") => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -144,9 +167,15 @@ async fn serve_until(
             Err(error) => return Err(error).context("could not take startup lock"),
         }
     }
+    let startup = FileLock(startup);
+    // A caller can load the old configuration and queue behind an image change.
+    ensure!(
+        Config::load(&config.source)?.paths == config.paths,
+        "configuration changed during startup"
+    );
     let lock = private_open(&config.paths.state_dir.join("runtime.lock"), false)?;
-    match lock.try_lock() {
-        Ok(()) => (),
+    let _lock = match lock.try_lock() {
+        Ok(()) => FileLock(lock),
         Err(std::fs::TryLockError::WouldBlock) => {
             let preserve_pause = (config.paths.files_mount || config.paths.sandbox)
                 && Journal::load(&config.paths.state_dir)?.is_some();
@@ -154,7 +183,7 @@ async fn serve_until(
             return ready(listen);
         }
         Err(error) => return Err(error).context("could not take supervisor lock"),
-    }
+    };
     let listener = TcpListener::bind(listen)
         .await
         .context("could not bind private runtime port")?;
@@ -174,12 +203,22 @@ async fn serve_until(
     }
     let config = Arc::new(config);
     let maintenance = Arc::new(Maintenance::new(config.clone(), container, recovery)?);
+    let control = image::listen(&config.paths.state_dir)?;
     ready(listener.local_addr()?)?;
     drop(startup);
     let proxy = Arc::new(Proxy::new(config, maintenance.clone(), home));
     tokio::select! {
         result = proxy.serve(listener) => result.context("runtime listener failed"),
+        result = image::shutdown(control, &maintenance) => result,
         () = maintenance.watch() => bail!("lease watchdog stopped"),
+    }
+}
+
+pub(crate) struct FileLock(pub(crate) File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
