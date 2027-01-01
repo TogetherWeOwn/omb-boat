@@ -79,6 +79,25 @@ impl SessionCookie {
         parse_session_cookie(header)
     }
 
+    /// Validate the shape of one request cookie without authenticating it.
+    pub fn valid_request_cookie(cookie: &str) -> bool {
+        let Some((name, token)) = cookie.split_once('=') else {
+            return false;
+        };
+        let Some((port, id)) = name
+            .strip_prefix("omb_session_")
+            .and_then(|name| name.split_once('_'))
+        else {
+            return false;
+        };
+        !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|number| number != 0)
+            && (1..=12).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            && valid_token(token, "omb_sess_")
+    }
+
     pub fn request_cookie(&self) -> &str {
         &self.cookie
     }
@@ -197,18 +216,7 @@ fn parse_session_cookie(value: &str) -> Result<SessionCookie, Error> {
 
     let mut parts = value.split(';').map(str::trim);
     let cookie = parts.next().ok_or(Error::InvalidSessionCookie)?;
-    let (name, token) = cookie.split_once('=').ok_or(Error::InvalidSessionCookie)?;
-    let (port, id) = name
-        .strip_prefix("omb_session_")
-        .and_then(|name| name.split_once('_'))
-        .ok_or(Error::InvalidSessionCookie)?;
-    if port.is_empty()
-        || !port.bytes().all(|b| b.is_ascii_digit())
-        || port.parse::<u16>().ok().filter(|port| *port > 0).is_none()
-        || !(1..=12).contains(&id.len())
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-        || !valid_token(token, "omb_sess_")
-    {
+    if !SessionCookie::valid_request_cookie(cookie) {
         return Err(Error::InvalidSessionCookie);
     }
 

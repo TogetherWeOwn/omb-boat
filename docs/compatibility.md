@@ -162,6 +162,12 @@ the `4e0eaa556301a05f2711eba6f79ff804c23f114c` source archive.
 | Sleep and user activity | Stock clients recognize HTTP `503` with `x-omb-cloud-power: asleep`. Renderers also receive a live `{ "kind": "power", "state": "sleeping" }` event. A pointer, key, focus or touch after that sends unmarked `GET /api/auth/session`. A separate renderer session lookup for the default bot is marked. Electron's `wakes: true` for opening a window is local to its fetch wrapper. Both forms of that health probe carry the same header on the wire. [cloud-power.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/lib/cloud-power.ts) [default-bot.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/lib/default-bot.ts) [home-ask.mjs](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/home-ask.mjs) [cloud-quiet-fetch.mjs](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/cloud-quiet-fetch.mjs) |
 | Native and relayed clients | The server's place proxy can send the marker with a bearer on reads such as `GET /api/instances`. The supplied archive documents Android event streaming and contains the Home-side session and ticket handling. It supplies no Android app sender that verifies this marker on Android polls. The edge tests a marked read with a registered phone bearer and tests the stock foreground pairing, read, event and logout shapes separately. [place-proxy.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/places/place-proxy.ts) [phone-push.md](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/phone-push.md) |
 
+On a 401 or a 403 that the renderer treats as a session refusal,
+`noteRefusedRequest` can issue `GET /api/auth/session` with
+`credentials: "same-origin"` and no background marker. The app
+coalesces overlapping diagnostics. A later refusal can trigger
+another when the first reports Home as unreachable. [api.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/state/api.ts) [session-ended.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/lib/session-ended.ts) [session.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/lib/session.ts)
+
 ### Edge scope
 
 The [Rust allowlist](../product/edge/src/quiet.rs) matches the observed
@@ -173,6 +179,16 @@ grant or the custom-origin desktop or phone grant. The desktop's own
 explicit lending checks still use their dedicated path. Ordinary reads
 send a single stock credential and preserve Home's session response.
 No lending session view or discovery lookup is needed.
+
+If an exact-origin owner login presents one well-formed stock cookie
+without a current local grant, the edge defers with `503 unconfirmed`
+without looking up Home or its power. Missing or ambiguous credentials
+and known cross-origin cookies retain their denial. An admitted
+renderer cookie read that loses its grant or gets a stock 401/403 also
+receives `503 unconfirmed` with no Home data. The owner profile's
+marked desktop session and discovery reads defer when their desktop
+grant ends. Foreground sign-in and native bearer authentication still
+report auth refusals directly.
 
 Other routes keep their normal admission. This includes inbox writes,
 pairing and invitations, team APIs, file or event streams, stream
@@ -199,7 +215,8 @@ Stock Home still runs its own session authentication while awake.
 authentication can persist last-seen data and can renew eligible
 sessions. The edge neither invokes a separate session check for these
 reads nor uses a quiet reply to extend its grant. Existing owner tabs
-register during a foreground reload. [cloud-power.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts) [sessions.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/sessions.ts) [request-auth.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/request-auth.ts)
+register during a foreground reload after upgrade, rollback or loss of
+the browser grant. Home still has to verify the stock session. [cloud-power.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts) [sessions.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/sessions.ts) [request-auth.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/request-auth.ts)
 
 ### Local evidence
 
@@ -214,6 +231,15 @@ delivered inside the Durable Object and defensive routing. These are
 workerd fixtures with synthetic Home and provider replies. Windows and
 Android binaries, a browser and the deployed lifecycle were outside this
 local verification.
+
+The stock refusal sequence also reproduced one resume on
+`757171f17f1fb3d15ae7dd6e913cfabf388fb1c8`, starting from a verified
+owner cookie with a stock session missing from the edge registry. The
+follow-up regressions observe zero resumes through repeated polls after
+an upgrade or simulated rollback. They also cover expiration,
+eviction, revocation during a read and upstream auth refusals. An
+explicit foreground reload still resumes Home once and restores
+quiet access after stock verification.
 
 ## Dependencies and limits
 

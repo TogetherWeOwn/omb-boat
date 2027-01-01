@@ -99,6 +99,30 @@ pub fn quiet_credential(
     Ok(allowed.then(|| cookie.to_owned()))
 }
 
+/// A valid edge owner with an old stock cookie can safely defer. This
+/// result carries no Home authority and requires no upstream lookup.
+#[wasm_bindgen]
+pub fn quiet_owner_can_defer(io: &Io, site: &str, cookies: &str) -> Result<bool> {
+    let Some(cookie) = phone::desktop_cookie(cookies) else {
+        return Ok(false);
+    };
+    if !omb_home::SessionCookie::valid_request_cookie(cookie)
+        || !auth::authorize(&io.setting("OWNER_KEY"), site, cookies, io.now() / 1000.)
+    {
+        return Ok(false);
+    }
+    let primary = io.setting("PUBLIC_ORIGIN");
+    let bookmark = io.setting("BOOKMARK_ORIGIN");
+    if site == primary {
+        Ok(!phone::browser_grant(io, &bookmark, cookie)?
+            && phone::desktop_session(io, cookie, false)?.is_none())
+    } else if site == bookmark {
+        Ok(!phone::browser_grant(io, &primary, cookie)?)
+    } else {
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -387,13 +387,26 @@ pub fn ingress(env: &Io, metadata: &str, check_registry: bool) -> Result<Route> 
     {
         return Ok(background);
     }
-    let cookie_read =
-        matches!(route, Route::Visit | Route::Desktop) && req.authorization.is_empty();
-    let bearer_read = route == Route::Device && phone::bearer(&req.authorization).is_some();
-    Ok(if (cookie_read || bearer_read) && req.quiet_read() {
-        Route::QuietRead
-    } else {
-        route
+    // A saved desktop's marked discovery loses the lending path when
+    // its grant ends, even if an earlier bookmark owner login remains.
+    let saved_discovery = route == Route::Visit
+        && !primary
+        && req.authorization.is_empty()
+        && req.method == "GET"
+        && req.path == crate::lending::DISCOVERY
+        && !req.content_encoding
+        && req.desktop_background_route() == Some(Route::DesktopBackground);
+    if saved_discovery {
+        return Ok(Route::QuietRead);
+    }
+    if !req.quiet_read() {
+        return Ok(route);
+    }
+    Ok(match route {
+        Route::Visit if !req.authorization.is_empty() => Route::Deny,
+        Route::Visit | Route::Desktop => Route::QuietRead,
+        Route::Device if phone::bearer(&req.authorization).is_some() => Route::QuietRead,
+        _ => route,
     })
 }
 

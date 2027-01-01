@@ -1,7 +1,7 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
-  quiet_credential, revoke_browser, wake_receipt } from "./pkg/omb_edge.js"
+  quiet_credential, quiet_owner_can_defer, revoke_browser, wake_receipt } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -214,6 +214,7 @@ async function jsonReply(response,limit) {
 
 const sessionPath="/api/auth/session"
 const discoveryPath="/.well-known/openmausbot/environment"
+const authRefused = status => status===401 || status===403
 
 async function quietRead(io,req,url) {
   const {origin,pathname}=url
@@ -221,13 +222,17 @@ async function quietRead(io,req,url) {
   const cookies=req.headers.get("cookie") || ""
   const credential=()=>quiet_credential(io,origin,cookies,authorization)
   const cookie=credential()
-  if (cookie===undefined) return denied()
+  if (cookie===undefined) return !authorization && quiet_owner_can_defer(io,origin,cookies)
+    ? powerUnavailable("unconfirmed") : denied()
+  // The renderer follows a cookie-auth refusal with an unmarked session
+  // probe. Defer an admitted cookie read if its credential stops working.
+  const lostCredential=()=>authorization ? denied() : powerUnavailable("unconfirmed")
   const signal=AbortSignal.any([req.signal,AbortSignal.timeout(pathname.endsWith("/job") ? 30_000 : 10_000)])
   if (signal.aborted) return powerUnavailable("unconfirmed")
   const ready=await io.controller.begin_background(io,pathname,true).catch(()=>null)
   if (!ready) return powerUnavailable(ready===null ? "unconfirmed" : "asleep")
   try {
-    if (credential()===undefined) return denied()
+    if (credential()===undefined) return lostCredential()
     if (!io.controller.background_available(io,true)) return powerUnavailable()
     signal.throwIfAborted()
     const headers=new Headers({accept:"application/json","accept-encoding":"gzip"})
@@ -237,10 +242,12 @@ async function quietRead(io,req,url) {
     const upstream=await proxy(new Request(req.url,{headers}),io.env,true,signal,true)
     const {response}=await jsonReply(upstream,4*1024*1024)
     signal.throwIfAborted()
-    if (credential()===undefined) return denied()
+    if (credential()===undefined) return lostCredential()
     if (!io.controller.background_available(io,false)) return powerUnavailable()
     // A redirect could turn a poll into a fresh unmarked request.
-    if (response.headers.has("location")) return powerUnavailable("unconfirmed")
+    if (response.headers.has("location") || (!authorization && authRefused(response.status))) {
+      return powerUnavailable("unconfirmed")
+    }
     return response
   } catch {
     return powerUnavailable("unconfirmed")
@@ -320,7 +327,14 @@ async function visit(io, req) {
   const path = url.pathname
   const route = classify(req,io.env,url,io)
   if (route===Route.Wake) return receiveWake(req,io.env,io)
-  if (route===Route.DesktopBackground || route===Route.DesktopStatus) return desktopBackground(io,req,route)
+  if (route===Route.DesktopBackground || route===Route.DesktopStatus) {
+    const response=await desktopBackground(io,req,route)
+    if (route===Route.DesktopBackground && req.method==="GET" && authRefused(response.status) &&
+        quiet_owner_can_defer(io,url.origin,req.headers.get("cookie") || "")) {
+      return powerUnavailable("unconfirmed")
+    }
+    return response
+  }
   if (route===Route.QuietRead) return quietRead(io,req,url)
   const redeem = route === Route.DesktopPair
   const desktop = route === Route.Desktop

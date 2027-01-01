@@ -84,6 +84,12 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
               this.write("pin/1",JSON.stringify(legacy))
               this.storage.kv.put("archive/"+legacy.lease+"/0",new Uint8Array(legacy.bytes).fill(41))
             }
+            if (${!!lab.rolledBackRegistry}) {
+              const prior=JSON.parse(this.read("phone/v1"))
+              delete prior.browsers
+              delete prior.browser_revision
+              super.write("phone/v1",JSON.stringify(prior))
+            }
           }
           async fetch(req) {
             const origin=new URL(req.url).origin
@@ -2191,6 +2197,57 @@ async function browserPolls(lab) {
     "content-type":"application/json","x-omb-background":"1"}}
 }
 
+// Stock api.ts notes an authentication refusal. session-ended.ts then
+// calls readSessionState(), which fetches the session without the marker.
+async function stockRefusalPoll(lab,cookie,path="/api/inbox") {
+  const headers={cookie,"sec-fetch-site":"same-origin","sec-fetch-dest":"empty"}
+  const r=await lab.mobile(path,{headers:{...headers,"content-type":"application/json","x-omb-background":"1"}})
+  await r.text()
+  if ([401,403].includes(r.status)) {
+    const diagnostic=await lab.mobile(sessionPath,{headers})
+    await diagnostic.text()
+  }
+  return [r.status,r.headers.get("x-omb-cloud-power")]
+}
+
+for (const rollback of [false,true]) test(
+  (rollback ? "a pre-rollback" : "an upgrade-era")+" browser cookie cannot wake sleeping Home through the stock refusal check",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const cookie=lab.owner.cookie+"; "+lab.session
+  if (rollback) await browserPolls(lab)
+  else {
+    // A non-root foreground request binds the machine without
+    // inserting a browser fingerprint for the pre-existing session.
+    const active=await lab.mobile(sessionPath,{headers:{cookie}})
+    assert.equal((await active.json()).owner,bindings.OWNER_EMAIL)
+  }
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  const status=await lab.status()
+  assert.equal(status.stopRequests,1)
+  lab.rolledBackRegistry=rollback
+  await lab.restart()
+  const before=lab.calls.length
+  const replies=[]
+  for (const path of ["/api/inbox",sessionPath,"/api/inbox"]) {
+    replies.push(await stockRefusalPoll(lab,cookie,path))
+  }
+  assert.equal((await lab.status()).resumeRequests,0)
+  assert.equal((await lab.status()).visits,status.visits)
+  assert.equal(lab.calls.length,before)
+  assert.deepEqual(replies,Array(3).fill([503,"unconfirmed"]))
+  const foreground=()=>lab.mobile("/",{headers:{cookie},redirect:"manual"})
+  const waking=await foreground()
+  assert.equal(waking.status,503)
+  await waking.text()
+  assert.equal((await lab.status()).resumeRequests,1)
+  lab.machine.state="idle"
+  const loaded=await foreground()
+  assert.equal(loaded.status,200)
+  await loaded.text()
+  assert.deepEqual(await stockRefusalPoll(lab,cookie),[200,null])
+})
+
 test("stock browser polls leave Home's activity and edge storage alone",async t=>{
   const lab=await phoneFixture(t,{ownerProfile:true})
   const renderer=await browserPolls(lab)
@@ -2276,7 +2333,8 @@ test("only current origin-bound browser, desktop and phone grants enter quiet re
   ]) {
     const before=lab.calls.length
     const r=await lab.mobile(path,{headers:{...headers,"x-omb-background":"1",
-      "x-omb-probe":"address","x-omb-cloud-power":"asleep","x-omb-runtime":"forged","x-openmausbot-companion":"forged"}})
+      "x-omb-probe":"address","x-omb-cloud-power":"asleep","x-omb-runtime":"forged",
+      "x-omb-edge-received-at":"1","x-omb-cloud-signature":"forged","x-openmausbot-companion":"forged"}})
     assert.equal(r.status,200)
     assert.equal(r.headers.has("set-cookie"),false)
     await r.text()
@@ -2288,13 +2346,17 @@ test("only current origin-bound browser, desktop and phone grants enter quiet re
     assert.equal(sent.get("x-omb-background"),"1")
     assert.equal(sent.get("authorization"),bearer)
     assert.equal(sent.get("cookie"),[cookie,"_port_auth=synthetic-port"].filter(Boolean).join("; "))
-    for (const name of ["x-omb-probe","x-omb-cloud-power","x-openmausbot-companion"]) assert.equal(sent.has(name),false)
+    for (const name of ["x-omb-probe","x-omb-cloud-power","x-omb-edge-received-at",
+      "x-omb-cloud-signature","x-openmausbot-companion"]) assert.equal(sent.has(name),false)
   }
   const operator=await lab.login()
   const before=lab.calls.length
   const bad=[
     [bookmark,{cookie:lab.owner.cookie}], [bookmark,{cookie:lab.session}],
     [bookmark,{cookie:browser.cookie+"; "+desktopCookie}], [bookmark,{cookie:browser.cookie+"x"}],
+    [bookmark,{cookie:browser.cookie.replace("8799_","bad_")}],
+    [bookmark,{cookie:operator.cookie+"; "+lab.session}],
+    [bookmark,{cookie:browser.cookie,...phoneHeaders}],
     [bookmark,{cookie:browser.cookie,origin:"https://other.example.com"}],
     [bookmark,{...browser,"sec-fetch-site":"cross-site"}],
     [bookmark,{authorization:"Bearer omb_sess_"+key}], [bookmark,{...phoneHeaders,cookie:desktopCookie}],
@@ -2373,25 +2435,32 @@ test("quiet responses cannot renew or outlive a revoked browser grant",async t=>
     assert.equal(lab.calls.at(-1).headers.has("x-omb-background"),false)
   } finally { release.resolve() }
   const refused=await poll
-  assert.equal(refused.status,403)
+  assert.equal(refused.status,503)
+  assert.equal(refused.headers.get("x-omb-cloud-power"),"unconfirmed")
   assert.equal(refused.headers.has("set-cookie"),false)
   await refused.text()
   const before=lab.calls.length
-  const retry=await lab.mobile("/api/inbox",renderer)
-  assert.equal(retry.status,403)
-  await retry.text()
+  assert.deepEqual(await stockRefusalPoll(lab,renderer.headers.cookie),[503,"unconfirmed"])
   assert.equal(lab.calls.length,before)
 })
 
-test("an existing browser session can regain quiet access on a foreground reload",async t=>{
+for (const cause of ["expiry","eviction"]) test(
+  "an existing browser session can regain quiet access after registry "+cause,async t=>{
   const lab=await phoneFixture(t,{ownerProfile:true})
   const renderer=await browserPolls(lab)
-  lab.machine.archiveAfter=new Date(Date.now()+4501000).toISOString()
-  await lab.restart(3601000)
+  if (cause==="expiry") {
+    lab.machine.archiveAfter=new Date(Date.now()+4501000).toISOString()
+    await lab.restart(3601000)
+  } else {
+    const original=lab.session
+    for (let index=0;index<32;index++) {
+      lab.session=original.split("=")[0]+"=omb_sess_"+Buffer.alloc(32,64+index).toString("base64url")
+      await browserPolls(lab)
+    }
+    lab.session=original
+  }
   const before=lab.calls.length
-  const expired=await lab.mobile("/api/inbox",renderer)
-  assert.equal(expired.status,403)
-  await expired.text()
+  assert.deepEqual(await stockRefusalPoll(lab,renderer.headers.cookie),[503,"unconfirmed"])
   assert.equal(lab.calls.length,before)
   const root=await lab.mobile("/",{headers:{cookie:renderer.headers.cookie},redirect:"manual"})
   assert.equal(root.status,200)
@@ -2401,6 +2470,31 @@ test("an existing browser session can regain quiet access on a foreground reload
   assert.equal(quiet.status,200)
   await quiet.text()
   assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),"1")
+})
+
+test("stock auth refusals on admitted cookie reads stay quiet without hiding phone refusals",async t=>{
+  const lab=await lendingFixture(t,{ownerProfile:true})
+  const owner=lab.owner.cookie+"; "+lab.session
+  await lab.open()
+  lab.expectedPair=byQr
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  let refusal=401
+  lab.onHome=(_req,url)=>url.pathname==="/api/inbox"
+    ? Response.json({code:"session_expired"},{status:refusal}) : undefined
+  const initial=await lab.status()
+  lab.noWrites=true
+  await lab.restart()
+  for (const status of [401,403]) {
+    refusal=status
+    for (const cookie of [owner,desktopCookie,lab.owner.cookie+"; "+desktopCookie]) {
+      assert.deepEqual(await stockRefusalPoll(lab,cookie),[503,"unconfirmed"])
+    }
+    const phone=await lab.mobile("/api/inbox",{headers:{...phoneHeaders,"x-omb-background":"1"}})
+    assert.equal(phone.status,status)
+    await phone.text()
+  }
+  assert.equal((await lab.status()).visits,initial.visits)
+  assert.equal((await lab.status()).resumeRequests,initial.resumeRequests)
 })
 
 test("a background marker cannot change write, event or restricted route admission",async t=>{
@@ -2419,6 +2513,7 @@ test("a background marker cannot change write, event or restricted route admissi
   for (const [path,options] of [
     ["/api/inbox/read-all",{method:"POST",headers:{origin:bookmark}}],
     ["/api/events",{}],
+    ["/api/inbox?",{}],
     ["/api/inbox?ticket=unrecognized",{}],
     ["/api/inbox",{headers:{"x-omb-background":"1, 1"}}],
   ]) {
@@ -2567,10 +2662,18 @@ test("a bookmark owner cookie cannot extend a desktop grant after expiry or revo
     }
     const prior=lab.calls.length
     const marked=await lab.mobile(sessionPath,withOwner(lab,desktopBackground))
-    assert.equal(marked.status,ended==="live expiry" ? 401 : 403)
+    assert.equal(marked.status,503)
+    assert.equal(marked.headers.get("x-omb-cloud-power"),"unconfirmed")
+    await marked.text()
     if (ended==="live expiry") assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),"1")
     else assert.equal(lab.calls.length,prior)
     const before=lab.calls.length
+    assert.deepEqual(await stockRefusalPoll(lab,lab.owner.cookie+"; "+desktopCookie),[503,"unconfirmed"])
+    const descriptor=await lab.mobile(discovery,withOwner(lab,desktopBackground))
+    assert.equal(descriptor.status,503)
+    assert.equal(descriptor.headers.get("x-omb-cloud-power"),"unconfirmed")
+    await descriptor.text()
+    assert.deepEqual(await stockRefusalPoll(lab,desktopCookie),[403,null])
     assert.equal((await lab.mobile(sessionPath,desktopBackground)).status,403)
     assert.equal(lab.calls.length,before)
   }
@@ -2603,6 +2706,9 @@ test("root recovers via verified browser owner bootstrap when an edge desktop gr
     }
     const before=lab.calls.length
     assert.equal((await lab.mobile(sessionPath,desktopStatus)).status,403)
+    const calls=lab.calls.length
+    assert.deepEqual(await stockRefusalPoll(lab,lab.owner.cookie+"; "+desktopCookie),[503,"unconfirmed"])
+    assert.equal(lab.calls.length,calls)
     assert.equal(lab.calls.length,before)
     // Wrong owner, guest, or team sessions still fail closed on the root pre-check.
     for (const bad of [
