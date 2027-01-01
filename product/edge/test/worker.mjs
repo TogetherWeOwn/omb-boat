@@ -2929,6 +2929,36 @@ test("limit-resets gates idle and cooldown polls across restarts and fences slee
   lab.power={idle:true,busy:[]}
   await lab.tick()
   assert.equal((await lab.status()).stopRequests,1)
+
+  // Reconcile the stop into Asleep, wake Home (now with a committed backup head),
+  // trigger a 502-interrupted refresh, pause and reactivate the same machine, and
+  // verify both fence and cooldown remain enforced.
+  await lab.tick()
+  assert.equal((await lab.owner("/app")).status,503)
+  lab.machine.state="idle"
+  lab.power={idle:false,busy:["recent-activity"]}
+  assert.equal((await lab.owner("/app")).status,200)
+  lab.onHome=(_req,url)=>url.pathname==="/api/limit-resets"
+    ? new Response("upstream failed",{status:502}) : undefined
+  assert.equal((await lab.mobile("/api/limit-resets",renderer)).status,502)
+  lab.onHome=undefined
+  const paused=await lab.admin("pause",{})
+  assert.equal(paused.status,200)
+  const {pauseId}=await paused.json()
+  const {generation,sha256}=await (await lab.admin("export/head")).json()
+  const reactivated=await lab.admin("activate",{
+    generation,sha256,boatMachineId:bindings.BOAT_MACHINE_ID,pauseId,
+  })
+  assert.equal(reactivated.status,200)
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
+  before=lab.calls.length
+  const afterReactivate=await lab.mobile("/api/limit-resets",renderer)
+  assert.equal(afterReactivate.status,503)
+  assert.equal(afterReactivate.headers.get("x-omb-cloud-power"),"unconfirmed")
+  await afterReactivate.text()
+  assert.equal(lab.calls.length,before)
 })
 
 for (const failStatus of [502,504]) test(

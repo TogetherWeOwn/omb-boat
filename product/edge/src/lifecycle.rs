@@ -912,8 +912,10 @@ impl Controller {
         }
         let initial = serde_json::to_string(&State::default()).map_err(|_| JsValue::NULL)?;
         ledger::observe(io, false)?;
-        clear_deadline(io, LIMIT_RESET_NEXT_KEY)?;
-        clear_deadline(io, LIMIT_RESET_FENCE_KEY)?;
+        if previous != *id {
+            clear_deadline(io, LIMIT_RESET_NEXT_KEY)?;
+            clear_deadline(io, LIMIT_RESET_FENCE_KEY)?;
+        }
         io.commit_activation(&previous, id, &receipt, &initial)?;
         Ok(reply)
     }
