@@ -1496,10 +1496,14 @@ async fn sandbox_rejects_missing_or_weakened_docker_settings() {
         ("/sandbox/init", Value::Null),
         ("/sandbox/init", json!(false)),
         ("/sandbox/shm", json!(64 * 1024 * 1024)),
-        ("/sandbox/cap_add/4", json!("SYS_ADMIN")),
+        ("/sandbox/cap_add/5", json!("SYS_ADMIN")),
         (
             "/sandbox/cap_add",
-            json!(["CHOWN", "SETUID", "SETGID", "KILL"]),
+            json!(["CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID", "KILL"]),
+        ),
+        (
+            "/sandbox/cap_add",
+            json!(["CHOWN", "SETUID", "SETGID", "KILL", "SYS_CHROOT"]),
         ),
         ("/sandbox/cap_drop", json!(["NET_RAW"])),
     ] {

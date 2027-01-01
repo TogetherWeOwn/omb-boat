@@ -26,12 +26,15 @@ passes a fixed set of server environment names.
 [Cloud Home bootstrap](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-home-start.ts)
 
 The Boat profile trial used the [pinned policies](../product/runtime/sandbox/README.md),
-Docker init, 512 MiB of shared memory, no new privileges and the five
+Docker init, 512 MiB of shared memory, no new privileges and the six
 capabilities listed in the [runtime reference](../product/runtime/README.md#container-sandbox).
 Chrome as `maus` exited zero with the sandbox enabled. Stock reported
-`box: "bwrap"`, `seccomp: "on"` and 33/34 checks. Chrome's `chroot`
+`box: "bwrap"`, `seccomp: "on"` and 33/34 checks (33/33 in live runtime
+verification). Chrome's `chroot`
 failed when the trial dropped `SYS_CHROOT`, which is a condition in the
-pinned seccomp policy.
+pinned seccomp policy, and restarting against an existing `0700` `/data` bind
+mount failed without `DAC_OVERRIDE` because `access(2)` checks `ruid=0` while
+`cloud-home-start` prepares the volume under `seteuid(maus)`.
 
 On a cold resume of that Boat, AppArmor's boot service ran before Boat
 restored the custom profile file. Loading the profile repaired Docker

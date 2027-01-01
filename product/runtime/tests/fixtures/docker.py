@@ -105,7 +105,7 @@ elif action == "create":
         ]
         assert flag("--cap-drop") == "ALL"
         caps = [args[i+1] for i, v in enumerate(args) if v == "--cap-add"]
-        assert caps == ["CHOWN", "SETUID", "SETGID", "KILL", "SYS_CHROOT"]
+        assert caps == ["CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID", "KILL", "SYS_CHROOT"]
         assert "--privileged" not in args
         compact = json.dumps(json.loads((root / "pinned-seccomp.json").read_text()),
                              separators=(",", ":"), ensure_ascii=False)

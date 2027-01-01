@@ -8,7 +8,14 @@ const APPARMOR: &str = "omb-home-narrow";
 const APPARMOR_OPT: &str = "apparmor=omb-home-narrow";
 const NNP_OPT: &str = "no-new-privileges=true";
 const SHM_BYTES: u64 = 512 * 1024 * 1024;
-const CAPS: [&str; 5] = ["CHOWN", "SETUID", "SETGID", "KILL", "SYS_CHROOT"];
+const CAPS: [&str; 6] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "SETUID",
+    "SETGID",
+    "KILL",
+    "SYS_CHROOT",
+];
 const SECCOMP: &str = include_str!("../sandbox/seccomp-omb-home.json");
 
 static SECCOMP_OPT: LazyLock<String> = LazyLock::new(|| {
@@ -45,7 +52,9 @@ pub fn configure(command: &mut Command) {
         "--cap-drop",
         "ALL",
     ]);
-    // Docker's seccomp profile gates chroot on the initial capability set.
+    // Docker's seccomp profile gates chroot on the initial capability set, and
+    // stock cloud-home-start checks the marker via access(2) as ruid=0 on the
+    // owner-only 0700 /data bind mount before spawning unprivileged maus children.
     for cap in CAPS {
         command.args(["--cap-add", cap]);
     }

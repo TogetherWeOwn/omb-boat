@@ -47,9 +47,13 @@ during the [same-Boat upgrade](../operator/README.md#enable-the-container-sandbo
 
 Sandboxed Home uses the [pinned upstream profiles](sandbox/README.md),
 Docker init, 512 MiB of shared memory and no new privileges. It drops all
-Docker capabilities and adds `CHOWN`, `SETUID`, `SETGID`, `KILL` and
-`SYS_CHROOT`. Docker evaluates the seccomp profile's `chroot` rule against
-that initial capability set. The profile pair permits nested user namespaces
+Docker capabilities and adds `CHOWN`, `DAC_OVERRIDE`, `SETUID`, `SETGID`,
+`KILL` and `SYS_CHROOT`. Docker evaluates the seccomp profile's `chroot` rule
+against that initial capability set, and stock `cloud-home-start` checks the
+volume marker via `access(2)` as `ruid=0` on the owner-only `0700` `/data`
+bind mount before dropping to unprivileged `maus` children (which run with an
+empty capability set; `seccomp-omb-home.json` unlocks no extra syscalls for
+`DAC_OVERRIDE`). The profile pair permits nested user namespaces
 for stock Chrome and bubblewrap. The AppArmor policy supplies restrictions
 for the paths exposed by Docker's `systempaths=unconfined`.
 
