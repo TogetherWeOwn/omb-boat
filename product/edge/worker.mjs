@@ -4,7 +4,7 @@ import { initSync, export_head, export_archive, session, Controller, Route, ingr
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
   quiet_credential, quiet_owner_can_defer, browser_reload_hint, revoke_browser, wake_receipt,
   link_capture, link_discovery, link_file_limit, link_finish, link_goodbye, link_level, link_live,
-  link_owner, link_pair_peer, link_revision, link_revoke_owner, link_spend } from "./pkg/omb_edge.js"
+  link_owner, link_pair_peer, link_revision, link_revoke_owner, link_spend, link_unlink } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -337,6 +337,7 @@ function boundedWarning(event,stage) {
 }
 const quietWarning=stage=>boundedWarning("quiet_read_failed",stage)
 const pageWarning=stage=>boundedWarning("page_read_failed",stage)
+const linkWarning=stage=>boundedWarning("bot_link_failed",stage)
 
 async function quietRead(io,req,url) {
   const {origin,pathname}=url
@@ -483,7 +484,12 @@ async function botLink(io,req,url,route) {
       ? await (sync ? io.controller.begin_link_sync(io,url.pathname)
         : io.controller.begin_background(io,url.pathname,true))
       : await io.controller.cycle(io,true) && io.controller.begin_page_read(io)
-  } catch { return powerUnavailable("unconfirmed") }
+  } catch (stage) {
+    if (!req.signal.aborted) {
+      linkWarning(stage==="provider" || stage==="power" ? stage : "provider")
+    }
+    return powerUnavailable("unconfirmed")
+  }
   if (!ready) return powerUnavailable()
 
   const abort=new AbortController()
@@ -493,6 +499,7 @@ async function botLink(io,req,url,route) {
   let tooLarge=false
   let pairingPeer
   let timer
+  let stage="storage"
   const release=()=>{
     clearTimeout(timer)
     io.linkRequests.delete(active)
@@ -518,6 +525,7 @@ async function botLink(io,req,url,route) {
     if (auth) headers.set("authorization",auth)
     let body
     if (sending) {
+      stage="body"
       const limit=sync ? 4*1024*1024 : 16*1024
       if (overLimit(req.headers,limit)) return linkReply(413)
       try { body=await bounded(req.body?.pipeThrough(capped(limit,()=>{tooLarge=true}),{signal}),limit) }
@@ -527,12 +535,14 @@ async function botLink(io,req,url,route) {
         throw error
       }
     } else if (upload) {
+      stage="body"
       body=req.body?.pipeThrough(capped(linkFileLimit,()=>{
         tooLarge=true
         abort.abort("too large")
       }),{signal})
     }
     signal.throwIfAborted()
+    stage="storage"
     if (owner ? !cookie() : auth && !invite && live()===undefined) return linkReply(403)
     if (!io.controller.link_available(io)) return powerUnavailable()
     let pairingBody
@@ -547,8 +557,10 @@ async function botLink(io,req,url,route) {
       io.linkPairings.add(peer)
       pairingPeer=peer
     }
+    stage="home"
     const request=new Request(req.url,{method:req.method,headers,body})
     const response=await proxy(request,io.env,{native:!owner,signal,background,botLink:true})
+    stage="response"
     const discard=reply=>{
       response.body?.cancel().catch(()=>{})
       return reply
@@ -581,7 +593,9 @@ async function botLink(io,req,url,route) {
       return reply.response
     }
     if (unlink && response.ok) {
-      link_revoke_owner(io,"",url.searchParams.get("computer") || "")
+      stage="storage"
+      const peer=url.searchParams.get("computer")
+      link_unlink(io,peer ? peer : undefined)
       io.abort_revoked_links()
     }
     if (discovery) {
@@ -606,6 +620,9 @@ async function botLink(io,req,url,route) {
   } catch {
     if (tooLarge) return upload ? fileTooLarge() : linkReply(413)
     if (abort.signal.reason==="revoked" || abort.signal.reason==="expired") return linkReply(403)
+    if (abort.signal.reason!=="asleep" && !req.signal.aborted) {
+      linkWarning(abort.signal.reason==="timeout" ? "timeout" : stage)
+    }
     return powerUnavailable(abort.signal.reason==="asleep" ? "asleep" : "unconfirmed")
   } finally {
     if (!streaming) {
@@ -704,7 +721,7 @@ async function visit(io, req) {
   if ((desktop || route===Route.Visit) && !auth &&
       ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
        (path===sessionPath && authRefused(response.status)))) {
-    link_revoke_owner(io,req.headers.get("cookie") || "",undefined)
+    link_revoke_owner(io,req.headers.get("cookie") || "")
     io.abort_revoked_links()
   }
   if (device && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||

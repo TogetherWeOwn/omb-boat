@@ -6,6 +6,7 @@ use crate::{
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use wasm_bindgen::prelude::*;
 
 pub const PAIR: &str = "/api/bot-link/pair";
@@ -178,6 +179,9 @@ impl Registry {
     fn load(io: &Io) -> Result<Option<Self>> {
         let machine = io.setting("BOAT_MACHINE_ID");
         if io.read("machine")?.as_deref() != Some(&machine) {
+            if io.read(KEY)?.is_some() {
+                Self::default().save(io)?;
+            }
             return Ok(None);
         }
         let scope = digest(
@@ -199,10 +203,14 @@ impl Registry {
             .map_err(|_| JsValue::NULL)?
             .unwrap_or_default();
         if r.scope != scope {
-            return Ok(Some(Self {
+            let fresh = Self {
                 scope,
                 ..Self::default()
-            }));
+            };
+            if !r.grants.is_empty() || !r.scope.is_empty() {
+                fresh.save(io)?;
+            }
+            return Ok(Some(fresh));
         }
         r.prune(io.ms());
         Ok(Some(r))
@@ -220,7 +228,11 @@ impl Registry {
     }
 
     fn insert(&mut self, grant: Grant) -> bool {
-        if self.grants.iter().any(|g| g.digest == grant.digest) {
+        if self
+            .grants
+            .iter()
+            .any(|g| bool::from(g.digest.as_bytes().ct_eq(grant.digest.as_bytes())))
+        {
             return false;
         }
         // There is one accepted link per peer at Home, even across origins.
@@ -235,9 +247,11 @@ impl Registry {
 
     fn find(&self, io: &Io, site: &str, auth: &str, invite: bool) -> Option<usize> {
         let tag = digest(io, "bearer", &[phone::bearer(auth)?]);
-        self.grants
-            .iter()
-            .position(|g| g.site == site && g.digest == tag && g.invite == invite)
+        self.grants.iter().position(|g| {
+            g.site == site
+                && bool::from(g.digest.as_bytes().ct_eq(tag.as_bytes()))
+                && g.invite == invite
+        })
     }
 
     fn revision(&self) -> String {
@@ -373,22 +387,37 @@ pub fn link_finish(io: &Io, site: &str, auth: &str, revoke: bool) -> Result<bool
     Ok(true)
 }
 
-/// Owner unlink applies to the peer at Home regardless of where it was paired.
-/// Logout applies to every link and invite issued by the departing cookie.
+/// Owner unlink applies to the named peer (or all peers when absent) at Home.
+/// A targeted unlink with a malformed peer ID leaves unrelated grants untouched.
 #[wasm_bindgen]
-pub fn link_revoke_owner(io: &Io, cookies: &str, peer: Option<String>) -> Result<()> {
+pub fn link_unlink(io: &Io, peer: Option<String>) -> Result<()> {
     let Some(mut r) = Registry::load(io)? else {
         return Ok(());
     };
     if let Some(peer) = peer {
-        r.grants.retain(|g| peer_id(&peer) && g.peer != peer);
-    } else {
-        let Some(cookie) = phone::desktop_cookie(cookies) else {
+        if !peer_id(&peer) {
             return Ok(());
-        };
-        let issuer = digest(io, "issuer", &[cookie]);
-        r.grants.retain(|g| g.issuer != issuer);
+        }
+        r.grants.retain(|g| g.peer != peer);
+    } else {
+        r.grants.clear();
     }
+    // Fence a pair response already in flight, even if no grant exists yet.
+    r.revision = r.revision.checked_add(1).ok_or(JsValue::NULL)?;
+    r.save(io)
+}
+
+/// Logout applies to every link and invite issued by the departing cookie.
+#[wasm_bindgen]
+pub fn link_revoke_owner(io: &Io, cookies: &str) -> Result<()> {
+    let Some(mut r) = Registry::load(io)? else {
+        return Ok(());
+    };
+    let Some(cookie) = phone::desktop_cookie(cookies) else {
+        return Ok(());
+    };
+    let issuer = digest(io, "issuer", &[cookie]);
+    r.grants.retain(|g| g.issuer != issuer);
     // Fence a pair response already in flight, even if no grant exists yet.
     r.revision = r.revision.checked_add(1).ok_or(JsValue::NULL)?;
     r.save(io)

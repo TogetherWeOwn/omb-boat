@@ -3780,6 +3780,7 @@ function installBotLink(lab) {
   lab.onHome=async(req,url)=>{
     const call=lab.calls.at(-1)
     if (url.pathname===discovery && call.headers.get("x-omb-background")==="1") {
+      assert.equal(req.method,"GET")
       assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
       assert.equal(req.headers.has("authorization"),false)
       return Response.json({environmentId:linkPlace.id,label:"private label",platform:"linux",version:"0.1.227",
@@ -3790,9 +3791,15 @@ function installBotLink(lab) {
     if (override) return override
     if (url.pathname===linkPairPath) {
       if (req.method==="DELETE") return Response.json({ok:true})
-      const {invite}=JSON.parse(call.body)
+      assert.equal(req.method,"POST")
+      const parsed=JSON.parse(call.body)
+      assert.equal(typeof parsed.computer?.id,"string")
+      assert.ok(parsed.computer.id.length>0)
+      assert.equal(typeof parsed.computer?.name,"string")
+      assert.equal(typeof parsed.name,"string")
+      if (parsed.invite) assert.equal(parsed.kind,"server")
       const token="omb_sess_"+randomBytes(32).toString("base64url")
-      return Response.json(invite
+      return Response.json(parsed.invite
         ? {invite:token,place:linkPlace,expiresInMs:600000}
         : {token,place:linkPlace})
     }
@@ -3852,17 +3859,22 @@ test("bot-link captures only successful stock owner pairing and keeps its digest
   assert.equal(sent.headers.get("x-omb-runtime"),bindings.RUNTIME_TOKEN)
   assert.equal((await lab.status()).visits,before.visits)
 
+  const leaked="omb_sess_"+randomBytes(32).toString("base64url")
+  const leakedInvite="omb_sess_"+randomBytes(32).toString("base64url")
   for (const [status,answer,expected] of [
-    [403,{error:"owner refused",token:paired.token},403],
+    [403,{error:"owner refused",token:leaked},403],
     [200,{token:"invalid",place:linkPlace},502],
-    [200,{invite:paired.token,place:linkPlace,expiresInMs:600000},502],
+    [200,{invite:leakedInvite,place:linkPlace,expiresInMs:600000},502],
   ]) {
     lab.onLink=()=>Response.json(answer,{status})
     const reply=await lab.owner(linkPairPath,jsonPost(linkBody,{cookie:lab.owner.cookie+"; "+lab.session,origin}))
     assert.equal(reply.status,expected)
     await reply.text()
   }
+  lab.onLink=null
   assert.equal((await lab.registry()).grants.length,1)
+  assert.equal((await lab.send(linkSyncPath,linkSync(leaked))).status,403)
+  assert.equal((await lab.send(linkPairPath,jsonPost(serverBody,linkAuth(leakedInvite)))).status,403)
 })
 
 test("paired desktop can issue a bot-link token at the bookmark without an edge owner cookie",async t=>{
@@ -3971,13 +3983,32 @@ test("bot-link grants fail closed on peer replacement, unlink, goodbye, logout a
   assert.equal((await sync(replaced)).status,403)
   const otherBody={...linkBody,computer:{...linkPeer,id:"other-peer"}}
   const {token:other}=await lab.pair(otherBody)
+  // A malformed targeted unlink leaves unrelated peers intact.
+  const malformedUnlink=await lab.owner(linkPairPath+"?"+new URLSearchParams({computer:"x".repeat(201)}),{
+    method:"DELETE",headers:{cookie:lab.owner.cookie+"; "+lab.session,origin,...linkBackground},
+  })
+  assert.equal(malformedUnlink.status,200)
+  await malformedUnlink.text()
+  assert.equal((await sync(unlinked)).status,200)
+  assert.equal((await sync(other)).status,200)
   await (await lab.unlink()).text()
   assert.equal((await sync(unlinked)).status,403)
   assert.equal((await sync(other)).status,200)
-  const bye=await lab.send(linkSyncPath,linkSync(other,{payload:{ack:0,frames:[{t:"bye"}],wait:0}}))
+  // Unlink-all (no computer query parameter) revokes every active grant.
+  const {token:another}=await lab.pair()
+  const unlinkAll=await lab.owner(linkPairPath,{
+    method:"DELETE",headers:{cookie:lab.owner.cookie+"; "+lab.session,origin,...linkBackground},
+  })
+  assert.equal(unlinkAll.status,200)
+  await unlinkAll.text()
+  assert.equal((await lab.registry()).grants.length,0)
+  assert.equal((await sync(another)).status,403)
+  assert.equal((await sync(other)).status,403)
+  const {token:byePeer}=await lab.pair(otherBody)
+  const bye=await lab.send(linkSyncPath,linkSync(byePeer,{payload:{ack:0,frames:[{t:"bye"}],wait:0}}))
   assert.equal(bye.status,200)
   await bye.text()
-  assert.equal((await sync(other)).status,403)
+  assert.equal((await sync(byePeer)).status,403)
 
   for (const status of [401,403]) {
     const {token}=await lab.pair()
@@ -4054,10 +4085,17 @@ test("bot-link evicts the oldest grant, expires invites and links, and requires 
   assert.equal((await lab.send(linkSyncPath,linkSync(newest))).status,403)
   assert.equal(lab.calls.length,expired)
 
+  // Restoring the previous binding must not revive cleared grants.
   lab.machine.id=previous
-  await lab.restart(30*86400000+1)
+  await lab.restart()
   assert.equal((await lab.send(linkSyncPath,linkSync(newest))).status,403)
   assert.equal(lab.calls.length,expired)
+
+  const {token:expiring}=await lab.pair()
+  await lab.restart(30*86400000+1)
+  const expiredLink=lab.calls.length
+  assert.equal((await lab.send(linkSyncPath,linkSync(expiring))).status,403)
+  assert.equal(lab.calls.length,expiredLink)
 })
 
 test("bot-link sync never starts a stopped, unready, sleeping or paused Home",async t=>{
@@ -4151,6 +4189,9 @@ test("bot-link streams its file probes and binary transfers with the upstream 10
     if (url.searchParams.has("too-big")) return new Response("large",{
       headers:{"content-length":String(fileLimit+1),"content-type":"application/octet-stream"},
     })
+    if (url.searchParams.has("medium")) return new Response(fileChunks(2*1024*1024),{
+      headers:{"content-type":"application/octet-stream"},
+    })
     if (url.searchParams.has("stream")) return new Response(fileChunks(fileLimit+1),{
       headers:{"content-type":"application/octet-stream"},
     })
@@ -4162,6 +4203,12 @@ test("bot-link streams its file probes and binary transfers with the upstream 10
   const file=await read()
   assert.equal(file.headers.get("set-cookie"),null)
   assert.deepEqual(new Uint8Array(await file.arrayBuffer()),new Uint8Array([0,1,2,255]))
+  const medium=await read("&medium=1")
+  assert.equal(medium.status,200)
+  const mediumBytes=new Uint8Array(await medium.arrayBuffer())
+  assert.equal(mediumBytes.length,2*1024*1024)
+  assert.equal(mediumBytes[0],41)
+  assert.equal(mediumBytes.at(-1),41)
   assert.equal((await read("&too-big=1")).status,413)
   const large=await read("&stream=1")
   let readCount=0
