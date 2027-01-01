@@ -13,6 +13,9 @@ pub enum Route {
     Prompt,
     Login,
     Logout,
+    PasskeyOptions,
+    PasskeyVerify,
+    PasskeyRemove,
     Manage,
     ManageData,
     ManageWake,
@@ -384,6 +387,29 @@ impl Request {
                     _ => Route::Deny,
                 };
             }
+            if self.canonical && self.path.starts_with("/_omb/passkeys/") {
+                if self.origin.as_ref() != Some(&self.site)
+                    || !matches!(self.fetch_site.as_deref(), None | Some("same-origin"))
+                {
+                    return Route::Deny;
+                }
+                let json = !self.content_type.contains(',')
+                    && self
+                        .content_type
+                        .split(';')
+                        .next()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"));
+                return match (self.method.as_str(), &self.path["/_omb/passkeys/".len()..]) {
+                    ("POST", "login/options") => Route::PasskeyOptions,
+                    ("POST", "login/verify") if json => Route::PasskeyVerify,
+                    ("POST", "register/options") if owner_session => Route::PasskeyOptions,
+                    ("POST", "register/verify") if owner_session && json => Route::PasskeyVerify,
+                    ("DELETE", id) if owner_session && crate::passkeys::valid_id(id) => {
+                        Route::PasskeyRemove
+                    }
+                    _ => Route::Deny,
+                };
+            }
             if self.canonical {
                 match (self.method.as_str(), self.path.as_str()) {
                     ("GET", "/_omb/manage") if !owner_session => return Route::Prompt,
@@ -637,6 +663,26 @@ pub fn ingress(env: &Io, metadata: &str, check_registry: bool) -> Result<Route> 
 }
 
 #[wasm_bindgen]
+pub fn immutable_asset_path(path: &str) -> bool {
+    let Some((stem, ext)) = path
+        .strip_prefix("/assets/")
+        .and_then(|s| s.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    matches!(ext, "js" | "css" | "woff2" | "svg" | "png" | "webp" | "ico")
+        && stem.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && !stem.contains("..")
+        && stem.bytes().all(|b| safe(b) || b == b'.')
+        && stem
+            .rsplit('.')
+            .next()
+            .and_then(|part| part.split_once('-'))
+            .is_some_and(|(_, hash)| hash.len() >= 8)
+}
+
+#[wasm_bindgen]
 pub fn private_cookie(pair: &str) -> bool {
     let Some((name, _)) = pair.split_once('=') else {
         return true;
@@ -677,6 +723,33 @@ pub fn waiting_page(method: &str, upgrade: bool, accept: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restrict_immutable_assets_to_flat_hashed_names() {
+        for ext in ["js", "css", "woff2", "svg", "png", "webp", "ico"] {
+            assert!(immutable_asset_path(&format!(
+                "/assets/app.min-Q1_b-A93.{ext}"
+            )));
+        }
+        for path in [
+            "/assets/app.js",
+            "/assets/app-abc1234.js",
+            "/assets/-abcdefgh.js",
+            "/assets/app-abcdefgh.html",
+            "/assets/app-abcdefgh.js.map",
+            "/assets/app-abcdefgh.js?x",
+            "/assets/app..a-abcdefgh.js",
+            "/assets/app%20-abcdefgh.js",
+            "/assets//app-abcdefgh.js",
+            "/assets/a/b-abcdefgh.js",
+            r"/assets/a\\b-abcdefgh.js",
+            "/api/assets/app-abcdefgh.js",
+            "/_omb/app-abcdefgh.js",
+            "/api/owner-page-files/app-abcdefgh.js",
+        ] {
+            assert!(!immutable_asset_path(path), "{path}");
+        }
+    }
 
     #[test]
     fn bookmark_is_one_exact_https_dns_origin() {

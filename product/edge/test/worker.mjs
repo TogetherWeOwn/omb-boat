@@ -208,6 +208,11 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
               await fetch("https://alarm-result.invalid/"+completed)
             }
           }
+          async check_passkey(...args) {
+            const valid=await super.check_passkey(...args)
+            if (${!!lab.delayPasskey} && args[2]) await fetch("https://gate.invalid/")
+            return valid
+          }
           async arm(at) {
             if (${!!lab.noWrites})throw new Error("unexpected alarm change")
             if (${!!lab.armGate})await fetch("https://gate.invalid/")
@@ -5205,4 +5210,325 @@ test("replacement keeps prior awake time and opens a new interval only after con
   assert.equal(before.intervals,1)
   assert.equal((await lab.visit("/app")).status,200)
   assert.equal((await dashboard(lab.visit)).usage.intervals,2)
+})
+
+const bundle="/assets/home-B8c_0-Kz.js"
+const staticHeaders={"cache-control":"public, max-age=31536000, immutable","content-type":"text/javascript; charset=utf-8"}
+
+test("immutable assets require live owner or desktop admission even with Home asleep",async t=>{
+  const lab=await phoneFixture(t)
+  lab.onHome=(_req,url)=>url.pathname===bundle ? new Response("bundle",{headers:staticHeaders}) : undefined
+  assert.equal((await lab.mobile(bundle)).status,403)
+  assert.equal((await lab.mobile(bundle,desktopRead)).status,403)
+  assert.deepEqual(lab.calls,[])
+  await lab.open()
+  lab.expectedPair=windows
+  assert.equal((await lab.mobile("/api/auth/pair",desktopPost(windows))).status,200)
+  const miss=await lab.owner(bundle)
+  assert.equal(await miss.text(),"bundle")
+  assert.equal(miss.headers.get("x-omb-edge-cache"),null)
+  assert.equal(lab.calls.filter(c=>c.path===bundle).length,1)
+  await lab.idle()
+  await lab.tick()
+  await lab.tick()
+  assert.equal(lab.machine.state,"archived")
+  lab.calls.length=0
+  for (const visit of [lab.owner,path=>lab.mobile(path,desktopRead)]) {
+    const hit=await visit(bundle)
+    assert.equal(hit.headers.get("x-omb-edge-cache"),"hit")
+    assert.equal(hit.headers.get("cache-control"),"private, max-age=31536000, immutable")
+    assert.equal(hit.headers.get("set-cookie"),null)
+    assert.equal(await hit.text(),"bundle")
+  }
+  assert.equal((await lab.mobile(bundle)).status,403)
+  assert.equal((await lab.mobile(bundle,{headers:{cookie:desktopCookie.slice(0,-2)+"AA"}})).status,403)
+  assert.equal((await lab.send(bundle,{headers:{cookie:lab.owner.cookie}})).status,403)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("immutable assets exclude unsafe responses, noncanonical requests and other origins",async t=>{
+  const lab=await fixture(t,{bookmarkOrigin:bookmark})
+  lab.machine.state="idle"
+  const visit=await lab.login()
+  const other=await lab.login(bookmark)
+  let headers=staticHeaders, n=0
+  lab.onHome=(_req,url)=>url.pathname.startsWith("/assets/") ?
+    new Response("body"+(++n),{headers}) : undefined
+  const miss=async(path,options,send=visit)=>{
+    const prior=n
+    const response=await send(path,options)
+    assert.equal(response.headers.get("x-omb-edge-cache"),null,path)
+    assert.equal(await response.text(),"body"+(prior+1),path)
+  }
+  for (const [i,extra] of [
+    {"set-cookie":"_port_auth=secret"},{"set-cookie":"app=session"},{"cache-control":"no-store, immutable"},
+    {"cache-control":"private, max-age=86400"},{"cache-control":"max-age=86399"},{"content-type":"text/html"},
+    {"content-type":"image/png"},{vary:"cookie"},{"cache-control":"no-cache, immutable"},
+  ].entries()) {
+    headers={...staticHeaders,...extra}
+    const path=bundle.replace("home","home"+i)
+    await miss(path)
+    await miss(path)
+  }
+  headers={...staticHeaders,"cache-control":"max-age=86400"}
+  for (const path of ["/assets/home.js",bundle+"?v=1","/assets/home-1234567.js"]) {
+    await miss(path)
+    await miss(path)
+  }
+  await miss(bundle)
+  await miss(bundle,{},other)
+  await miss(bundle,{headers:{range:"bytes=0-4"}})
+  await miss(bundle+"?v=1")
+  assert.equal((await visit(bundle)).headers.get("x-omb-edge-cache"),"hit")
+})
+
+const passkeyPath="/_omb/passkeys/"
+const b64=data=>Buffer.from(data).toString("base64url")
+const sha=data=>createHash("sha256").update(data).digest()
+function authData(site,flags,count) {
+  const data=Buffer.alloc(37)
+  sha(new URL(site).hostname).copy(data)
+  data[32]=flags
+  data.writeUInt32BE(count,33)
+  return data
+}
+
+async function authenticatorFixture(t) {
+  const lab=await fixture(t,{bookmarkOrigin:bookmark})
+  const owner=await lab.login(bookmark)
+  const id=randomBytes(32)
+  const keys=await crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},false,["sign","verify"])
+  const {x,y}=await crypto.subtle.exportKey("jwk",keys.publicKey)
+  const post=(path,body,visit=lab.mobile)=>visit(passkeyPath+path,jsonPost(body,{origin:bookmark}))
+  lab.mobile=(path,options)=>lab.send(path,options,bookmark)
+  const options=async(action="login")=>{
+    const r=await post(action+"/options",undefined,action==="login" ? lab.mobile : owner)
+    assert.equal(r.status,200)
+    assert.match(r.headers.get("cache-control"),/no-store/)
+    return r.json()
+  }
+  async function register({flags=0x45,label="  My laptop  ",credential=id,point=x}={}) {
+    const creation=await options("register")
+    assert.equal(creation.rp.id,new URL(bookmark).hostname)
+    assert.deepEqual(creation.pubKeyCredParams,[{type:"public-key",alg:-7}])
+    assert.equal(creation.authenticatorSelection.userVerification,"required")
+    assert.equal(creation.authenticatorSelection.residentKey,"preferred")
+    const data=Buffer.concat([
+      authData(bookmark,flags,0),Buffer.alloc(16),Buffer.from([0,credential.length]),credential,
+      Buffer.from([0xa5,1,2,3,0x26,0x20,1,0x21,0x58,32]),Buffer.from(point,"base64url"),
+      Buffer.from([0x22,0x58,32]),Buffer.from(y,"base64url"),
+    ])
+    const attestationObject=Buffer.concat([
+      Buffer.from("a363666d74646e6f6e656761747453746d74a068617574684461746158","hex"),
+      Buffer.from([data.length]),data,
+    ])
+    const client={type:"webauthn.create",challenge:creation.challenge,origin:bookmark,crossOrigin:false}
+    return post("register/verify",{id:b64(credential),label,attestationObject:b64(attestationObject),
+      clientDataJSON:b64(JSON.stringify(client))},owner)
+  }
+  async function assertion({count=0,flags=5,rp=bookmark,client={},next="/inbox?q=hello",challenge}={}) {
+    const data=authData(rp,flags,count)
+    const raw=JSON.stringify({type:"webauthn.get",challenge:challenge ?? (await options()).challenge,
+      origin:bookmark,crossOrigin:false,...client})
+    const signed=Buffer.concat([data,sha(raw)])
+    const sig=Buffer.from(await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},keys.privateKey,signed))
+    function integer(part) {
+      while (part.length>1 && !part[0]) part=part.subarray(1)
+      if (part[0]>=128) part=Buffer.concat([Buffer.of(0),part])
+      return Buffer.concat([Buffer.of(2,part.length),part])
+    }
+    const pair=Buffer.concat([integer(sig.subarray(0,32)),integer(sig.subarray(32))])
+    return {id:b64(id),clientDataJSON:b64(raw),authenticatorData:b64(data),next,
+      signature:b64(Buffer.concat([Buffer.of(0x30,pair.length),pair]))}
+  }
+  const verify=body=>post("login/verify",body)
+  return {lab,owner,options,register,assertion,verify,id:b64(id)}
+}
+
+test("passkey enrollment, verified owner cookie, per-origin metadata, removal and key recovery never wake Home",async t=>{
+  const {lab,owner,options,register,assertion,verify,id}=await authenticatorFixture(t)
+  const page=await lab.mobile("/_omb/login")
+  assert.match(page.headers.get("content-security-policy"),/connect-src 'self'/)
+  assert.match(await ownerDocument(page,401),/Sign in with Passkey/)
+  assert.match(await ownerDocument(await owner(manage),200),/Add passkey/)
+  assert.deepEqual(await options(),{available:false})
+  assert.equal((await register({flags:0x41})).status,403)
+  assert.equal((await register({label:"<script>"})).status,403)
+  assert.equal((await register({point:b64(Buffer.alloc(32))})).status,403)
+  assert.equal((await register()).status,200)
+  assert.equal((await register()).status,403)
+  await lab.restart()
+  const descriptor={type:"public-key",id}
+  assert.deepEqual((await options("register")).excludeCredentials,[descriptor])
+  const request=await options()
+  assert.deepEqual(request.allowCredentials,[descriptor])
+  assert.equal(request.rpId,new URL(bookmark).hostname)
+  assert.equal(request.userVerification,"required")
+  assert.ok(!JSON.stringify(request).includes("My laptop"))
+  const primary=await lab.login()
+  assert.deepEqual((await (await primary(dashboardPath)).json()).passkeys,[])
+  assert.deepEqual(await (await lab.send(passkeyPath+"login/options",jsonPost({}, {origin}))).json(),{available:false})
+  const [entry]=(await (await owner(dashboardPath)).json()).passkeys
+  assert.deepEqual(entry,{id,label:"My laptop",createdAt:entry.createdAt,lastUsedAt:null})
+  assert.ok(entry.createdAt>0)
+  const signed=await assertion({challenge:request.challenge})
+  const login=await verify(signed)
+  assert.equal(login.status,200)
+  assert.deepEqual(await login.json(),{ok:true,redirect:"/inbox?q=hello"})
+  const cookie=login.headers.get("set-cookie")
+  assert.match(cookie,/^__Host-omb-edge=\d+\.[\w-]+; Path=\/; Max-Age=604800; HttpOnly; Secure; SameSite=Strict$/)
+  const headers={cookie:cookie.split(";")[0]}
+  assert.equal((await lab.send(dashboardPath,{headers})).status,403)
+  const dashboard=await (await lab.mobile(dashboardPath,{headers})).json()
+  assert.ok(dashboard.passkeys[0].lastUsedAt>=entry.createdAt)
+  assert.equal((await verify(signed)).status,403)
+  assert.deepEqual(await (await verify(await assertion({next:"//wrong.invalid"}))).json(),{ok:true,redirect:"/"})
+  const remove={method:"DELETE",headers:{origin:bookmark}}
+  assert.equal((await lab.mobile(passkeyPath+id,remove)).status,403)
+  assert.equal((await primary(passkeyPath+id,{method:"DELETE",headers:{origin}})).status,403)
+  const outstanding=await assertion()
+  assert.equal((await owner(passkeyPath+id,remove)).status,200)
+  assert.equal((await verify(outstanding)).status,403)
+  assert.deepEqual(await options(),{available:false})
+  const recovered=await lab.login(bookmark)
+  assert.deepEqual((await (await recovered(dashboardPath)).json()).passkeys,[])
+  assert.deepEqual(lab.calls,[])
+})
+
+test("passkey failures spend challenges and reject wrong origin, RP, flags, signature, expiry and counter rollback",async t=>{
+  const {lab,register,assertion,verify}=await authenticatorFixture(t)
+  assert.equal((await register()).status,200)
+  const refuse=async body=>{
+    const r=await verify(body)
+    assert.equal(r.status,403)
+    assert.equal(r.headers.get("set-cookie"),null)
+  }
+  for (const bad of [{flags:1},{flags:4},{rp:origin},{client:{origin}},{client:{crossOrigin:true}},
+    {client:{type:"webauthn.create"}}]) await refuse(await assertion(bad))
+  const good=await assertion()
+  const corrupted=Buffer.from(good.signature,"base64url")
+  corrupted[corrupted.length-1]^=1
+  await refuse({...good,signature:b64(corrupted)})
+  await refuse(good)
+  const malformed=await assertion()
+  await refuse({...malformed,id:null})
+  await refuse(malformed)
+  const concurrent=await assertion()
+  assert.deepEqual((await Promise.all([verify(concurrent),verify(concurrent)])).map(r=>r.status).sort(),[200,403])
+  const attempts=await Promise.all([assertion({count:2}),assertion({count:2})])
+  assert.deepEqual((await Promise.all(attempts.map(verify))).map(r=>r.status).sort(),[200,403])
+  for (const count of [2,1,0]) await refuse(await assertion({count}))
+  const expired=await assertion({count:3})
+  await lab.restart(120000)
+  await refuse(expired)
+  assert.equal((await verify(await assertion({count:3}))).status,200)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("passkey endpoints require canonical exact-origin requests and owner-only enrollment",async t=>{
+  const {lab,owner,register}=await authenticatorFixture(t)
+  const base=passkeyPath+"login/options"
+  for (const path of [base+"?",base+"?x=1",base+"/",base.replace("login","%6cogin"),base.toUpperCase()]) {
+    assert.equal((await owner(path,jsonPost({},{origin:bookmark}))).status,403)
+  }
+  for (const headers of [{},{origin},{origin:bookmark,"sec-fetch-site":"cross-site"},
+    {origin:bookmark,authorization:"Bearer bogus"},{origin:bookmark,"content-encoding":"identity"}]) {
+    assert.equal((await owner(base,jsonPost({},headers))).status,403)
+  }
+  for (const path of ["register/options","register/verify"]) {
+    assert.equal((await lab.mobile(passkeyPath+path,jsonPost({},{origin:bookmark}))).status,403)
+    assert.equal((await lab.controller(bookmark+passkeyPath+path,jsonPost({},{origin:bookmark}))).status,403)
+  }
+  for (const [action,max] of [["register",16384],["login",8192]]) {
+    const path=passkeyPath+action+"/verify"
+    assert.equal((await owner(path,jsonPost({},{origin:bookmark,"content-type":"text/plain"}))).status,403)
+    assert.equal((await owner(path,jsonPost("x".repeat(max),{origin:bookmark}))).status,403)
+  }
+  for (let n=0;n<8;n++) assert.equal((await register({credential:randomBytes(32)})).status,200)
+  assert.equal((await owner(passkeyPath+"register/options",jsonPost({},{origin:bookmark}))).status,403)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("passkey removal while WebCrypto is pending prevents a late login and registry resurrection",async t=>{
+  const {lab,owner,register,assertion,verify,id,options}=await authenticatorFixture(t)
+  assert.equal((await register()).status,200)
+  lab.delayPasskey=true
+  await lab.restart()
+  const started=Promise.withResolvers(), release=Promise.withResolvers()
+  lab.armGate=()=>{ started.resolve(); return release.promise }
+  const pending=verify(await assertion())
+  try {
+    await Promise.race([started.promise,pending.then(()=>assert.fail("verification did not wait"))])
+    const removed=await owner(passkeyPath+id,{method:"DELETE",headers:{origin:bookmark}})
+    assert.equal(removed.status,200)
+  } finally { release.resolve() }
+  const result=await pending
+  assert.equal(result.status,403)
+  assert.equal(result.headers.get("set-cookie"),null)
+  assert.deepEqual(await options(),{available:false})
+  assert.deepEqual(lab.calls,[])
+})
+
+test("immutable assets stream before EOF and skip oversized bodies even without a length", {timeout:10000},async t=>{
+  const lab=await fixture(t)
+  lab.machine.state="idle"
+  const visit=await lab.login()
+  let controller
+  lab.onHome=(_req,url)=>url.pathname===bundle ? new Response(new ReadableStream({
+    start(c) { controller=c; c.enqueue(Buffer.of(42)) },
+  }),{headers:staticHeaders}) : undefined
+  const response=await visit(bundle)
+  const reader=response.body.getReader()
+  assert.deepEqual(Array.from((await reader.read()).value),[42])
+  for (let n=0;n<10;n++) controller.enqueue(Buffer.alloc(1024*1024))
+  controller.close()
+  let total=1
+  for (;;) {
+    const {value,done}=await reader.read()
+    if (done) break
+    total+=value.length
+  }
+  assert.equal(total,10*1024*1024+1)
+  lab.onHome=(_req,url)=>url.pathname===bundle ? new Response("fresh",{headers:staticHeaders}) : undefined
+  assert.equal(await (await visit(bundle)).text(),"fresh")
+  assert.equal(lab.calls.filter(c=>c.path===bundle).length,2)
+})
+
+test("the hashed passkey login script keeps the key form usable after cancellation and retries with a fresh challenge",async t=>{
+  const {lab,register,assertion,id}=await authenticatorFixture(t)
+  assert.equal((await register()).status,200)
+  const next="/inbox?q=hello"
+  const page=await ownerDocument(await lab.mobile("/_omb/login?next="+encodeURIComponent(next)),401)
+  const visible=Promise.withResolvers()
+  const button={
+    set hidden(value) { if (!value) visible.resolve() },
+    addEventListener(event,handler) { assert.equal(event,"click"); this.click=handler },
+  }
+  const elements={passkey:button,hint:{},toggle:{addEventListener(){}},key:{type:"password"}}
+  const challenges=[], destinations=[]
+  runInNewContext(page.split("<script>")[1].split("</script>")[0],{
+    atob,btoa,window:{PublicKeyCredential:{}},
+    document:{getElementById:name=>elements[name],querySelector:name=>name==='[name="next"]' && {value:next}},
+    location:{replace:value=>destinations.push(value)},
+    fetch:(path,opts)=>lab.mobile(path,{...opts,headers:{...opts.headers,origin:bookmark}}),
+    navigator:{credentials:{async get({publicKey}) {
+      assert.equal(b64(publicKey.allowCredentials[0].id),id)
+      const challenge=b64(publicKey.challenge)
+      challenges.push(challenge)
+      if (challenges.length===1) throw Error("cancelled")
+      const body=await assertion({challenge})
+      const response={}
+      for (const field of ["clientDataJSON","authenticatorData","signature"]) response[field]=Buffer.from(body[field],"base64url")
+      return {id,response}
+    }}},
+  })
+  await visible.promise
+  await button.click()
+  assert.equal(button.disabled,false)
+  assert.match(elements.hint.textContent,/owner key/)
+  assert.equal(elements.key.type,"password")
+  await button.click()
+  assert.deepEqual(destinations,[next])
+  assert.equal(new Set(challenges).size,2)
+  assert.deepEqual(lab.calls,[])
 })

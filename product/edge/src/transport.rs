@@ -8,6 +8,14 @@ pub type Result<T> = std::result::Result<T, JsValue>;
 #[wasm_bindgen]
 extern "C" {
     pub type Io;
+    #[wasm_bindgen(method, catch)]
+    pub async fn check_passkey(
+        this: &Io,
+        x: &str,
+        y: &str,
+        signature: Option<Vec<u8>>,
+        message: Option<Vec<u8>>,
+    ) -> Result<bool>;
     #[wasm_bindgen(method)]
     pub fn pairing_link(this: &Io, value: &str) -> Option<String>;
     #[wasm_bindgen(method)]

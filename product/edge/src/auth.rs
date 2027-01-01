@@ -22,11 +22,15 @@ pub fn login(key: &str, origin: &str, value: &str, now: f64) -> Option<String> {
     if !key_shape(key) || !bool::from(key.as_bytes().ct_eq(value.as_bytes())) {
         return None;
     }
+    Some(owner_cookie(key, origin, now))
+}
+
+pub(crate) fn owner_cookie(key: &str, origin: &str, now: f64) -> String {
     let expiry = now as i64 + LIFE;
-    Some(format!(
+    format!(
         "{COOKIE}={expiry}.{}; Path=/; Max-Age={LIFE}; HttpOnly; Secure; SameSite=Strict",
         signature(key, origin, expiry)
-    ))
+    )
 }
 
 #[wasm_bindgen]

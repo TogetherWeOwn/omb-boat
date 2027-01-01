@@ -23,7 +23,69 @@ const time = ms => ms == null ? "—" : new Date(ms).toLocaleString()
 const hours = ms => (ms / 3600000).toLocaleString(undefined,{maximumFractionDigits:2}) + " h"
 let canWake = true
 let holding = false
+const enrollment = byId("enroll")
+const passkeyStatus = byId("passkeyStatus")
+let changingPasskeys = false
+function renderPasskeys(keys) {
+  const list = byId("passkeys")
+  list.replaceChildren()
+  for (const {id,label,createdAt,lastUsedAt} of keys) {
+    const row = document.createElement("div")
+    row.className = "actions"
+    const details = document.createElement("div")
+    const name = document.createElement("strong")
+    name.textContent = label
+    const dates = document.createElement("small")
+    dates.textContent = "Added " + time(createdAt) + " · Last used " + (lastUsedAt ? time(lastUsedAt) : "Never")
+    details.append(name, dates)
+    const remove = document.createElement("button")
+    remove.className = "plain"
+    remove.textContent = "Remove"
+    remove.setAttribute("aria-label", "Remove " + label)
+    remove.addEventListener("click", () => {
+      if (confirm("Remove “" + label + "” from this Home?")) changePasskey(id)
+    })
+    row.append(details, remove)
+    list.append(row)
+  }
+  enrollment.hidden = !(window.PublicKeyCredential && navigator.credentials) || keys.length >= 8
+}
+async function changePasskey(removeId) {
+  if (changingPasskeys) return
+  changingPasskeys = true
+  byId("add").disabled = true
+  passkeyStatus.textContent = removeId ? "Removing passkey…" : "Follow the prompt on your device."
+  try {
+    if (removeId) {
+      await passkeyRequest(removeId, undefined, "DELETE")
+    } else {
+      const label = byId("label").value.trim()
+      if (!/^[\p{L}\p{N} ._()'-]*$/u.test(label)) {
+        passkeyStatus.textContent = "Use letters, numbers, spaces or simple punctuation in the label."
+        return
+      }
+      const publicKey = await passkeyOptions("register")
+      const {id,response} = await navigator.credentials.create({publicKey})
+      await passkeyRequest("register/verify", {
+        id,label,clientDataJSON:encodeBytes(response.clientDataJSON),attestationObject:encodeBytes(response.attestationObject),
+      })
+      byId("label").value = ""
+    }
+    passkeyStatus.textContent = removeId ? "Passkey removed." : "Passkey added."
+    await refresh()
+  } catch {
+    passkeyStatus.textContent = "Couldn’t confirm the change. Refresh before trying again."
+  } finally {
+    byId("add").disabled = false
+    changingPasskeys = false
+  }
+}
+enrollment.addEventListener("submit", event => {
+  event.preventDefault()
+  changePasskey()
+})
 function render(data) {
+  renderPasskeys(data.passkeys)
   const {home, grants, archiveBudget, r2} = data
   byId("phase").textContent = byId("phase").dataset.state = data.phase
   byId("machine").textContent = data.boatMachineId

@@ -12,6 +12,7 @@ mod lending;
 mod lifecycle;
 mod owner;
 mod pages;
+mod passkeys;
 mod phone;
 mod prefs;
 mod quiet;

@@ -4,9 +4,9 @@ use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 
 const STYLE: &str = include_str!("owner.css");
-const LOGIN: &str = include_str!("login.js");
+const LOGIN: &str = concat!(include_str!("passkeys.js"), include_str!("login.js"));
 const WAKE: &str = include_str!("wake.js");
-const MANAGE: &str = include_str!("manage.js");
+const MANAGE: &str = concat!(include_str!("passkeys.js"), include_str!("manage.js"));
 const BRAND: &str = r#"<div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 10 12 3l9 7v10H3z"/><path d="M9 20v-7h6v7"/></svg>OpenMausBot</div>"#;
 
 fn attribute(value: &str) -> String {
@@ -44,9 +44,7 @@ pub fn owner_csp(manage: bool, waiting: bool) -> String {
         LOGIN
     };
     policy.push_str(&format!("; script-src 'sha256-{}'", hash(script)));
-    if manage || waiting {
-        policy.push_str("; connect-src 'self'");
-    }
+    policy.push_str("; connect-src 'self'");
     policy
 }
 
@@ -56,7 +54,8 @@ pub fn login_page(next: &str) -> String {
         "Sign in",
         &format!(
             r#"<main class="single card">{BRAND}
-<h1>Sign in to Home</h1><p id="hint">Enter your owner key to continue on this device.</p>
+<h1>Sign in to Home</h1><p id="hint" role="status">Enter your owner key to continue on this device.</p>
+<button type="button" class="secondary submit" id="passkey" hidden>Sign in with Passkey</button>
 <form method="post" action="/_omb/login">
 <input type="hidden" name="next" value="{}">
 <label for="key">Owner key</label>
