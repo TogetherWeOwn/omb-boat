@@ -19,6 +19,7 @@ pub enum Route {
     Desktop,
     DesktopBackground,
     DesktopStatus,
+    QuietRead,
     Identity,
     Discovery,
     Pair,
@@ -115,6 +116,7 @@ struct Request {
     site: String,
     path: String,
     query: bool,
+    search: String,
     token: bool,
     method: String,
     origin: Option<String>,
@@ -124,6 +126,7 @@ struct Request {
     cookies: String,
     authorization: String,
     canonical: bool,
+    canonical_path: bool,
     fetch_site: Option<String>,
     background: Option<String>,
     computer_secret: Option<String>,
@@ -131,6 +134,24 @@ struct Request {
 }
 
 impl Request {
+    fn quiet_read(&self) -> bool {
+        self.method == "GET"
+            && self.background.as_deref() == Some("1")
+            && self.canonical_path
+            && !self.upgrade
+            && !self.content_encoding
+            && self.computer_secret.is_none()
+            && self
+                .origin
+                .as_ref()
+                .is_none_or(|origin| origin == &self.site)
+            && matches!(
+                self.fetch_site.as_deref(),
+                None | Some("none" | "same-origin")
+            )
+            && crate::quiet::read_path(&self.path, &self.search)
+    }
+
     fn route(&self, primary: bool, owner: &str, export: &str, now: f64) -> Route {
         if self.token || self.cross_site {
             return Route::Deny;
@@ -292,19 +313,8 @@ impl Request {
     }
 
     fn desktop_background_route(&self) -> Option<Route> {
-        if !self.canonical || self.upgrade {
+        if !self.canonical || self.query || self.upgrade {
             return None;
-        }
-        // Electron's saved-place inbox badge sends no Origin. It only
-        // needs the count, never the personal lending session view.
-        if self.method == "GET"
-            && self.path == "/api/inbox/count"
-            && self.origin.is_none()
-            && matches!(self.fetch_site.as_deref(), None | Some("none"))
-            && self.background.as_deref() == Some("1")
-            && self.computer_secret.is_none()
-        {
-            return Some(Route::DesktopStatus);
         }
         if self.origin.as_ref() != Some(&self.site)
             || !matches!(
@@ -377,7 +387,27 @@ pub fn ingress(env: &Io, metadata: &str, check_registry: bool) -> Result<Route> 
     {
         return Ok(background);
     }
-    Ok(route)
+    // A saved desktop's marked discovery loses the lending path when
+    // its grant ends, even if an earlier bookmark owner login remains.
+    let saved_discovery = route == Route::Visit
+        && !primary
+        && req.authorization.is_empty()
+        && req.method == "GET"
+        && req.path == crate::lending::DISCOVERY
+        && !req.content_encoding
+        && req.desktop_background_route() == Some(Route::DesktopBackground);
+    if saved_discovery {
+        return Ok(Route::QuietRead);
+    }
+    if !req.quiet_read() {
+        return Ok(route);
+    }
+    Ok(match route {
+        Route::Visit if !req.authorization.is_empty() => Route::Deny,
+        Route::Visit | Route::Desktop => Route::QuietRead,
+        Route::Device if phone::bearer(&req.authorization).is_some() => Route::QuietRead,
+        _ => route,
+    })
 }
 
 #[wasm_bindgen]

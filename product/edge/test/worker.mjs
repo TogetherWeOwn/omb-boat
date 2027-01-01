@@ -53,11 +53,11 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
   const nonces=new Set()
   const session={id:"test",owner:bindings.OWNER_EMAIL,scopes:["admin","client"],expiresAt:Date.now()+3600000}
   const pair="omb_pair_"+"A".repeat(43)
-  lab.session="omb_session_8799_test=omb_sess_"+"B".repeat(43)
+  lab.session="omb_session_8799_test=omb_sess_"+Buffer.alloc(32,9).toString("base64url")
   const persist = await mkdtemp(tmpdir()+"/edge-")
   const launch = (offset=0) => new Miniflare(convertV4MiniflareOptions({
     handleStructuredLogs:lab.captureLog,
-    compatibilityDate:"2026-07-01", bindings:{
+    compatibilityDate:"2026-07-01", compatibilityFlags:["enable_request_signal"], bindings:{
       ...bindings,BOAT_MACHINE_ID:machine.id,
       ...(lab.bookmarkOrigin === undefined ? {} : {BOOKMARK_ORIGIN:lab.bookmarkOrigin}),
     },
@@ -84,9 +84,25 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
               this.write("pin/1",JSON.stringify(legacy))
               this.storage.kv.put("archive/"+legacy.lease+"/0",new Uint8Array(legacy.bytes).fill(41))
             }
+            if (${!!lab.rolledBackRegistry}) {
+              const prior=JSON.parse(this.read("phone/v1"))
+              delete prior.browsers
+              delete prior.browser_revision
+              super.write("phone/v1",JSON.stringify(prior))
+            }
           }
           async fetch(req) {
             const origin=new URL(req.url).origin
+            if (origin==="https://test-abort.invalid") {
+              if (req.method==="DELETE") {
+                this.pollAbort.abort()
+                return new Response(null,{status:204})
+              }
+              this.pollAbort=new AbortController()
+              return super.fetch(new Request(${JSON.stringify(bookmark+"/api/inbox")},{
+                headers:req.headers,signal:this.pollAbort.signal,
+              }))
+            }
             if (${probeAlarm} && origin==="https://test-alarm.invalid") {
               if (req.method==="POST") {
                 // Let workerd deliver the alarm while the fixture observes completion.
@@ -180,7 +196,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
         return new Response(null,{status:204})
       }
       const body = await req.text()
-      calls.push({path:url.pathname, method:req.method, headers:req.headers, body})
+      calls.push({path:url.pathname, search:url.search, method:req.method, headers:req.headers, body})
       if (url.origin === "https://boat.dev") {
         assert.equal(req.headers.get("authorization"),"Bearer synthetic-boat")
         if (url.pathname === "/api/v1/limits") return Response.json(lab.capacity)
@@ -232,6 +248,8 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
       }
       assert.equal(req.headers.get("x-omb-runtime"),bindings.RUNTIME_TOKEN)
       assert.match(req.headers.get("cookie"),/_port_auth=synthetic-port/)
+      const observed=await lab.onHome?.(req,url)
+      if (observed) return observed
       if (lab.phone) {
         const reply=await lab.phone(req,url.pathname,body)
         if (reply) return reply
@@ -306,6 +324,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
     return homes.getByName("home").fetch(url,options)
   }
   lab.alarm=async(method="GET")=>(await lab.controller("https://test-alarm.invalid/",{method})).json()
+  lab.signalPoll=options=>lab.controller("https://test-abort.invalid/",options)
   lab.wakeStats=async()=>(await lab.controller("https://test-wake.invalid/")).json()
   lab.admin=(path,body)=>lab.send("/_omb/"+path,{method:body?"POST":"GET",body:body&&JSON.stringify(body),headers:{authorization:"Bearer "+bindings.EXPORT_KEY}})
   lab.status=async()=>await (await lab.admin("status")).json()
@@ -2169,6 +2188,509 @@ function withOwner(lab,init) {
   return {...init,headers:{...init.headers,cookie:lab.owner.cookie+"; "+init.headers.cookie}}
 }
 
+async function browserPolls(lab) {
+  const root=await lab.owner("/",{redirect:"manual"})
+  assert.equal(root.status,303)
+  await root.text()
+  const cookie=lab.owner.cookie+"; "+lab.session
+  return {headers:{cookie,"sec-fetch-site":"same-origin","sec-fetch-dest":"empty",
+    "content-type":"application/json","x-omb-background":"1"}}
+}
+
+// Stock api.ts notes an authentication refusal. session-ended.ts then
+// calls readSessionState(), which fetches the session without the marker.
+async function stockRefusalPoll(lab,cookie,path="/api/inbox") {
+  const headers={cookie,"sec-fetch-site":"same-origin","sec-fetch-dest":"empty"}
+  const r=await lab.mobile(path,{headers:{...headers,"content-type":"application/json","x-omb-background":"1"}})
+  await r.text()
+  if ([401,403].includes(r.status)) {
+    const diagnostic=await lab.mobile(sessionPath,{headers})
+    await diagnostic.text()
+  }
+  return [r.status,r.headers.get("x-omb-cloud-power")]
+}
+
+for (const rollback of [false,true]) test(
+  (rollback ? "a pre-rollback" : "an upgrade-era")+" browser cookie cannot wake sleeping Home through the stock refusal check",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const cookie=lab.owner.cookie+"; "+lab.session
+  if (rollback) await browserPolls(lab)
+  else {
+    // A non-root foreground request binds the machine without
+    // inserting a browser fingerprint for the pre-existing session.
+    const active=await lab.mobile(sessionPath,{headers:{cookie}})
+    assert.equal((await active.json()).owner,bindings.OWNER_EMAIL)
+  }
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  const status=await lab.status()
+  assert.equal(status.stopRequests,1)
+  lab.rolledBackRegistry=rollback
+  await lab.restart()
+  const before=lab.calls.length
+  const replies=[]
+  for (const path of ["/api/inbox",sessionPath,"/api/inbox"]) {
+    replies.push(await stockRefusalPoll(lab,cookie,path))
+  }
+  assert.equal((await lab.status()).resumeRequests,0)
+  assert.equal((await lab.status()).visits,status.visits)
+  assert.equal(lab.calls.length,before)
+  assert.deepEqual(replies,Array(3).fill([503,"unconfirmed"]))
+  const foreground=()=>lab.mobile("/",{headers:{cookie},redirect:"manual"})
+  const waking=await foreground()
+  assert.equal(waking.status,503)
+  await waking.text()
+  assert.equal((await lab.status()).resumeRequests,1)
+  lab.machine.state="idle"
+  const loaded=await foreground()
+  assert.equal(loaded.status,200)
+  await loaded.text()
+  assert.deepEqual(await stockRefusalPoll(lab,cookie),[200,null])
+})
+
+test("logout leaves a second tab quiet with just its valid edge login",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const browser=await browserPolls(lab)
+  lab.onHome=(req,url)=>url.pathname==="/api/auth/logout" && req.method==="POST"
+    ? Response.json({ok:true},{headers:{"set-cookie":lab.session.split("=")[0]+"=; Max-Age=0; Path=/"}}) : undefined
+  const logout=await lab.mobile("/api/auth/logout",{method:"POST",
+    headers:{origin:bookmark,cookie:browser.headers.cookie}})
+  assert.equal(logout.status,200)
+  assert.match(logout.headers.get("set-cookie"),/Max-Age=0/)
+  await logout.text()
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  const asleep=await lab.status()
+  assert.equal(asleep.stopRequests,1)
+  await lab.restart()
+  const before=lab.calls.length
+  // The actual browser drops the Home cookie for *all* tabs on logout.
+  // An auth refusal here would trigger an unmarked stock session read.
+  const owner=lab.owner.cookie
+  const replies=[]
+  for (const [path,cookie] of [["/api/inbox",owner],[sessionPath,owner+"; unrelated=hidden"],["/api/inbox/count",owner]]) {
+    replies.push(await stockRefusalPoll(lab,cookie,path))
+  }
+  assert.equal((await lab.status()).resumeRequests,0)
+  assert.equal((await lab.status()).visits,asleep.visits)
+  assert.equal(lab.calls.length,before)
+  assert.deepEqual(replies,Array(3).fill([503,"unconfirmed"]))
+  const visit=()=>lab.mobile("/",{headers:{cookie:owner},redirect:"manual"})
+  const waking=await visit()
+  assert.equal(waking.status,503)
+  await waking.text()
+  assert.equal((await lab.status()).resumeRequests,1)
+  lab.machine.state="idle"
+  const root=await visit()
+  assert.equal(root.status,303)
+  assert.ok(root.headers.get("set-cookie").includes(lab.session))
+  await root.text()
+  assert.deepEqual(await stockRefusalPoll(lab,owner+"; "+lab.session),[200,null])
+})
+
+test("missing Home cookies defer only for verified edge owners on the matching origin",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const primary=await lab.login()
+  const before=lab.calls.length
+  for (const [site,owner] of [[bookmark,lab.owner.cookie],[origin,primary.cookie]]) {
+    const read=cookie=>lab.send("/api/inbox",{headers:{cookie,"x-omb-background":"1"}},site)
+    for (const extra of ["","; unrelated=abc"]) {
+      const response=await read(owner+extra)
+      assert.equal(response.status,503)
+      assert.equal(response.headers.get("x-omb-cloud-power"),"unconfirmed")
+      assert.equal(response.headers.has("set-cookie"),false)
+      assert.equal(response.headers.has("location"),false)
+      assert.equal((await response.json()).action,"reload_home")
+    }
+    for (const cookie of ["unrelated=other",owner+"x",owner+"; "+owner,
+      site===bookmark ? primary.cookie : lab.owner.cookie,
+      owner+"; omb_session_bad=",owner+"; omb_session_bad",owner+"; "+lab.session+"; "+lab.session]) {
+      const denied=await read(cookie)
+      assert.equal(denied.status,403)
+      assert.equal(denied.headers.has("x-omb-cloud-power"),false)
+      await denied.text()
+    }
+  }
+  assert.equal(lab.calls.length,before)
+})
+
+test("stock browser polls leave Home's activity and edge storage alone",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  const paths=["/api/inbox",sessionPath,"/api/threads/thread-1/messages?limit=80",
+    "/api/threads/thread-1/messages?limit=1&around=message-1",
+    "/api/threads/thread-1/messages?limit=8&before=message-1",
+    "/api/threads/thread-1/job?since=1792354900000",
+    "/api/threads/thread-1/job?since=1792354900000&wait=25000&version=abcde-fghij_klmn",
+    "/api/bots/bot-1?messages=80","/api/auth/sessions","/api/phones",
+    "/api/shared-computers","/api/time-zone","/api/settings/custom-domain","/api/pending","/api/bots/bot-1/pending"]
+  lab.power={lastActivityAt:Date.now()-600000}
+  const lastActivityAt=lab.power.lastActivityAt
+  lab.onHome=(req,url)=>{
+    if (paths.includes(url.pathname+url.search) && req.headers.get("x-omb-background")!=="1") {
+      lab.power.lastActivityAt=Date.now()
+    }
+  }
+  lab.noWrites=true
+  await lab.restart()
+  const visits=(await lab.status()).visits
+  for (const path of paths) {
+    const before=lab.calls.length
+    const r=await lab.mobile(path,renderer)
+    assert.equal(r.status,200)
+    await r.text()
+    assert.deepEqual(lab.calls.slice(before).map(c=>c.path+c.search),[
+      "/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID,"/api/cloud/power",path,
+    ])
+    assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),"1")
+    assert.equal(lab.calls.at(-1).headers.get("cookie"),lab.session+"; _port_auth=synthetic-port")
+  }
+  assert.equal((await lab.status()).visits,visits)
+  assert.equal(lab.power.lastActivityAt,lastActivityAt)
+})
+
+test("stock browser polls keep a sleeping Home off until an unmarked session wake",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
+  const visits=(await lab.status()).visits
+  const before=lab.calls.length
+  const replies=[]
+  for (const path of ["/api/inbox",sessionPath,"/api/threads/thread-1/messages?limit=80","/api/inbox"]) {
+    const response=await lab.mobile(path,renderer)
+    replies.push([response.status,response.headers.get("x-omb-cloud-power"),await response.text()])
+  }
+  assert.equal((await lab.status()).resumeRequests,0)
+  for (const reply of replies) assert.deepEqual(reply,[503,"asleep",'{"error":"asleep"}'])
+  assert.equal(lab.calls.length,before)
+  assert.equal((await lab.status()).visits,visits)
+  const wake={headers:{cookie:renderer.headers.cookie,"sec-fetch-site":"same-origin"}}
+  const waking=await lab.mobile(sessionPath,wake)
+  assert.equal(waking.status,503)
+  await waking.text()
+  assert.equal((await lab.status()).resumeRequests,1)
+  const inTransition=await lab.mobile("/api/inbox",renderer)
+  assert.equal(inTransition.headers.get("x-omb-cloud-power"),"asleep")
+  await inTransition.text()
+  lab.machine.state="idle"
+  const foreground=await lab.mobile(sessionPath,wake)
+  assert.equal((await foreground.json()).owner,bindings.OWNER_EMAIL)
+  assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),null)
+  assert.equal((await lab.status()).resumeRequests,1)
+  assert.equal((await lab.mobile("/api/inbox",renderer)).status,200)
+})
+
+test("only current origin-bound browser, desktop and phone grants enter quiet reads",async t=>{
+  const lab=await lendingFixture(t,{ownerProfile:true})
+  await lab.open()
+  lab.expectedPair=byQr
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  const browser={cookie:lab.owner.cookie+"; "+lab.session,"sec-fetch-site":"same-origin"}
+  const app={cookie:desktopCookie+"; unrelated=hidden","sec-fetch-site":"none"}
+  for (const [path,headers,cookie,bearer] of [
+    ["/api/inbox",browser,lab.session,null],
+    ["/api/bots?messages=3",app,desktopCookie,null],
+    ["/api/instances",app,desktopCookie,null],
+    ["/api/live/call",app,desktopCookie,null],
+    [sessionPath,{cookie:desktopCookie,"sec-fetch-site":"same-origin"},desktopCookie,null],
+    ["/api/inbox/count",phoneHeaders,null,phoneHeaders.authorization],
+  ]) {
+    const before=lab.calls.length
+    const r=await lab.mobile(path,{headers:{...headers,"x-omb-background":"1",
+      "x-omb-probe":"address","x-omb-cloud-power":"asleep","x-omb-runtime":"forged",
+      "x-omb-edge-received-at":"1","x-omb-cloud-signature":"forged","x-openmausbot-companion":"forged"}})
+    assert.equal(r.status,200)
+    assert.equal(r.headers.has("set-cookie"),false)
+    await r.text()
+    const calls=lab.calls.slice(before)
+    assert.deepEqual(calls.map(c=>c.path+c.search),[
+      "/api/v1/sandboxes/"+bindings.BOAT_MACHINE_ID,"/api/cloud/power",path,
+    ])
+    const sent=calls.at(-1).headers
+    assert.equal(sent.get("x-omb-background"),"1")
+    assert.equal(sent.get("authorization"),bearer)
+    assert.equal(sent.get("cookie"),[cookie,"_port_auth=synthetic-port"].filter(Boolean).join("; "))
+    for (const name of ["x-omb-probe","x-omb-cloud-power","x-omb-edge-received-at",
+      "x-omb-cloud-signature","x-openmausbot-companion"]) assert.equal(sent.has(name),false)
+  }
+  const operator=await lab.login()
+  const before=lab.calls.length
+  const bad=[
+    [bookmark,{cookie:lab.session}],
+    [bookmark,{cookie:browser.cookie+"; "+desktopCookie}], [bookmark,{cookie:browser.cookie+"x"}],
+    [bookmark,{cookie:browser.cookie.replace("8799_","bad_")}],
+    [bookmark,{cookie:operator.cookie+"; "+lab.session}],
+    [bookmark,{cookie:browser.cookie,...phoneHeaders}],
+    [bookmark,{cookie:browser.cookie,origin:"https://other.example.com"}],
+    [bookmark,{...browser,"sec-fetch-site":"cross-site"}],
+    [bookmark,{authorization:"Bearer omb_sess_"+key}], [bookmark,{...phoneHeaders,cookie:desktopCookie}],
+    [origin,{cookie:operator.cookie+"; "+lab.session}], [origin,phoneHeaders],
+  ]
+  for (const [site,headers] of bad) {
+    const r=await lab.send("/api/inbox",{headers:{...headers,"x-omb-background":"1"}},site)
+    assert.equal(r.status,403)
+    await r.text()
+  }
+  assert.equal(lab.calls.length,before)
+  const revoke=await lab.mobile("/api/auth/sessions/phone",{method:"DELETE",headers:{origin:bookmark,cookie:browser.cookie}})
+  assert.equal(revoke.status,200)
+  await revoke.text()
+  assert.equal((await lab.mobile("/api/inbox/count",{headers:{...phoneHeaders,"x-omb-background":"1"}})).status,403)
+})
+
+test("quiet reads stay outside the power decision, backup, stop and pause",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  const visits=(await lab.status()).visits
+  lab.power={idle:true,busy:[]}
+  const stages=[]
+  for (const name of ["onPower","onArchive","onStop"]) {
+    const started=Promise.withResolvers()
+    const release=Promise.withResolvers()
+    stages.push({started,release})
+    lab[name]=async()=>{lab[name]=null;started.resolve();await release.promise}
+  }
+  const tick=lab.tick()
+  const read=()=>lab.mobile("/api/inbox",renderer)
+  try {
+    for (const [index,{started,release}] of stages.entries()) {
+      await started.promise
+      const before=lab.calls.length
+      const r=await read()
+      assert.equal(r.status,503)
+      assert.equal(r.headers.get("x-omb-cloud-power"),index===0 ? "unconfirmed" : "asleep")
+      await r.text()
+      assert.equal(lab.calls.length,before)
+      assert.equal((await lab.status()).visits,visits)
+      release.resolve()
+    }
+  } finally { for (const {release} of stages) release.resolve() }
+  await tick
+  assert.equal((await lab.status()).stopRequests,1)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  const before=lab.calls.length
+  const r=await read()
+  assert.equal(r.status,503)
+  assert.equal(r.headers.get("x-omb-cloud-power"),"asleep")
+  assert.deepEqual(await r.json(),{error:"asleep"})
+  assert.equal(lab.calls.length,before)
+})
+
+test("quiet responses cannot renew or outlive a revoked browser grant",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  const transit=Promise.withResolvers()
+  const release=Promise.withResolvers()
+  lab.onHome=async(req,url)=>{
+    if (url.pathname==="/api/inbox") {
+      transit.resolve()
+      await release.promise
+      return Response.json({rows:[]},{headers:{"set-cookie":"stock=change; Secure"}})
+    }
+  }
+  const poll=lab.mobile("/api/inbox",renderer)
+  try {
+    await transit.promise
+    const r=await lab.mobile("/api/auth/sessions/test",{method:"DELETE",headers:{
+      cookie:renderer.headers.cookie,origin:bookmark,"x-omb-background":"1",
+    }})
+    assert.equal(r.status,200)
+    await r.text()
+    assert.equal(lab.calls.at(-1).headers.has("x-omb-background"),false)
+  } finally { release.resolve() }
+  const refused=await poll
+  assert.equal(refused.status,503)
+  assert.equal(refused.headers.get("x-omb-cloud-power"),"unconfirmed")
+  assert.equal(refused.headers.has("set-cookie"),false)
+  await refused.text()
+  const before=lab.calls.length
+  assert.deepEqual(await stockRefusalPoll(lab,renderer.headers.cookie),[503,"unconfirmed"])
+  assert.equal(lab.calls.length,before)
+})
+
+for (const cause of ["expiry","eviction"]) test(
+  "an existing browser session can regain quiet access after registry "+cause,async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  if (cause==="expiry") {
+    lab.machine.archiveAfter=new Date(Date.now()+4501000).toISOString()
+    await lab.restart(3601000)
+  } else {
+    const original=lab.session
+    for (let index=0;index<32;index++) {
+      lab.session=original.split("=")[0]+"=omb_sess_"+Buffer.alloc(32,64+index).toString("base64url")
+      await browserPolls(lab)
+    }
+    lab.session=original
+  }
+  const before=lab.calls.length
+  const missing=await lab.mobile("/api/inbox",renderer)
+  assert.equal(missing.status,503)
+  assert.equal(missing.headers.get("x-omb-cloud-power"),"unconfirmed")
+  const hint=await missing.json()
+  assert.equal(hint.action,"reload_home")
+  assert.match(hint.message,/32 browser sessions/)
+  assert.equal(missing.headers.has("location"),false)
+  assert.equal(missing.headers.has("set-cookie"),false)
+  assert.deepEqual(await stockRefusalPoll(lab,renderer.headers.cookie),[503,"unconfirmed"])
+  assert.equal(lab.calls.length,before)
+  const root=await lab.mobile("/",{headers:{cookie:renderer.headers.cookie},redirect:"manual"})
+  assert.equal(root.status,200)
+  assert.equal(root.headers.has("location"),false)
+  await root.text()
+  const quiet=await lab.mobile("/api/inbox",renderer)
+  assert.equal(quiet.status,200)
+  await quiet.text()
+  assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),"1")
+})
+
+test("stock auth refusals on admitted cookie reads stay quiet without hiding phone refusals",async t=>{
+  const lab=await lendingFixture(t,{ownerProfile:true})
+  const owner=lab.owner.cookie+"; "+lab.session
+  await lab.open()
+  lab.expectedPair=byQr
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  let refusal=401
+  lab.onHome=(_req,url)=>url.pathname==="/api/inbox"
+    ? Response.json({code:"session_expired"},{status:refusal}) : undefined
+  const initial=await lab.status()
+  lab.noWrites=true
+  await lab.restart()
+  for (const status of [401,403]) {
+    refusal=status
+    for (const cookie of [owner,desktopCookie,lab.owner.cookie+"; "+desktopCookie]) {
+      assert.deepEqual(await stockRefusalPoll(lab,cookie),[503,"unconfirmed"])
+    }
+    const phone=await lab.mobile("/api/inbox",{headers:{...phoneHeaders,"x-omb-background":"1"}})
+    assert.equal(phone.status,status)
+    await phone.text()
+  }
+  assert.equal((await lab.status()).visits,initial.visits)
+  assert.equal((await lab.status()).resumeRequests,initial.resumeRequests)
+})
+
+test("a background marker cannot change write, event or restricted route admission",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  const api=async(path,options={})=>{
+    const r=await lab.mobile(path,{...options,headers:{...renderer.headers,...options.headers}})
+    await r.text()
+    return r.status
+  }
+  const before=lab.calls.length
+  for (const path of ["/_omb/export/head","/api/cloud/power","/api/auth/pair","/api/inbox?_token=one"]) {
+    assert.equal(await api(path),403)
+  }
+  assert.equal(lab.calls.length,before)
+  for (const [path,options] of [
+    ["/api/inbox/read-all",{method:"POST",headers:{origin:bookmark}}],
+    ["/api/events",{}],
+    ["/api/inbox?",{}],
+    ["/api/inbox?ticket=unrecognized",{}],
+    ["/api/inbox",{headers:{"x-omb-background":"1, 1"}}],
+  ]) {
+    assert.equal(await api(path,options),200)
+    assert.equal(lab.calls.at(-1).headers.has("x-omb-background"),false)
+  }
+})
+
+test("quiet reads preserve stock sleep responses and never relay redirects or session cookies",async t=>{
+  const lab=await phoneFixture(t)
+  const renderer=await browserPolls(lab)
+  let upstream
+  lab.onHome=(_req,url)=>url.pathname==="/api/inbox" ? upstream() : undefined
+  const read=()=>lab.mobile("/api/inbox",renderer)
+  upstream=()=>new Response(gzipSync('{"rows":[]}'),{encodeBody:"manual",headers:{
+    "content-type":"application/json","content-encoding":"gzip","set-cookie":"stock=change; Secure",
+  }})
+  let r=await read()
+  assert.equal(r.status,200)
+  assert.equal(r.headers.has("set-cookie"),false)
+  assert.equal(r.headers.has("content-encoding"),false)
+  assert.deepEqual(await r.json(),{rows:[]})
+  upstream=()=>Response.json({error:"asleep"},{status:503,headers:{"x-omb-cloud-power":"asleep"}})
+  r=await read()
+  assert.equal(r.headers.get("x-omb-cloud-power"),"asleep")
+  assert.deepEqual(await r.json(),{error:"asleep"})
+  upstream=()=>new Response(null,{status:303,headers:{location:bookmark+"/api/auth/session"}})
+  r=await read()
+  assert.equal(r.headers.get("x-omb-cloud-power"),"unconfirmed")
+  assert.equal(r.headers.has("location"),false)
+  await r.text()
+})
+
+test("quiet read diagnostics report fixed stages once, without request data or lifecycle noise",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  const logs=[]
+  lab.captureLog=entry=>logs.push(entry.message)
+  await lab.restart()
+  const before=await lab.status()
+  async function deferred(state="unconfirmed") {
+    const r=await lab.mobile("/api/inbox",renderer)
+    assert.equal(r.status,503)
+    assert.equal(r.headers.get("x-omb-cloud-power"),state)
+    assert.deepEqual(await r.json(),{error:state})
+  }
+  const type=lab.machine.type
+  lab.machine.type="private-provider-value"
+  await deferred()
+  await deferred()
+  lab.machine.type=type
+  lab.onHome=(_req,url)=>url.pathname==="/api/cloud/power"
+    ? new Response("private-power-value",{status:502}) : undefined
+  await deferred()
+  lab.onHome=(_req,url)=>url.pathname==="/api/inbox"
+    ? new Response(gzipSync(Buffer.alloc(4194305)),{encodeBody:"manual",headers:{"content-encoding":"gzip"}})
+    : undefined
+  await deferred()
+  await deferred()
+  lab.onHome=(_req,url)=>url.pathname==="/api/inbox"
+    ? new Response("private-home-value",{status:502}) : undefined
+  const failed=await lab.mobile("/api/inbox",renderer)
+  assert.equal(failed.status,502)
+  await failed.text()
+  lab.onHome=undefined
+  lab.power={sleeping:true,idle:false}
+  await deferred("asleep")
+  assert.equal((await lab.status()).visits,before.visits)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  await deferred("asleep")
+  await lab.restart()
+  assert.deepEqual(logs,["provider","power","response","home"].map(stage=>
+    JSON.stringify({event:"quiet_read_failed",stage})))
+})
+
+test("an interrupted stock poll releases the quiet read before maintenance pause",{timeout:8000},async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  const started=Promise.withResolvers()
+  const release=Promise.withResolvers()
+  lab.onHome=async(_req,url)=>{
+    if (url.pathname==="/api/inbox") {
+      started.resolve()
+      await release.promise
+      return Response.json({rows:[]})
+    }
+  }
+  const poll=lab.signalPoll(renderer)
+  try {
+    await started.promise
+    assert.equal((await lab.signalPoll({method:"DELETE"})).status,204)
+    const stopped=await poll
+    assert.equal(stopped.headers.get("x-omb-cloud-power"),"unconfirmed")
+    await stopped.text()
+    const r=await lab.admin("pause",{})
+    assert.equal(r.status,200)
+    assert.ok((await r.json()).pauseId)
+  } finally { release.resolve() }
+  const refused=await lab.mobile("/api/inbox",renderer)
+  assert.equal(refused.headers.get("x-omb-cloud-power"),"asleep")
+  await refused.text()
+})
+
 test("saved desktop probes remain quiet after Pair again over a bookmark owner login",async t=>{
   const lab=await lendingFixture(t,{ownerProfile:true})
   const visits=(await lab.status()).visits
@@ -2223,18 +2745,17 @@ test("owner browser and ambiguous cookies get no desktop adaptation",async t=>{
   const visit=async(cookie,opts)=>lab.mobile(sessionPath,withOwner(lab,{
     headers:{...opts.headers,cookie,"x-omb-cloud-signature":"untrusted"},
   }))
-  for (const cookie of [lab.session,desktopCookie+"; "+lab.session]) {
-    const r=await visit(cookie,desktopBackground)
-    assert.equal(r.status,200)
-    const body=await r.json()
-    assert.equal(body.owner,bindings.OWNER_EMAIL)
-    assert.equal(body.cloudHome,true)
-    assert.equal(body.own,undefined)
-    const sent=lab.calls.at(-1).headers
-    assert.equal(sent.get("x-omb-background"),null)
-    assert.equal(sent.get("x-omb-cloud-signature"),null)
-  }
+  const browser=await visit(lab.session,desktopBackground)
+  assert.equal(browser.status,200)
+  const body=await browser.json()
+  assert.equal(body.owner,bindings.OWNER_EMAIL)
+  assert.equal(body.cloudHome,true)
+  assert.equal(body.own,undefined)
+  const sent=lab.calls.at(-1).headers
+  assert.equal(sent.get("x-omb-background"),"1")
+  assert.equal(sent.get("x-omb-cloud-signature"),null)
   const before=lab.calls.length
+  assert.equal((await visit(desktopCookie+"; "+lab.session,desktopBackground)).status,403)
   assert.equal((await lab.mobile(sessionPath,{headers:{...background,cookie:desktopCookie+"; "+lab.session}})).status,403)
   assert.equal(lab.calls.length,before)
   const r=await lab.mobile("/",{headers:{cookie:lab.owner.cookie+"; "+lab.session},redirect:"manual"})
@@ -2255,10 +2776,20 @@ test("a bookmark owner cookie cannot extend a desktop grant after expiry or revo
       }))
       assert.equal(r.status,200)
     }
+    const prior=lab.calls.length
     const marked=await lab.mobile(sessionPath,withOwner(lab,desktopBackground))
-    assert.equal(marked.status,401)
-    assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),ended==="live expiry" ? "1" : null)
+    assert.equal(marked.status,503)
+    assert.equal(marked.headers.get("x-omb-cloud-power"),"unconfirmed")
+    await marked.text()
+    if (ended==="live expiry") assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),"1")
+    else assert.equal(lab.calls.length,prior)
     const before=lab.calls.length
+    assert.deepEqual(await stockRefusalPoll(lab,lab.owner.cookie+"; "+desktopCookie),[503,"unconfirmed"])
+    const descriptor=await lab.mobile(discovery,withOwner(lab,desktopBackground))
+    assert.equal(descriptor.status,503)
+    assert.equal(descriptor.headers.get("x-omb-cloud-power"),"unconfirmed")
+    await descriptor.text()
+    assert.deepEqual(await stockRefusalPoll(lab,desktopCookie),[403,null])
     assert.equal((await lab.mobile(sessionPath,desktopBackground)).status,403)
     assert.equal(lab.calls.length,before)
   }
@@ -2291,6 +2822,9 @@ test("root recovers via verified browser owner bootstrap when an edge desktop gr
     }
     const before=lab.calls.length
     assert.equal((await lab.mobile(sessionPath,desktopStatus)).status,403)
+    const calls=lab.calls.length
+    assert.deepEqual(await stockRefusalPoll(lab,lab.owner.cookie+"; "+desktopCookie),[503,"unconfirmed"])
+    assert.equal(lab.calls.length,calls)
     assert.equal(lab.calls.length,before)
     // Wrong owner, guest, or team sessions still fail closed on the root pre-check.
     for (const bad of [
@@ -2356,15 +2890,19 @@ test("native desktop lending view proves the owner and preserves stock Cloud ide
   const phone=await lab.mobile(sessionPath,{headers:{...phoneHeaders,"x-omb-background":"1"}})
   assert.deepEqual(await phone.json(),{path:sessionPath,body:""})
   for (const [site,visit] of [[bookmark,lab.owner],[origin,await lab.login()]]) {
+    const root=await visit("/",{redirect:"manual"})
+    assert.equal(root.status,303)
+    await root.text()
     const r=await visit(sessionPath,{headers:{
       cookie:visit.cookie+"; "+lab.session,origin:site,"x-omb-background":"1",
     }})
     assert.equal(r.status,200)
     assert.equal((await r.json()).cloudHome,true)
-    assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),null)
+    assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),"1")
+    assert.equal(lab.calls.at(-1).path,sessionPath)
   }
   assert.equal(lab.calls.filter(c=>c.headers.get("x-omb-background")==="1").every(c=>
-    [sessionPath,discovery].includes(c.path) && c.headers.get("cookie").includes(desktopCookie)),true)
+    [sessionPath,discovery].includes(c.path)),true)
 })
 
 test("native desktop lending refuses mismatched, expired, shared, hosted or team identity",async t=>{

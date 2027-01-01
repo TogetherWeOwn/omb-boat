@@ -153,6 +153,37 @@ During planned sleep the Worker lets polls finish before asking the
 runtime for consent. Opening Home in the foreground can wake it using
 the paired session. Browser owner sign-in still works on its own.
 
+## Background Home reads
+
+The Worker relays selected stock `GET` polls with `x-omb-background: 1`
+only while the personal Home is confirmed awake. The poll leaves the
+edge visit count, alarm and backup state alone. Home receives the same
+stock session credential and skips its idle activity timer. A sleeping,
+paused or transitioning Home answers `503` with
+`x-omb-cloud-power: asleep`. A temporary failure to confirm readiness
+can answer `503` with `x-omb-cloud-power: unconfirmed`. The unmarked
+session check on user activity can still wake Home.
+
+The owner browser needs its bookmark sign-in and the exact stock
+session verified on a foreground Home load. Signing out of Home in
+one tab removes the Home cookie in other tabs too. If a valid owner
+login remains, a marked poll with no Home cookie or one well-formed
+cookie that the edge can no longer verify receives `503 unconfirmed`.
+This avoids the stock app's unmarked session check after an
+authentication refusal. The poll cannot sign the user back in or
+return Home data. Open Home in the foreground to sign in again or
+register an already-open tab after an upgrade, rollback or browser
+grant expiry or eviction.
+
+A paired desktop or a phone sending the marker uses its existing
+registered cookie or bearer on the custom origin. The edge keeps
+bounded, origin-bound browser fingerprints through their verified
+expiry and checks them again before returning poll results. Home still
+checks the scope and visibility of each read.
+
+See the pinned [Home sender contract](../../docs/compatibility.md#personal-home-background-reads)
+for the supported paths and local verification limits.
+
 ## Rollback and browser checks
 
 To roll back, restore the previous Worker with the same bindings and

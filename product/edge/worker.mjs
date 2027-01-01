@@ -1,6 +1,7 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
-  phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view, wake_receipt } from "./pkg/omb_edge.js"
+  phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
+  quiet_credential, quiet_owner_can_defer, browser_reload_hint, revoke_browser, wake_receipt } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -19,7 +20,7 @@ const wakeReply = status => new Response(null,{status,headers:{"cache-control":"
 // A no-referrer document sends Origin: null on a form POST.
 const prompt = () => page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>', {"referrer-policy":"same-origin"})
 const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
-const powerUnavailable = (state="asleep") => Response.json({error:state},{status:503,headers:{
+const powerUnavailable = (state="asleep",extra) => Response.json({error:state,...extra},{status:503,headers:{
   "cache-control":"no-store", "x-omb-cloud-power":state,
 }})
 const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
@@ -79,7 +80,8 @@ function classify(req,env,url,io) {
   const h=req.headers
   const path=decodeURIComponent(url.pathname)
   return ingress(io ?? settings(env),JSON.stringify({
-    site:url.origin, path, query:!!url.search, canonical:req.url===url.origin+path,
+    site:url.origin, path, query:!!url.search, search:url.search,
+    canonical:req.url===url.origin+path, canonical_path:req.url===url.origin+path+url.search,
     token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
     cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
     content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
@@ -146,7 +148,7 @@ async function android(req,env,site) {
   }})
 }
 
-async function proxy(req, env, native = false, signal, computerSecret) {
+async function proxy(req, env, native = false, signal, background = false, computerSecret) {
   const url = new URL(req.url)
   const headers = new Headers(req.headers)
   for (const key of [...headers.keys()]) {
@@ -155,11 +157,8 @@ async function proxy(req, env, native = false, signal, computerSecret) {
   const cookies = (headers.get("cookie") || "").split(";").filter(v => !private_cookie(v))
   headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
   headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
-  // Only the admitted desktop protocol can add these after stripping.
-  if (computerSecret !== undefined) {
-    headers.set("x-omb-background","1")
-    if (computerSecret) headers.set("x-omb-computer-secret",computerSecret)
-  }
+  if (background) headers.set("x-omb-background","1")
+  if (computerSecret) headers.set("x-omb-computer-secret",computerSecret)
   if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
   // Home's own validators describe the original HTML, before the Devices
   // adapter. A 304 would leave a previously cached browser without it.
@@ -204,14 +203,80 @@ async function jsonBytes(response, limit) {
     : bytes
 }
 
+async function jsonReply(response,limit) {
+  const bytes=await jsonBytes(response,limit)
+  const headers=new Headers(response.headers)
+  if (headers.has("content-encoding")) {
+    for (const key of ["content-encoding","content-length","etag","last-modified"]) headers.delete(key)
+  }
+  return {response:new Response(response.body ? bytes : null,{status:response.status,headers}),bytes}
+}
+
 const sessionPath="/api/auth/session"
 const discoveryPath="/.well-known/openmausbot/environment"
+const authRefused = status => status===401 || status===403
+
+// Fixed labels only. Bound noisy failures without writing anything to storage.
+const nextWarning=new Map()
+function quietWarning(stage) {
+  const now=Date.now()
+  if (now < (nextWarning.get(stage) ?? 0)) return
+  nextWarning.set(stage,now+60_000)
+  console.warn(JSON.stringify({event:"quiet_read_failed",stage}))
+}
+
+async function quietRead(io,req,url) {
+  const {origin,pathname}=url
+  const authorization=req.headers.get("authorization") || ""
+  const cookies=req.headers.get("cookie") || ""
+  const credential=()=>quiet_credential(io,origin,cookies,authorization)
+  const cookie=credential()
+  if (cookie===undefined) return !authorization && quiet_owner_can_defer(io,origin,cookies)
+    ? powerUnavailable("unconfirmed",{action:"reload_home",message:browser_reload_hint()}) : denied()
+  // The renderer follows a cookie-auth refusal with an unmarked session
+  // probe. Defer an admitted cookie read if its credential stops working.
+  const lostCredential=()=>authorization ? denied() : powerUnavailable("unconfirmed")
+  const signal=AbortSignal.any([req.signal,AbortSignal.timeout(pathname.endsWith("/job") ? 30_000 : 10_000)])
+  if (signal.aborted) return powerUnavailable("unconfirmed")
+  const ready=await io.controller.begin_background(io,pathname,true).catch(stage=>{
+    if (!req.signal.aborted && (stage==="provider" || stage==="power")) quietWarning(stage)
+    return null
+  })
+  if (!ready) return powerUnavailable(ready===null ? "unconfirmed" : "asleep")
+  let stage
+  try {
+    if (credential()===undefined) return lostCredential()
+    if (!io.controller.background_available(io,true)) return powerUnavailable()
+    signal.throwIfAborted()
+    const headers=new Headers({accept:"application/json","accept-encoding":"gzip"})
+    if (cookie) headers.set("cookie",cookie)
+    if (authorization) headers.set("authorization",authorization)
+    if (req.headers.has("origin")) headers.set("origin",origin)
+    stage="home"
+    const upstream=await proxy(new Request(req.url,{headers}),io.env,true,signal,true)
+    stage="response"
+    const {response}=await jsonReply(upstream,4*1024*1024)
+    signal.throwIfAborted()
+    stage=undefined
+    if (credential()===undefined) return lostCredential()
+    if (!io.controller.background_available(io,false)) return powerUnavailable()
+    if (response.status>=500 && response.headers.get("x-omb-cloud-power")!=="asleep") quietWarning("home")
+    // A redirect could turn a poll into a fresh unmarked request.
+    if (response.headers.has("location") || (!authorization && authRefused(response.status))) {
+      return powerUnavailable("unconfirmed")
+    }
+    return response
+  } catch {
+    if (!req.signal.aborted && (stage || signal.aborted)) quietWarning(signal.aborted ? "timeout" : stage)
+    return powerUnavailable("unconfirmed")
+  } finally { io.controller.end_background() }
+}
 
 async function desktopBackground(io,req,route) {
   const cookie=desktop_session(io,req.headers.get("cookie"),false)
   if (!cookie) return denied()
   const {origin,pathname}=new URL(req.url)
-  const ready=await io.controller.begin_background(io,pathname).catch(()=>null)
+  const ready=await io.controller.begin_background(io,pathname,false).catch(()=>null)
   if (!ready) return powerUnavailable(ready===null ? "unconfirmed" : "asleep")
   try {
     const live=()=>desktop_session(io,cookie,false)
@@ -219,24 +284,18 @@ async function desktopBackground(io,req,route) {
     const readSignal=AbortSignal.any([req.signal,AbortSignal.timeout(6000)])
     const call=async(path,method,signal,limit)=>{
       if (!live()) return {response:denied()}
-      if (!io.controller.background_available(io)) return {response:powerUnavailable()}
+      if (!io.controller.background_available(io,false)) return {response:powerUnavailable()}
       const sending=method==="POST"
       const request=new Request(origin+path,{
         method, body:sending ? req.body : undefined, headers:{
           ...(req.headers.has("origin") ? {origin} : {}),cookie,"accept-encoding":"gzip",...(sending ? {"content-type":"application/json"} : {}),
         },
       })
-      const response=await proxy(request,io.env,false,signal,sending ? req.headers.get("x-omb-computer-secret") : "")
-      const encoded=response.headers.has("content-encoding")
-      const bytes=await jsonBytes(response,limit)
-      const headers=new Headers(response.headers)
-      if (encoded) {
-        for (const key of ["content-encoding","content-length","etag","last-modified"]) headers.delete(key)
-      }
-      return {response:new Response(response.body ? bytes : null,{status:response.status,headers}),bytes}
+      const response=await proxy(request,io.env,false,signal,true,sending ? req.headers.get("x-omb-computer-secret") : "")
+      return jsonReply(response,limit)
     }
 
-    // Relay saved-server checks and the inbox badge without changing the
+    // Relay saved-server checks without changing the
     // stock reply or letting these background reads wake Home.
     const plain=pathname===discoveryPath || route===Route.DesktopStatus
     const descriptor=plain ? null : await call(discoveryPath,"GET",readSignal,16384)
@@ -286,7 +345,15 @@ async function visit(io, req) {
   const path = url.pathname
   const route = classify(req,io.env,url,io)
   if (route===Route.Wake) return receiveWake(req,io.env,io)
-  if (route===Route.DesktopBackground || route===Route.DesktopStatus) return desktopBackground(io,req,route)
+  if (route===Route.DesktopBackground || route===Route.DesktopStatus) {
+    const response=await desktopBackground(io,req,route)
+    if (route===Route.DesktopBackground && req.method==="GET" && authRefused(response.status) &&
+        quiet_owner_can_defer(io,url.origin,req.headers.get("cookie") || "")) {
+      return powerUnavailable("unconfirmed")
+    }
+    return response
+  }
+  if (route===Route.QuietRead) return quietRead(io,req,url)
   const redeem = route === Route.DesktopPair
   const desktop = route === Route.Desktop
   const pairing = route === Route.Pair || redeem
@@ -322,7 +389,7 @@ async function visit(io, req) {
   } else if (route !== Route.Visit) return denied()
   if (!await io.controller.cycle(io,true)) return waiting(req)
   if (route===Route.Visit) {
-    const cookie = await session(io,req.method,path,req.headers.get("cookie") || "",req.headers.has("upgrade"),bookmarkCookieVisit)
+    const cookie = await session(io,req.method,path,req.headers.get("cookie") || "",req.headers.has("upgrade"),url.origin,bookmarkCookieVisit)
     if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
   }
   const response = await proxy(req,io.env,device || (pairing && !redeem))
@@ -340,6 +407,8 @@ async function visit(io, req) {
       (path==="/api/auth/session" && response.status===401))) phone_revoke(io,path,auth)
   if ((desktop || bookmarkCookieVisit) && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
       (path==="/api/auth/session" && response.status===401))) desktop_session(io,req.headers.get("cookie") || "",true)
+  if (route===Route.Visit && !auth && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
+      (path===sessionPath && response.status===401))) revoke_browser(io,url.origin,req.headers.get("cookie") || "")
   if (redeem && !response.ok) return response.status>=500 ? unavailable() : invalidPair()
   if (!response.ok || req.method!=="POST") return response
   const offering = (route===Route.Visit || desktop) && url.origin===io.env.BOOKMARK_ORIGIN && path==="/api/auth/pairing"

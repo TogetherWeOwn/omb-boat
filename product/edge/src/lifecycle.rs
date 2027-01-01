@@ -473,33 +473,49 @@ impl Controller {
         result
     }
 
-    pub fn background_available(&self, io: &Io) -> Result<bool> {
+    pub fn background_available(&self, io: &Io, quiet_read: bool) -> Result<bool> {
         if paused(io)? || io.read("machine")?.as_deref() != Some(&io.setting("BOAT_MACHINE_ID")) {
             return Ok(false);
         }
         let state = State::load(io)?;
-        Ok(matches!(state.phase, Phase::Awake) && state.lease.is_none() && !state.start_pending)
+        let awake =
+            matches!(state.phase, Phase::Awake) && state.lease.is_none() && !state.start_pending;
+        if awake && quiet_read && self.busy.get() {
+            return Err(JsValue::NULL);
+        }
+        Ok(awake)
     }
 
-    pub async fn begin_background(&self, io: Io, path: &str) -> Result<bool> {
+    pub async fn begin_background(&self, io: Io, path: &str, quiet_read: bool) -> Result<bool> {
         if path.ends_with("/lease") || path.ends_with("/result") {
             let until = io.ms() + 2000;
-            while self.draining.get() && self.background_available(&io)? && io.ms() < until {
+            while self.draining.get()
+                && self.background_available(&io, quiet_read)?
+                && io.ms() < until
+            {
                 io.delay(50).await;
             }
         }
-        if self.draining.get() || !self.background_available(&io)? {
+        if self.draining.get() || !self.background_available(&io, quiet_read)? {
             return Ok(false);
         }
         // A persisted Awake can outlive a provider stop. This read-only
         // check never extends a lease, starts Home, or touches visits.
         let until = io.ms() + 3000;
-        if !matches!(io.machine(until).await?, Machine::Ready { expires } if expires > io.ms())
+        let machine = io
+            .machine(until)
+            .await
+            .map_err(|_| JsValue::from_str("provider"))?;
+        if !matches!(machine, Machine::Ready { expires } if expires > io.ms())
             || self.draining.get()
-            || !self.background_available(&io)?
-            || io.power(until).await?.sleeping
+            || !self.background_available(&io, quiet_read)?
+            || io
+                .power(until)
+                .await
+                .map_err(|_| JsValue::from_str("power"))?
+                .sleeping
             || self.draining.get()
-            || !self.background_available(&io)?
+            || !self.background_available(&io, quiet_read)?
         {
             return Ok(false);
         }

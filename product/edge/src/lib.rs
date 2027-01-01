@@ -8,5 +8,6 @@ mod http;
 mod lending;
 mod lifecycle;
 mod phone;
+mod quiet;
 mod transport;
 mod wake;
