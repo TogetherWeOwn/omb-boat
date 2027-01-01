@@ -1,4 +1,5 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
+  passkey_list, passkey_options, passkey_verify, passkey_remove, immutable_asset_path,
   owner_csp, login_page, waking_page, manage_page,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
   page_cookie, page_redirect, page_sandbox, page_set_cookie,
@@ -236,7 +237,61 @@ async function android(req,env,site) {
 
 const pageOriginHeader="x-omb-page-origin"
 
-async function proxy(req, env, {native=false,signal,background=false,computerSecret,pageRead=false,botLink=false}={}) {
+const assetLimit=10*1024*1024
+const assetTypes={
+  js:["text/javascript","application/javascript"],css:["text/css"],woff2:["font/woff2"],
+  svg:["image/svg+xml"],png:["image/png"],webp:["image/webp"],ico:["image/x-icon","image/vnd.microsoft.icon"],
+}
+
+function assetKey(req,url) {
+  if (req.method!=="GET" || req.url!==url.origin+url.pathname || !immutable_asset_path(url.pathname) ||
+      req.headers.has("upgrade") || req.headers.has("range") || req.headers.has("authorization") ||
+      typeof caches==="undefined" || !caches.default) return
+  return new Request(url.origin+url.pathname)
+}
+
+function staticType(key,response) {
+  const type=response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
+  return assetTypes[key.url.split(".").at(-1)].includes(type) ? type : null
+}
+
+async function cachedAsset(key) {
+  try {
+    const response=await caches.default.match(key)
+    if (!response) return
+    const type=staticType(key,response)
+    if (!type || response.status!==200 || response.headers.has("set-cookie") ||
+        response.headers.get("x-omb-static")!=="1") {
+      response.body?.cancel().catch(()=>{})
+      return
+    }
+    return new Response(response.body,{headers:{
+      "content-type":type,"x-content-type-options":"nosniff","x-robots-tag":"noindex, nofollow",
+      "content-security-policy":"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; sandbox",
+      "cache-control":"private, max-age=31536000, immutable","x-omb-edge-cache":"hit",
+    }})
+  } catch { /* Cache outages must not prevent ordinary visits. */ }
+}
+
+async function storeAsset(key,response) {
+  // Inspect the original headers before proxy filtering hides private
+  // cookies or replaces the upstream cache policy. Copy no session headers.
+  const h=response.headers
+  const type=staticType(key,response)
+  if (response.status!==200 || !type || !response.body || h.has("set-cookie") ||
+      h.has("content-range") || h.has("content-disposition") || h.has("location") ||
+      h.has("content-encoding") || overLimit(h,assetLimit) ||
+      (h.has("vary") && h.get("vary").toLowerCase()!=="accept-encoding")) return
+  const directives=(h.get("cache-control") || "").toLowerCase().split(",").map(s=>s.trim())
+  if (directives.some(s=>/^(?:private|no-store|no-cache)(?:\s|=|$)/.test(s)) ||
+      !directives.some(s=>s==="immutable" || (/^max-age\s*=\s*\d+$/.test(s) && Number(s.split("=")[1])>=86400))) return
+  const bytes=await bounded(response.clone().body,assetLimit)
+  await caches.default.put(key,new Response(bytes,{headers:{
+    "content-type":type,"cache-control":"public, max-age=31536000, immutable","x-omb-static":"1",
+  }}))
+}
+
+async function proxy(req, env, {asset,ctx,native=false,signal,background=false,computerSecret,pageRead=false,botLink=false}={}) {
   const url = new URL(req.url)
   const headers = new Headers(req.headers)
   for (const key of [...headers.keys()]) {
@@ -259,10 +314,15 @@ async function proxy(req, env, {native=false,signal,background=false,computerSec
     headers.delete("if-none-match")
     headers.delete("if-modified-since")
   }
+  // Store only identity bytes, independent of the requesting browser's
+  // encoding support. Encoded responses still stream through uncached.
+  if (asset) headers.set("accept-encoding","identity")
   const response = await fetch(env.BOAT_ORIGIN + url.pathname + url.search, {
     method:req.method, body:req.body, headers, redirect:"manual", cache:"no-store", signal,
   })
+  if (asset) ctx.waitUntil(storeAsset(asset,response).catch(()=>{}))
   const out = new Headers(response.headers)
+  out.delete("x-omb-edge-cache")
   const location = out.get("location")
   if (botLink && (location || (response.status>=300 && response.status<400))) {
     response.body?.cancel().catch(()=>{})
@@ -760,7 +820,30 @@ const ownerHeaders = {
   "x-robots-tag":"noindex, nofollow",
 }
 
-async function dashboard(io) {
+async function passkeys(io,req,url,route) {
+  const site=url.origin
+  const register=url.pathname.startsWith("/_omb/passkeys/register/")
+  const reply=(data,headers={})=>Response.json(data,{headers:{...ownerHeaders,...headers}})
+  try {
+    if (route===Route.PasskeyOptions) {
+      const random=crypto.getRandomValues(new Uint8Array(32))
+      return reply(JSON.parse(passkey_options(io,site,register,random)))
+    }
+    if (route===Route.PasskeyRemove) {
+      return passkey_remove(io,site,url.pathname.split("/").at(-1)) ? reply({ok:true}) : denied()
+    }
+    const body=utf8(await bounded(req.body,register ? 16384 : 8192))
+    if (classify(req,io.env,url,io)!==route) return denied()
+    const cookie=await passkey_verify(io,site,register,body,req.headers.get("cookie") || "")
+    if (register) return reply({ok:true})
+    if (!cookie) return denied()
+    const {next}=JSON.parse(body)
+    const redirect=returnPath(site,typeof next==="string" ? next : "/")
+    return reply({ok:true,redirect},{"set-cookie":cookie})
+  } catch { return denied() }
+}
+
+async function dashboard(io,site) {
   const snapshot=()=>JSON.parse(io.controller.dashboard(io))
   const initial=snapshot()
   const live=initial.phase==="awake"
@@ -775,7 +858,7 @@ async function dashboard(io) {
   // A pause, drain or replacement may have overtaken the reads.
   const home=data.phase==="awake" && initial.boatMachineId===data.boatMachineId
     ? report : {status:"asleep"}
-  return Response.json({...data,wakeAt,home,r2},{headers:ownerHeaders})
+  return Response.json({...data,wakeAt,home,r2,passkeys:JSON.parse(passkey_list(io,site))},{headers:ownerHeaders})
 }
 
 async function manualWake(io) {
@@ -809,7 +892,10 @@ async function visit(io, req) {
     if (classify(req,io.env,url,io)!==Route.ManageSettings) return denied()
     return new Response(null,{status:io.controller.settings(io,body),headers:ownerHeaders})
   }
-  if (route===Route.ManageData) return dashboard(io)
+  if (route===Route.ManageData) return dashboard(io,url.origin)
+  if ([Route.PasskeyOptions,Route.PasskeyVerify,Route.PasskeyRemove].includes(route)) {
+    return passkeys(io,req,url,route)
+  }
   if (route===Route.ManageWake) return manualWake(io)
   if (route===Route.QuietRead) return quietRead(io,req,url)
   if ([Route.LinkOwner,Route.LinkInvite,Route.LinkSync,Route.LinkFile,Route.LinkDiscovery].includes(route)) {
@@ -850,6 +936,18 @@ async function visit(io, req) {
     if (tickets.length && (tickets.length!==1 || path!=="/api/events" || req.method!=="GET")) return denied()
     if (!phone_device(io,auth,tickets[0])) return denied()
   } else if (route !== Route.Visit) return denied()
+  // A desktop route alone is only a candidate. The exact grant check
+  // above must succeed before touching the shared static cache.
+  const asset=(desktop || route===Route.Visit) && assetKey(req,url)
+  if (asset) {
+    const hit=await cachedAsset(asset)
+    if (classify(req,io.env,url,io)!==route ||
+        (desktop && !desktop_session(io,req.headers.get("cookie"),false))) {
+      hit?.body?.cancel().catch(()=>{})
+      return denied()
+    }
+    if (hit) return hit
+  }
   if (!await io.controller.cycle(io,true)) return waiting(req)
   if (route===Route.Visit) {
     // A deep-linked app document needs the same verified stock session as /.
@@ -858,7 +956,7 @@ async function visit(io, req) {
     const cookie = await session(io,req.method,appDocument,req.headers.get("cookie") || "",req.headers.has("upgrade"),url.origin,bookmarkCookieVisit)
     if (cookie) return page(303,"",{location:retryPath(req) || "/", "set-cookie":cookie})
   }
-  const response = await proxy(req,io.env,{native:device || (pairing && !redeem)})
+  const response = await proxy(req,io.env,{asset,ctx:io.ctx,native:device || (pairing && !redeem)})
   // Only extend the signed-in app shell. Never rewrite a JS bundle, user
   // document, iframe, error page, or the operator origin.
   if ((desktop || route===Route.Visit) && url.origin===io.env.BOOKMARK_ORIGIN &&
@@ -914,6 +1012,7 @@ async function visit(io, req) {
 
 export class Home {
   constructor(ctx, env) {
+    this.ctx = ctx
     this.storage = ctx.storage
     this.env = env
     this.controller = new Controller()
@@ -936,6 +1035,15 @@ export class Home {
     for (const {live,abort} of this.linkRequests) {
       if (live && live()===undefined) abort.abort("revoked")
     }
+  }
+
+  async check_passkey(x,y,signature,message) {
+    const key=await crypto.subtle.importKey("jwk",{kty:"EC",crv:"P-256",x,y},
+      {name:"ECDSA",namedCurve:"P-256"},false,["verify"])
+    // Enrollment validates the public point only. Assertions always
+    // include both a DER-decoded signature and the signed bytes.
+    if (signature===undefined && message===undefined) return true
+    return crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,signature,message)
   }
 
   nonce() { return crypto.randomUUID().replaceAll("-","") }

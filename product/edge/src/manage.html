@@ -23,6 +23,15 @@
 <section class="card"><h2>Awake Time &amp; Sleep Efficiency</h2>
 <dl id="usage"></dl><small id="tracked"></small></section>
 <section class="card"><h2>Wake &amp; sleep activity</h2><dl id="activity"></dl></section>
+<section class="card"><h2>Passkeys</h2>
+<p>Sign in on this host with your device lock. Keep your owner key for recovery.</p>
+<div id="passkeys"></div>
+<form id="enroll" hidden>
+<label for="label">Passkey label (optional)</label>
+<div class="field"><input id="label" maxlength="64" placeholder="My laptop" autocomplete="off"></div>
+<button id="add" class="secondary">Add passkey</button>
+</form>
+<small id="passkeyStatus" role="status"></small></section>
 <section class="card"><h2>Connected devices &amp; grants</h2><dl id="devices"></dl>
 <small>Active grants can include devices that are offline.</small></section>
 </div></main>

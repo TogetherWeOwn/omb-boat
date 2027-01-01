@@ -30,7 +30,7 @@ admission checks, Boat requests and lifecycle.
 ## Sign in and manage Home
 
 Open `/_omb/manage` on the bookmark or the primary workers.dev address.
-If prompted, enter your owner key. Each host has a separate sign-in.
+Sign in with your owner key or a registered passkey. Each host has a separate sign-in.
 Opening the form, signing in and loading the dashboard leave a sleeping
 Home asleep. Bookmark this page to check on Home without starting it.
 
@@ -75,6 +75,62 @@ skip R2 entirely. Each refresh lists up to five pages of 1,000 objects,
 returning only count and bytes. A partial result has `truncated: true`.
 An unbound or unavailable bucket returns `available: false`. No R2
 binding is required by the checked-in Worker configuration.
+
+### Owner passkeys
+
+1. Sign in with your owner key on the host you intend to use. Open
+   `/_omb/manage`, enter an optional label under **Passkeys**, and choose
+   **Add passkey**. Complete the device prompt with Touch ID, Face ID,
+   Windows Hello or a compatible device PIN. Keep `OWNER_KEY` for recovery.
+2. On your next visit, choose **Sign in with Passkey**. The button appears
+   when the browser supports WebAuthn and this host has a registration.
+   If a prompt expires or you lose the device, use the owner key form.
+   Both methods issue the same seven-day, host-bound, HttpOnly cookie
+   and use the same validated return path.
+3. To stop accepting a passkey, choose **Remove** next to its label and
+   confirm. This removes its registration on this host. Existing cookies
+   remain valid until sign-out, expiry or owner key rotation. Remove the
+   saved passkey from your device or password manager separately.
+
+The controller stores up to eight registrations in total under
+`passkeys/v1`. Each belongs to the exact origin where it was added.
+Register separately on the bookmark and primary workers.dev address.
+The dashboard returns only this host's credential IDs, labels, creation
+times and last-use times. The Worker never receives a private key or
+biometric data. Rotating `OWNER_KEY` invalidates cookies but leaves
+passkey registrations in place.
+
+The same-origin `POST /_omb/passkeys/register/{options,verify}` and
+`DELETE /_omb/passkeys/<credential-id>` routes require the owner cookie.
+The public, same-origin `POST /_omb/passkeys/login/{options,verify}`
+routes work while Home sleeps. A login request gets only availability
+and the WebAuthn options needed to select a credential. Challenges are
+single-use, expire after two minutes and share a 16-entry queue.
+The Worker requests ES256, user verification and no identifying
+attestation. It checks the origin, hostname, presence and verification
+flags, verifies assertions with WebCrypto, and requires advancing
+counters unless both values are zero. No external provider is involved.
+
+### Authenticated static assets
+
+The Worker checks the owner cookie or exact paired desktop grant before
+looking in Cloudflare's default cache. Only canonical GETs for flat,
+hash-named UI files such as `/assets/app-B8c_0-Kz.js` qualify. The key
+contains the HTTPS origin and path. Queries, ranges, upgrades, HTML,
+API responses, owner page files and edge controls bypass this cache.
+
+A miss follows the normal Home visit path. The Worker copies at most
+10 MiB of a complete 200 response with a matching JavaScript, CSS, WOFF2,
+SVG, PNG, WebP or ICO media type. Home must mark the file `immutable` or
+give it a `max-age` of at least one day. Cookies, private or no-store
+policies, and personalized variants prevent storage. Publish only shared
+UI files at these paths and change the filename hash whenever bytes change.
+
+A hit returns `x-omb-edge-cache: hit` and
+`Cache-Control: private, max-age=31536000, immutable`. It makes no Boat
+or Home request and does not count as a wake. Browsers can reuse these
+static bytes locally after sign-out. Missing cache support or a failed
+cache write leaves the ordinary proxy path available.
 
 ### Power settings and usage
 
