@@ -2460,6 +2460,14 @@ for (const cause of ["expiry","eviction"]) test(
     lab.session=original
   }
   const before=lab.calls.length
+  const missing=await lab.mobile("/api/inbox",renderer)
+  assert.equal(missing.status,503)
+  assert.equal(missing.headers.get("x-omb-cloud-power"),"unconfirmed")
+  const hint=await missing.json()
+  assert.equal(hint.action,"reload_home")
+  assert.match(hint.message,/32 browser sessions/)
+  assert.equal(missing.headers.has("location"),false)
+  assert.equal(missing.headers.has("set-cookie"),false)
   assert.deepEqual(await stockRefusalPoll(lab,renderer.headers.cookie),[503,"unconfirmed"])
   assert.equal(lab.calls.length,before)
   const root=await lab.mobile("/",{headers:{cookie:renderer.headers.cookie},redirect:"manual"})
@@ -2545,6 +2553,48 @@ test("quiet reads preserve stock sleep responses and never relay redirects or se
   assert.equal(r.headers.get("x-omb-cloud-power"),"unconfirmed")
   assert.equal(r.headers.has("location"),false)
   await r.text()
+})
+
+test("quiet read diagnostics report fixed stages once, without request data or lifecycle noise",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const renderer=await browserPolls(lab)
+  const logs=[]
+  lab.captureLog=entry=>logs.push(entry.message)
+  await lab.restart()
+  const before=await lab.status()
+  async function deferred(state="unconfirmed") {
+    const r=await lab.mobile("/api/inbox",renderer)
+    assert.equal(r.status,503)
+    assert.equal(r.headers.get("x-omb-cloud-power"),state)
+    assert.deepEqual(await r.json(),{error:state})
+  }
+  const type=lab.machine.type
+  lab.machine.type="private-provider-value"
+  await deferred()
+  await deferred()
+  lab.machine.type=type
+  lab.onHome=(_req,url)=>url.pathname==="/api/cloud/power"
+    ? new Response("private-power-value",{status:502}) : undefined
+  await deferred()
+  lab.onHome=(_req,url)=>url.pathname==="/api/inbox"
+    ? new Response(gzipSync(Buffer.alloc(4194305)),{encodeBody:"manual",headers:{"content-encoding":"gzip"}})
+    : undefined
+  await deferred()
+  await deferred()
+  lab.onHome=(_req,url)=>url.pathname==="/api/inbox"
+    ? new Response("private-home-value",{status:502}) : undefined
+  const failed=await lab.mobile("/api/inbox",renderer)
+  assert.equal(failed.status,502)
+  await failed.text()
+  lab.onHome=undefined
+  lab.power={sleeping:true,idle:false}
+  await deferred("asleep")
+  assert.equal((await lab.status()).visits,before.visits)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  await deferred("asleep")
+  await lab.restart()
+  assert.deepEqual(logs,["provider","power","response","home"].map(stage=>
+    JSON.stringify({event:"quiet_read_failed",stage})))
 })
 
 test("an interrupted stock poll releases the quiet read before maintenance pause",{timeout:8000},async t=>{

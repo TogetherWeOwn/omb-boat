@@ -1,7 +1,7 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
-  quiet_credential, quiet_owner_can_defer, revoke_browser, wake_receipt } from "./pkg/omb_edge.js"
+  quiet_credential, quiet_owner_can_defer, browser_reload_hint, revoke_browser, wake_receipt } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -20,7 +20,7 @@ const wakeReply = status => new Response(null,{status,headers:{"cache-control":"
 // A no-referrer document sends Origin: null on a form POST.
 const prompt = () => page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>', {"referrer-policy":"same-origin"})
 const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
-const powerUnavailable = (state="asleep") => Response.json({error:state},{status:503,headers:{
+const powerUnavailable = (state="asleep",extra) => Response.json({error:state,...extra},{status:503,headers:{
   "cache-control":"no-store", "x-omb-cloud-power":state,
 }})
 const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
@@ -216,6 +216,15 @@ const sessionPath="/api/auth/session"
 const discoveryPath="/.well-known/openmausbot/environment"
 const authRefused = status => status===401 || status===403
 
+// Fixed labels only. Bound noisy failures without writing anything to storage.
+const nextWarning=new Map()
+function quietWarning(stage) {
+  const now=Date.now()
+  if (now < (nextWarning.get(stage) ?? 0)) return
+  nextWarning.set(stage,now+60_000)
+  console.warn(JSON.stringify({event:"quiet_read_failed",stage}))
+}
+
 async function quietRead(io,req,url) {
   const {origin,pathname}=url
   const authorization=req.headers.get("authorization") || ""
@@ -223,14 +232,18 @@ async function quietRead(io,req,url) {
   const credential=()=>quiet_credential(io,origin,cookies,authorization)
   const cookie=credential()
   if (cookie===undefined) return !authorization && quiet_owner_can_defer(io,origin,cookies)
-    ? powerUnavailable("unconfirmed") : denied()
+    ? powerUnavailable("unconfirmed",{action:"reload_home",message:browser_reload_hint()}) : denied()
   // The renderer follows a cookie-auth refusal with an unmarked session
   // probe. Defer an admitted cookie read if its credential stops working.
   const lostCredential=()=>authorization ? denied() : powerUnavailable("unconfirmed")
   const signal=AbortSignal.any([req.signal,AbortSignal.timeout(pathname.endsWith("/job") ? 30_000 : 10_000)])
   if (signal.aborted) return powerUnavailable("unconfirmed")
-  const ready=await io.controller.begin_background(io,pathname,true).catch(()=>null)
+  const ready=await io.controller.begin_background(io,pathname,true).catch(stage=>{
+    if (!req.signal.aborted && (stage==="provider" || stage==="power")) quietWarning(stage)
+    return null
+  })
   if (!ready) return powerUnavailable(ready===null ? "unconfirmed" : "asleep")
+  let stage
   try {
     if (credential()===undefined) return lostCredential()
     if (!io.controller.background_available(io,true)) return powerUnavailable()
@@ -239,17 +252,22 @@ async function quietRead(io,req,url) {
     if (cookie) headers.set("cookie",cookie)
     if (authorization) headers.set("authorization",authorization)
     if (req.headers.has("origin")) headers.set("origin",origin)
+    stage="home"
     const upstream=await proxy(new Request(req.url,{headers}),io.env,true,signal,true)
+    stage="response"
     const {response}=await jsonReply(upstream,4*1024*1024)
     signal.throwIfAborted()
+    stage=undefined
     if (credential()===undefined) return lostCredential()
     if (!io.controller.background_available(io,false)) return powerUnavailable()
+    if (response.status>=500 && response.headers.get("x-omb-cloud-power")!=="asleep") quietWarning("home")
     // A redirect could turn a poll into a fresh unmarked request.
     if (response.headers.has("location") || (!authorization && authRefused(response.status))) {
       return powerUnavailable("unconfirmed")
     }
     return response
   } catch {
+    if (!req.signal.aborted && (stage || signal.aborted)) quietWarning(signal.aborted ? "timeout" : stage)
     return powerUnavailable("unconfirmed")
   } finally { io.controller.end_background() }
 }

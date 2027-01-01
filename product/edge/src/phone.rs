@@ -279,8 +279,23 @@ pub fn remember_browser(
         return Ok(());
     }
     registry.browsers.retain(|grant| grant.digest != digest);
-    add(&mut registry.browsers, 32, session.id(), digest, until);
+    add(
+        &mut registry.browsers,
+        BROWSER_LIMIT,
+        session.id(),
+        digest,
+        until,
+    );
     registry.save(io)
+}
+
+const BROWSER_LIMIT: usize = 32;
+
+#[wasm_bindgen]
+pub fn browser_reload_hint() -> String {
+    format!(
+        "Reload Home to register this browser again. Home remembers up to {BROWSER_LIMIT} browser sessions for background reads."
+    )
 }
 
 #[wasm_bindgen]

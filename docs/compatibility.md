@@ -218,6 +218,20 @@ reads nor uses a quiet reply to extend its grant. Existing owner tabs
 register during a foreground reload after upgrade, rollback or loss of
 the browser grant. Home still has to verify the stock session. [cloud-power.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts) [sessions.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/sessions.ts) [request-auth.ts](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/request-auth.ts)
 
+Home remembers up to 32 verified browser sessions for background reads.
+After expiry or replacement of the oldest entry, an otherwise eligible
+owner browser receives `503 unconfirmed` with `action: "reload_home"`
+and a reload instruction. Stock clients need a manual foreground reload
+to register again. This limit leaves the Home login and paired devices
+intact. The Worker never redirects a poll or reloads a tab automatically.
+
+The Worker logs `quiet_read_failed` with a fixed stage of `provider`,
+`power`, `home`, `response` or `timeout`. Each isolate emits at most
+one warning per stage per minute. These warnings help locate a failure.
+They omit request details and are unsuitable for counting failed reads.
+An expected sleep, pause, power decision or cancelled client request
+needs no warning.
+
 ### Local evidence
 
 Against `34d295a61d8fc7b8dabba65460427966f906914a`, the compiled Worker

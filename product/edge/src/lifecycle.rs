@@ -502,10 +502,18 @@ impl Controller {
         // A persisted Awake can outlive a provider stop. This read-only
         // check never extends a lease, starts Home, or touches visits.
         let until = io.ms() + 3000;
-        if !matches!(io.machine(until).await?, Machine::Ready { expires } if expires > io.ms())
+        let machine = io
+            .machine(until)
+            .await
+            .map_err(|_| JsValue::from_str("provider"))?;
+        if !matches!(machine, Machine::Ready { expires } if expires > io.ms())
             || self.draining.get()
             || !self.background_available(&io, quiet_read)?
-            || io.power(until).await?.sleeping
+            || io
+                .power(until)
+                .await
+                .map_err(|_| JsValue::from_str("power"))?
+                .sleeping
             || self.draining.get()
             || !self.background_available(&io, quiet_read)?
         {
