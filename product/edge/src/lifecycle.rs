@@ -486,6 +486,16 @@ impl Controller {
         Ok(awake)
     }
 
+    pub fn begin_page_read(&self, io: &Io) -> Result<bool> {
+        // Home checks the capability itself. A candidate may reach a ready
+        // runtime, without reconciling Boat or counting an owner visit.
+        if self.busy.get() || self.draining.get() || !self.background_available(io, false)? {
+            return Ok(false);
+        }
+        self.background.set(self.background.get() + 1);
+        Ok(true)
+    }
+
     pub async fn begin_background(&self, io: Io, path: &str, quiet_read: bool) -> Result<bool> {
         if path.ends_with("/lease") || path.ends_with("/result") {
             let until = io.ms() + 2000;

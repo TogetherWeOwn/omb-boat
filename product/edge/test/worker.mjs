@@ -3123,6 +3123,347 @@ test("Devices keeps the HTTPS computer link and renders the native phone QR from
   assert.equal((await offer()).bookmarkQr,undefined)
 })
 
+const pagePath="/api/published-pages/"+"a".repeat(32)+"/"
+const otherPage="/api/published-pages/"+"b".repeat(32)+"/"
+const pageToken=Buffer.alloc(32,21).toString("base64url")
+const assetFolder="/api/owner-page-files/"+pageToken+"/"
+const assetPath=assetFolder+"nested/example%20file.css?v=1"
+const pageCookie="omb_owner_page="+Buffer.alloc(32,22).toString("base64url")
+const openCode=Buffer.alloc(32,23).toString("base64url")
+const pageCsp=site=>`default-src ${site}; base-uri ${site}/api/owner-page-files/; sandbox allow-scripts allow-forms`
+
+function installOwnerPage(lab, site) {
+  const stock=lab.phone
+  const page={live:true, signedIn:true, folder:false, cookie:false, code:false, exchanges:0}
+  lab.phone=async(req,path,body)=>{
+    const url=new URL(req.url)
+    if (!path.startsWith("/api/published-pages/") && !path.startsWith("/api/owner-page-files/")) {
+      return stock?.(req,path,body)
+    }
+    const marker=req.headers.get("x-omb-page-origin")
+    if (marker && marker!==site) return new Response(null,{status:403})
+    const cookies=req.headers.get("cookie").split(";").map(v=>v.trim())
+    const admitted=cookies.includes(lab.session) || cookies.includes(desktopCookie) ||
+      req.headers.get("authorization")===phoneHeaders.authorization
+    const headers=marker && !page.oldRuntime ? {"x-omb-page-origin":marker} : {}
+    const answer=(status,payload=null,extra={})=>new Response(req.method==="HEAD" ? null : payload,{
+      status,headers:{...headers,...extra},
+    })
+    if (req.method==="POST" && path===pagePath+"open") {
+      if (!admitted || !page.signedIn) return answer(401)
+      page.code=true
+      return Response.json({url:site+pagePath+"?omb_page_code="+openCode})
+    }
+    if (marker) {
+      assert.deepEqual(cookies.sort(),["_port_auth=synthetic-port",
+        ...(cookies.includes(pageCookie) ? [pageCookie] : [])].sort())
+      for (const header of ["authorization","x-openmausbot-companion","x-omb-computer-secret","if-none-match"]) {
+        assert.equal(req.headers.get(header),null,header)
+      }
+    }
+    await page.beforeReply?.(req)
+    if (path.startsWith("/api/owner-page-files/")) {
+      assert.deepEqual(cookies,["_port_auth=synthetic-port"])
+      if (!page.folder || page.folderExpired || !page.live || !page.signedIn || !path.startsWith(assetFolder)) return answer(404)
+      if (req.headers.get("sec-fetch-mode")==="navigate" && req.headers.get("sec-fetch-dest")==="document") {
+        return answer(303,null,{location:pagePath+path.slice(assetFolder.length)+url.search})
+      }
+      return answer(200,page.fileBody?.() ?? "h1{color:navy}",{
+        "content-type":"text/css","content-security-policy":page.csp ?? pageCsp(site),vary:"origin",
+        ...(req.headers.get("origin")==="null" ? {"access-control-allow-origin":"null"} : {}),
+      })
+    }
+    const code=url.searchParams.get("omb_page_code")
+    const live=page.live && page.signedIn && path.startsWith(pagePath)
+    if (code && page.code) {
+      page.code=false
+      if (live && code===openCode && !page.codeExpired) {
+        page.cookie=true
+        page.exchanges++
+        return answer(303,null,{location:path,"set-cookie":
+          pageCookie+"; Path="+pagePath+"; HttpOnly; SameSite=Lax; Max-Age=86400; Secure"})
+      }
+    }
+    if (!live || (!admitted && !(page.cookie && !page.cookieExpired && cookies.includes(pageCookie)))) return answer(401)
+    page.folder=true
+    return answer(200,`<!doctype html><base href="${assetFolder}"><h1>Private page</h1>`,{
+      "content-type":"text/html","content-security-policy":page.csp ?? pageCsp(site),
+    })
+  }
+  return page
+}
+
+test("owner page opens a stock code and streams files without the app sign-in",async t=>{
+  const lab=await fixture(t,{metrics:true})
+  const stock=installOwnerPage(lab,origin)
+  lab.machine.state="ready"
+  const owner=await lab.login()
+  assert.equal((await owner("/app")).status,200)
+  const open=()=>owner(pagePath+"open",jsonPost({},{origin,cookie:owner.cookie+"; "+lab.session}))
+  assert.equal((await owner(pagePath+"open",jsonPost({},{origin}))).status,401)
+  const grant=await (await open()).json()
+  const from=grant.url.slice(origin.length)
+  const before=await lab.status()
+  const calls=lab.calls.length
+  const openBrowser=()=>lab.send(from,{redirect:"manual",headers:{
+    "sec-fetch-site":"none","sec-fetch-mode":"navigate","sec-fetch-dest":"document",
+  }})
+
+  const attempted=await Promise.all([openBrowser(),openBrowser()])
+  assert.deepEqual(attempted.map(r=>r.status).sort(),[303,401])
+  const exchanged=attempted.find(r=>r.status===303)
+  assert.equal(exchanged.headers.get("location"),origin+pagePath)
+  assert.equal(exchanged.headers.get("set-cookie"),
+    pageCookie+"; Path="+pagePath+"; HttpOnly; SameSite=Lax; Max-Age=86400; Secure")
+  assert.equal(exchanged.headers.get("referrer-policy"),"no-referrer")
+  assert.equal(stock.exchanges,1)
+  const view=await lab.send(pagePath,{headers:{cookie:pageCookie+"; "+lab.session}})
+  assert.equal(view.status,200)
+  assert.equal(view.headers.get("content-security-policy"),pageCsp(origin))
+  assert.match(await view.text(),new RegExp("<base href=\""+assetFolder))
+  assert.equal(view.headers.get("x-omb-page-origin"),null)
+
+  const headers={origin:"null","sec-fetch-site":"cross-site",cookie:pageCookie+"; "+owner.cookie+"; "+lab.session,
+    authorization:"Bearer synthetic-personal","x-openmausbot-companion":"1","x-omb-computer-secret":"private","if-none-match":"ignored"}
+  for (const method of ["GET","HEAD"]) {
+    const r=await lab.send(assetPath,{method,headers})
+    assert.equal(r.status,200)
+    assert.equal(r.headers.get("access-control-allow-origin"),"null")
+    assert.equal(r.headers.get("access-control-allow-credentials"),null)
+    assert.equal(r.headers.get("set-cookie"),null)
+    assert.match(r.headers.get("cache-control"),/private, no-store/)
+    assert.equal(await r.text(),method==="GET" ? "h1{color:navy}" : "")
+  }
+  const noOrigin=await lab.send(assetPath,{headers:{"sec-fetch-mode":"no-cors","sec-fetch-site":"cross-site"}})
+  assert.equal(noOrigin.status,200)
+  assert.equal(noOrigin.headers.get("access-control-allow-origin"),null)
+  assert.equal(await noOrigin.text(),"h1{color:navy}")
+  const navigation=await lab.send(assetPath,{redirect:"manual",headers:{
+    "sec-fetch-mode":"navigate","sec-fetch-dest":"document","sec-fetch-site":"cross-site",
+  }})
+  assert.equal(navigation.status,303)
+  assert.equal(navigation.headers.get("location"),origin+pagePath+"nested/example%20file.css?v=1")
+  assert.equal((await lab.status()).visits,before.visits)
+  assert.ok(lab.calls.slice(calls).every(c=>c.path.startsWith("/api/published-pages/") ||
+    c.path.startsWith("/api/owner-page-files/")))
+})
+
+test("only the current Home binding receives well-formed read-only page capabilities",async t=>{
+  const lab=await fixture(t,{metrics:true,bookmarkOrigin:bookmark})
+  const stock=installOwnerPage(lab,origin)
+  const code=pagePath+"?omb_page_code="+openCode
+  const opaque={origin:"null","sec-fetch-site":"cross-site"}
+  const headers={cookie:pageCookie}
+  assert.equal((await lab.send(code,{redirect:"manual"})).status,503)
+  assert.equal((await lab.send(assetPath,{headers:opaque})).status,503)
+  assert.equal(lab.calls.length,0)
+  assert.equal((await lab.status()).visits,0)
+  lab.machine.state="ready"
+  const owner=await lab.login()
+  assert.equal((await owner("/app")).status,200)
+  const before=lab.calls.length
+  for (const [path,opts] of [
+    [pagePath,{}],[pagePath+"open",{method:"POST",headers:{origin,cookie:pageCookie}}],
+    [otherPage,{headers:{cookie:"omb_owner_page=bad"}}],
+    [pagePath,{headers:{cookie:pageCookie+"; "+pageCookie}}],
+    [code+"&omb_page_code="+openCode,{}],[pagePath+"?omb_page_code=short",{}],
+    [code,{headers:opaque}],[code,{headers:{"sec-fetch-site":"cross-site","sec-fetch-dest":"iframe"}}],
+    [assetFolder.replace(pageToken,"short")+"x.css",{headers:opaque}],
+    [assetFolder+"nested%2Fx.css",{headers:opaque}],[assetFolder+"nested//x.css",{headers:opaque}],
+    [assetPath+"&_token=blocked",{headers:opaque}],[assetPath+"&omb_page_code="+openCode,{headers:opaque}],
+    [assetPath,{method:"OPTIONS",headers:opaque}],[assetPath,{method:"POST",headers:opaque}],
+    [assetPath,{headers:{origin:"https://another.example.com"}}],
+    ["/api/page-files/"+pageToken+"/x.css",{headers:opaque}],
+    ["/api/auth/session",{headers:{...opaque,cookie:owner.cookie}}],
+  ]) {
+    const r=await lab.send(path,{redirect:"manual",...opts})
+    assert.equal(r.status,403,path)
+    assert.equal(r.headers.get("access-control-allow-origin"),null)
+  }
+  assert.equal(lab.calls.length,before)
+
+  stock.code=true
+  assert.equal((await lab.send(code,{redirect:"manual"},bookmark)).status,403)
+  assert.equal(stock.code,true)
+  assert.equal((await lab.send(code,{method:"HEAD",redirect:"manual"})).status,403)
+  assert.equal(stock.code,true)
+  assert.equal((await owner(code,{method:"HEAD",redirect:"manual"})).status,403)
+  assert.equal(stock.code,true)
+  stock.codeExpired=true
+  assert.equal((await lab.send(code,{redirect:"manual"})).status,401)
+  assert.equal(stock.exchanges,0)
+  stock.codeExpired=false
+  stock.oldRuntime=true
+  stock.code=true
+  const mixed=await lab.send(code,{redirect:"manual"})
+  assert.equal(mixed.status,403)
+  assert.equal(mixed.headers.get("set-cookie"),null)
+  assert.equal(stock.code,false)
+  stock.oldRuntime=false
+  stock.code=true
+  assert.equal((await lab.send(otherPage+"?omb_page_code="+openCode,{redirect:"manual"})).status,401)
+  assert.equal((await lab.send(code,{redirect:"manual"})).status,401)
+  stock.cookie=true
+  assert.equal((await lab.send(otherPage,{headers})).status,401)
+  assert.equal((await lab.send(pagePath,{headers})).status,200)
+  stock.csp=pageCsp(origin)+" allow-same-origin"
+  assert.equal((await lab.send(pagePath,{headers})).status,403)
+  assert.equal((await lab.send(assetPath,{headers:opaque})).status,403)
+  stock.csp=undefined
+  stock.cookieExpired=true
+  stock.folderExpired=true
+  assert.equal((await lab.send(pagePath,{headers})).status,401)
+  assert.equal((await lab.send(assetPath,{headers:opaque})).status,404)
+  stock.cookieExpired=false
+  stock.folderExpired=false
+  stock.live=false
+  assert.equal((await lab.send(pagePath,{headers})).status,401)
+  assert.equal((await lab.send(assetPath,{headers:opaque})).status,404)
+  stock.live=true
+  stock.signedIn=false
+  assert.equal((await lab.send(pagePath,{headers})).status,401)
+  assert.equal((await lab.send(assetPath,{headers:opaque})).status,404)
+  await lab.restart()
+  assert.equal((await lab.send(pagePath,{headers})).status,401)
+  assert.equal((await lab.status()).visits,1)
+  const attempts=lab.calls.length
+  lab.machine.id="bx_replaced"
+  await lab.restart()
+  assert.equal((await lab.send(assetPath,{headers:opaque})).status,503)
+  assert.equal(lab.calls.length,attempts)
+})
+
+test("cached page capabilities cannot wake an established sleeping Home",async t=>{
+  const lab=await fixture(t,{metrics:true})
+  const stock=installOwnerPage(lab,origin)
+  await lab.idle()
+  stock.cookie=true
+  assert.equal((await lab.send(pagePath,{headers:{cookie:pageCookie}})).status,200)
+  await lab.tick()
+  const asleep=await lab.status()
+  assert.equal(asleep.stopRequests,1)
+  const calls=lab.calls.length
+  for (const [path,headers] of [
+    [pagePath,{cookie:pageCookie}],
+    [pagePath+"?omb_page_code="+openCode,{}],
+    [assetPath,{origin:"null"}],
+  ]) {
+    assert.equal((await lab.send(path,{headers,redirect:"manual"})).status,503)
+  }
+  assert.equal(lab.calls.length,calls)
+  assert.deepEqual(await lab.status(),asleep)
+})
+
+test("page assets already streaming drain before sleep and new reads wait",{timeout:10000},async t=>{
+  const lab=await fixture(t,{metrics:true})
+  const stock=installOwnerPage(lab,origin)
+  await lab.idle()
+  stock.folder=true
+  let content, atPower, continuePower
+  stock.fileBody=()=>new ReadableStream({start(controller){
+    content=controller
+    content.enqueue(new TextEncoder().encode("first"))
+  }})
+  const options={headers:{origin:"null"}}
+  const reply=await lab.send(assetPath,options)
+  assert.equal(reply.status,200)
+  const reader=reply.body.getReader()
+  assert.equal(new TextDecoder().decode((await reader.read()).value),"first")
+  const checking=new Promise(resolve=>{atPower=resolve})
+  const hold=new Promise(resolve=>{continuePower=resolve})
+  lab.onPower=async()=>{lab.onPower=null;atPower();await hold}
+  const sleep=lab.tick()
+  try {
+    await checking
+    const calls=lab.calls.length
+    assert.equal((await lab.send(assetPath,options)).status,503)
+    assert.equal(lab.calls.length,calls)
+    continuePower()
+    // Let the controller receive the idle report while the file remains open.
+    await new Promise(resolve=>setTimeout(resolve,100))
+    assert.equal(lab.calls.some(c=>c.path==="/api/cloud/power/sleep"),false)
+    content.enqueue(new TextEncoder().encode("last"))
+    content.close()
+    assert.equal(new TextDecoder().decode((await reader.read()).value),"last")
+    assert.equal((await reader.read()).done,true)
+  } finally { continuePower() }
+  await sleep
+  assert.equal((await lab.status()).stopRequests,1)
+})
+
+test("a stalled page file body is cut off and releases maintenance admission",{timeout:10000},async t=>{
+  const lab=await fixture(t)
+  const stock=installOwnerPage(lab,origin)
+  await lab.idle()
+  stock.folder=true
+  stock.fileBody=()=>new ReadableStream({start(controller){
+    controller.enqueue(new TextEncoder().encode("first"))
+  }})
+  const reply=await lab.send(assetPath,{headers:{origin:"null"}})
+  assert.equal(reply.status,200)
+  const reader=reply.body.getReader()
+  assert.equal(new TextDecoder().decode((await reader.read()).value),"first")
+  assert.equal((await lab.admin("pause",{})).status,409)
+  await assert.rejects(reader.read())
+  assert.equal((await lab.admin("pause",{})).status,200)
+})
+
+test("a delayed page reply cannot cross a maintenance pause and a lost exchange is spent",{timeout:10000},async t=>{
+  const lab=await fixture(t,{metrics:true})
+  const stock=installOwnerPage(lab,origin)
+  lab.machine.state="ready"
+  const owner=await lab.login()
+  assert.equal((await owner("/app")).status,200)
+  const code=pagePath+"?omb_page_code="+openCode
+  stock.code=true
+  let arrived,release
+  const waiting=new Promise(resolve=>{arrived=resolve})
+  const delayed=new Promise(resolve=>{release=resolve})
+  stock.beforeReply=async()=>{arrived();await delayed}
+  const opening=lab.send(code,{redirect:"manual"})
+  try {
+    await waiting
+    assert.equal((await lab.admin("pause",{})).status,409)
+    assert.equal((await lab.send(code,{redirect:"manual"})).status,503)
+  } finally {release()}
+  const closed=await opening
+  assert.equal(closed.status,503)
+  assert.equal(closed.headers.get("set-cookie"),null)
+  assert.equal(stock.exchanges,1)
+  assert.equal(stock.code,false)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  assert.equal((await lab.status()).visits,1)
+})
+
+test("paired desktop and device opens still use Home's authenticated grant endpoint",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  await lab.open()
+  lab.expectedPair=windows
+  assert.equal((await lab.mobile("/api/auth/pair",desktopPost(windows))).status,200)
+  await lab.open()
+  lab.expectedPair=byQr
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  const stock=installOwnerPage(lab,bookmark)
+  for (const [headers,credential] of [
+    [{cookie:desktopCookie,origin:bookmark},"cookie"],
+    [phoneHeaders,"authorization"],
+  ]) {
+    const r=await lab.mobile(pagePath+"open",jsonPost({},headers))
+    assert.equal(r.status,200)
+    const mint=lab.calls.at(-1)
+    assert.equal(mint.path,pagePath+"open")
+    assert.ok(mint.headers.get(credential).includes(headers[credential]))
+    assert.equal(mint.headers.get("x-omb-page-origin"),null)
+    const link=(await r.json()).url
+    assert.equal(link,bookmark+pagePath+"?omb_page_code="+openCode)
+    const visits=(await lab.status()).visits
+    const exchange=await lab.mobile(link.slice(bookmark.length),{redirect:"manual"})
+    assert.equal(exchange.status,303)
+    assert.equal((await lab.status()).visits,visits)
+  }
+  assert.equal(stock.exchanges,2)
+})
+
 test("Devices extends compressed and decoded bookmark shells without changing other pages",async t=>{
   const {gzipSync,gunzipSync}=await import("node:zlib")
   const lab=await phoneFixture(t)

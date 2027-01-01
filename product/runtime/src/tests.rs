@@ -29,6 +29,8 @@ use crate::container::private_dir;
 
 const PUBLIC: &str = "https://home.example.test";
 const BOAT: &str = "https://origin.example.test";
+const PAGE_STREAM: &str =
+    "/api/owner-page-files/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/stall.css";
 const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -313,7 +315,7 @@ async fn fake_home(
                 )
                 .unwrap()
         }
-        "/stream" => {
+        "/stream" | PAGE_STREAM => {
             let frames = futures_util::stream::unfold((0, stream), |(state, stream)| async move {
                 match state {
                     0 => Some((Ok(Frame::data(Bytes::from_static(b"first"))), (1, stream))),
@@ -435,6 +437,138 @@ async fn authenticated_proxy_preserves_target_cookie_and_body_and_replaces_trust
     ] {
         assert!(value["headers"].get(name).is_none());
     }
+}
+
+#[tokio::test]
+async fn page_grant_hop_preserves_only_the_opaque_file_origin() {
+    let fixture = Fixture::new().await;
+    let app = fixture.start().await;
+    let file = format!(
+        "/api/owner-page-files/{}/nested/my%20file.css?v=1",
+        "A".repeat(43)
+    );
+    let view = format!("/api/published-pages/{}/", "a".repeat(32));
+
+    for (method, path, origin, site, status) in [
+        (Method::GET, file.as_str(), "null", PUBLIC, StatusCode::OK),
+        (Method::GET, view.as_str(), BOAT, PUBLIC, StatusCode::OK),
+        (
+            Method::GET,
+            view.as_str(),
+            "null",
+            PUBLIC,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::GET,
+            file.as_str(),
+            "null",
+            BOAT,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::OPTIONS,
+            file.as_str(),
+            "null",
+            PUBLIC,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::GET,
+            "/api/health",
+            "null",
+            PUBLIC,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::GET,
+            "/api/owner-page-files/short/a.css",
+            "null",
+            PUBLIC,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let response = app
+            .send(
+                app.request(method, path)
+                    .header("x-omb-runtime", TOKEN)
+                    .header("x-omb-page-origin", site)
+                    .header("origin", origin)
+                    .header("authorization", "Bearer synthetic-personal")
+                    .header("cookie", "_port_auth=synthetic; omb_owner_page=read"),
+                Bytes::new(),
+            )
+            .await;
+        assert_eq!(response.status(), status, "{path}");
+        if status != StatusCode::OK {
+            continue;
+        }
+        assert_eq!(response.headers()["x-omb-page-origin"], PUBLIC);
+        let received: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(received["target"], path);
+        assert_eq!(received["headers"]["host"], "home.example.test");
+        assert!(received["headers"]["x-omb-page-origin"].is_null());
+        if path == file {
+            assert_eq!(received["headers"]["origin"], "null");
+            assert!(received["headers"]["authorization"].is_null());
+            assert!(received["headers"]["cookie"].is_null());
+        } else {
+            assert_eq!(received["headers"]["origin"], PUBLIC);
+            assert_eq!(received["headers"]["cookie"], "omb_owner_page=read");
+        }
+    }
+
+    for request in [
+        app.request(Method::GET, &file)
+            .header("x-omb-runtime", TOKEN)
+            .header("origin", "null"),
+        app.request(Method::GET, &file)
+            .header("x-omb-page-origin", PUBLIC)
+            .header("origin", "null"),
+        app.request(
+            Method::GET,
+            &format!("/api/owner-page-files/{}/%2e%2e/health", "A".repeat(43)),
+        )
+        .header("x-omb-runtime", TOKEN)
+        .header("x-omb-page-origin", PUBLIC)
+        .header("origin", "null"),
+    ] {
+        let response = app.send(request, Bytes::new()).await;
+        assert!(matches!(
+            response.status(),
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        ));
+    }
+}
+
+#[tokio::test]
+async fn disconnected_page_body_releases_native_sleep_guard() {
+    let fixture = Fixture::new().await;
+    let app = fixture.start().await;
+    let request = app
+        .request(Method::GET, PAGE_STREAM)
+        .header("x-omb-runtime", TOKEN)
+        .header("x-omb-page-origin", PUBLIC)
+        .header("origin", "null");
+    let response = app.send(request, Bytes::new()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = timeout(Duration::from_secs(2), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.into_data().unwrap(), "first");
+    assert_eq!(app.native(true).await, StatusCode::CONFLICT);
+    drop(body);
+    timeout(Duration::from_secs(2), async {
+        while app.native(true).await == StatusCode::CONFLICT {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnect must release the runtime read guard");
+    assert_eq!(app.health().await, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

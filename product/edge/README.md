@@ -117,6 +117,60 @@ create a new invitation. Closing the panel can cancel it. Reload an old
 bookmark tab once after an upgrade. If the desktop reports a session
 error, allow site cookies. Retry a delayed exchange in the same window.
 
+## Open owner-only published pages
+
+Publish with **Only you** in the stock app or select `visibility: "owner"`
+when using the page publishing tool. Home stores the page and its files
+inside its data volume. Sign in at Home's canonical app address and open
+the card or its stable address. Wake a sleeping Home with the signed-in
+bookmark or paired app before opening a page in a separate browser.
+
+The pinned 0.1.227 protocol is defined by upstream
+`server/routes/published-pages.ts`, `server/pages/owner-links.ts` and
+`src/lib/app-links.ts`.
+
+| Request | Authority |
+| --- | --- |
+| `GET` or `HEAD /api/published-pages/<pageId>/[file]` | Home checks an owner/admin session or a live Home page cookie for that page. |
+| `POST /api/published-pages/<pageId>/open` | Home checks the signed-in owner/admin and returns a URL with a one-use `omb_page_code`. The app requests this for its preview and the desktop requests it before opening the system browser. The paired device API can request it using its authorized session. |
+| `GET` or `HEAD /api/published-pages/<pageId>/?omb_page_code=…` | Home spends the code within two minutes and responds with a 303 to the clean URL and a Secure, HttpOnly, SameSite=Lax cookie scoped to that page. |
+| `GET` or `HEAD /api/owner-page-files/<token>/<file>` | Home validates its file token and reads the named file from that page. The viewer's relative URLs use the token folder in the stock HTML `<base>`. A document navigation to a file token redirects to its stable page address. |
+| `POST /api/published-pages/<pageId>/unpublish` | The stock authenticated Home route removes the owner-only page and its stored files. |
+
+Home checks the page's owner visibility and the issuing session or device
+when it uses a grant. Unpublishing the page, ending the issuing session or
+removing the issuing companion pairing closes access. Page cookies and
+file tokens expire after a day without use. An authenticated page view
+can refresh its file token. The browser's cookie also has a one-day maximum
+age from issuance. The grant tables are in Home's memory. After a Home
+process restart, reopen the page from the signed-in app. If an open code
+was spent before the browser received the cookie, ask the app for a
+fresh link.
+
+Code exchanges and page-only reads use the current, already-awake
+binding. They do not start or extend a Boat period or count as owner
+visits. The Worker holds admission until the response body finishes or
+is cancelled, with a six-second deadline covering headers and body. A
+new page read during a power decision receives 503. The runtime binds
+this transport to the canonical app origin. An
+[alias-only bookmark](../../docs/operations.md#add-a-custom-bookmark)
+can mint a link at the canonical address. Its embedded preview requires
+the bookmark to be the configured app origin. A mobile client needs to
+support the grant exchange itself to open an unsigned system browser.
+The paired device API and desktop exchange are covered by the local
+protocol fixtures. Native app UI and real browser behavior require live
+verification.
+
+The Worker passes only the page cookie on the page-only view, and
+passes no browser cookies or bearer credentials to the file handler.
+The page's stock Content Security Policy (CSP) and opaque sandbox stay
+in place. Only the exact owner-page file route can pass `Origin: null`
+through both proxies. Home sends `Access-Control-Allow-Origin: null`
+for file reads from that sandbox. The ordinary app API, in-chat
+`/api/page-files/` capabilities, and managed public publishing use
+different protocols and are outside this feature. Keep the one-use URL
+and file URLs private.
+
 ## Share a paired desktop with Home
 
 Open the custom bookmark to wake Home. In the paired stock desktop app,

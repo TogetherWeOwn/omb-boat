@@ -7,6 +7,7 @@ mod home;
 mod http;
 mod lending;
 mod lifecycle;
+mod pages;
 mod phone;
 mod quiet;
 mod transport;
