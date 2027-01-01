@@ -98,7 +98,9 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
           externalWakeRequests=0
           constructor(ctx,env) {
             super(ctx,env)
-            if (${!!lab.filePages}) {
+            if (${!!lab.stallFiles}) {
+              this.env={...env,FILES_BUCKET:{list:()=>new Promise(()=>{})}}
+            } else if (${!!lab.filePages}) {
               this.env={...env,FILES_BUCKET:{async list({cursor,limit}) {
                 const index=Number(cursor ?? 0)
                 if (limit!==1000 || index>=5) throw Error("list limit exceeded")
@@ -229,7 +231,10 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
             return super.read(key)
           }
           now(){return Date.now()+${offset}}
-          async alarm_time(){return ${lab.badAlarm?"null":"super.alarm_time()"}}
+          async alarm_time(){
+            if (${!!lab.failAlarmRead}) throw new Error("alarm read failed")
+            return ${lab.badAlarm?"null":"super.alarm_time()"}
+          }
           chunk(key){
             if (key===${JSON.stringify(lab.missing)}) return undefined
             const bytes=super.chunk(key)
@@ -4927,4 +4932,20 @@ test("owner dashboard does not contact Home during a protected stop",{timeout:80
   } finally { gate.resolve() }
   await tick
   assert.equal((await lab.status()).stopRequests,1)
+})
+
+test("owner dashboard bounds a stalled R2 listing and tolerates an alarm read failure",{timeout:8000},async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.report=reports
+  lab.stallFiles=true
+  lab.failAlarmRead=true
+  await lab.restart()
+  const reply=await lab.visit(dashboardPath)
+  assert.equal(reply.status,200)
+  const data=await reply.json()
+  assert.equal(data.boatMachineId,bindings.BOAT_MACHINE_ID)
+  assert.equal(data.wakeAt,null)
+  assert.deepEqual(data.r2,{available:false})
+  assert.equal(data.home.status,"awake")
 })

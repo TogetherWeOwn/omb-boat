@@ -730,12 +730,20 @@ async function devicesShell(response) {
   }}).transform(new Response(body,{headers}))
 }
 
-async function filesUsage(bucket) {
+async function filesUsage(bucket, timeoutMs = 3000) {
   if (!bucket) return {available:false}
-  let cursor, objectCount=0, totalBytes=0
+  let cursor, objectCount=0, totalBytes=0, fetched=false
+  const deadline=Date.now()+timeoutMs
   try {
     for (let page=0;page<5;page++) {
-      const result=await bucket.list({limit:1000,cursor})
+      const remaining=deadline-Date.now()
+      if (remaining<=0) return fetched ? {available:true,objectCount,totalBytes,truncated:true} : {available:false}
+      let timer
+      const result=await Promise.race([
+        bucket.list({limit:1000,cursor}),
+        new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error("timeout")),remaining) }),
+      ]).finally(()=>clearTimeout(timer))
+      fetched=true
       for (const object of result.objects) {
         totalBytes+=object.size
         objectCount++
@@ -744,7 +752,7 @@ async function filesUsage(bucket) {
       cursor=result.cursor
     }
     return {available:true,objectCount,totalBytes,truncated:true}
-  } catch { return {available:false} }
+  } catch { return fetched ? {available:true,objectCount,totalBytes,truncated:true} : {available:false} }
 }
 
 async function dashboard(io) {
@@ -753,8 +761,11 @@ async function dashboard(io) {
   const live=initial.phase==="awake"
     ? io.controller.live_home(io).then(JSON.parse).catch(()=>({status:"unavailable"}))
     : {status:"asleep"}
-  const [report,r2]=await Promise.all([live,filesUsage(io.env.FILES_BUCKET)])
-  const wakeAt=await io.alarm_time()
+  const [report,r2,wakeAt]=await Promise.all([
+    live,
+    filesUsage(io.env.FILES_BUCKET),
+    Promise.resolve().then(()=>io.alarm_time()).catch(()=>null),
+  ])
   const data=snapshot()
   // A pause, drain or replacement may have overtaken the reads.
   const home=data.phase==="awake" && initial.boatMachineId===data.boatMachineId

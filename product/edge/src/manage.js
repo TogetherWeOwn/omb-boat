@@ -20,11 +20,13 @@ function bytes(n) {
   return n.toLocaleString(undefined,{maximumFractionDigits:1}) + " " + units[i]
 }
 const time = ms => ms == null ? "—" : new Date(ms).toLocaleString()
+let canWake = true
 function render(data) {
   const {home, grants, archiveBudget, r2} = data
   byId("phase").textContent = byId("phase").dataset.state = data.phase
   byId("machine").textContent = data.boatMachineId
-  byId("wake").disabled = data.paused || data.phase === "stopping"
+  canWake = !(data.paused || data.phase === "stopping")
+  byId("wake").disabled = !canWake
   const live = home.status === "awake"
   byId("health").hidden = live
   byId("health").textContent = {
@@ -89,6 +91,7 @@ async function refresh(wake = false) {
     notice.textContent = "Couldn’t confirm the current status. Refresh to try again."
   } finally {
     byId("refresh").disabled = false
+    byId("wake").disabled = !canWake
   }
 }
 byId("refresh").addEventListener("click", () => refresh())
