@@ -1388,3 +1388,156 @@ async fn retained_lease_expiring_during_startup_verifies_home_before_readiness()
     assert_eq!(resumed.health().await, StatusCode::OK);
     assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
 }
+
+impl Fixture {
+    fn configure_sandbox(&self, value: Value) {
+        let root = self.temp.path();
+        let mut settings: Value = serde_json::from_str(&self.trace("runtime.json")).unwrap();
+        settings["sandbox"] = value;
+        write(root, "runtime.json", &settings.to_string(), 0o600);
+    }
+
+    fn enable_sandbox(&self) {
+        self.configure_sandbox(json!(true));
+        let root = self.temp.path();
+        write(root, "sandbox-enabled", "", 0o600);
+        write(
+            root,
+            "pinned-seccomp.json",
+            include_str!("../sandbox/seccomp-omb-home.json"),
+            0o600,
+        );
+        write(
+            root,
+            "sudo",
+            include_str!("../tests/fixtures/files.py"),
+            0o700,
+        );
+    }
+}
+
+#[tokio::test]
+async fn sandbox_config_defaults_off_and_requires_a_boolean() {
+    let fixture = Fixture::new().await;
+    let config = || Config::load(&fixture.temp.path().join("runtime.json"));
+    assert!(!config().unwrap().paths.sandbox);
+    for value in [json!("true"), Value::Null, json!(1)] {
+        fixture.configure_sandbox(value);
+        assert!(config().is_err());
+    }
+    for value in [false, true] {
+        fixture.configure_sandbox(json!(value));
+        assert_eq!(config().unwrap().paths.sandbox, value);
+    }
+}
+
+#[tokio::test]
+async fn sandbox_checks_host_before_create_start_and_reuse() {
+    let fixture = Fixture::new().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    write(root, "docker-no-apparmor", "", 0o600);
+    fixture.refuse_start().await;
+    assert!(!root.join("sandbox-checks").exists());
+    fs::remove_file(root.join("docker-no-apparmor")).unwrap();
+    write(root, "sandbox-fails", "", 0o600);
+    fixture.refuse_start().await;
+    assert!(!root.join("docker.json").exists());
+    fs::remove_file(root.join("sandbox-fails")).unwrap();
+
+    write(root, "sandbox-fails-after-create", "", 0o600);
+    fixture.refuse_start().await;
+    assert!(root.join("docker.json").exists());
+    assert!(!root.join("docker-actions").exists());
+    fs::remove_file(root.join("sandbox-fails-after-create")).unwrap();
+
+    let app = fixture.start().await;
+    fixture.assert_start_is_idempotent(&app).await;
+    assert_eq!(app.native(true).await, StatusCode::OK);
+    fixture.interrupt(app).await;
+    fixture.cold_wake();
+    fs::remove_file(root.join("sandbox-loaded")).unwrap();
+    let app = fixture.start().await;
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\nstart\n");
+    assert!(root.join("sandbox-loaded").exists());
+}
+
+#[tokio::test]
+async fn sandbox_rejects_missing_or_weakened_docker_settings() {
+    let fixture = Fixture::new().await;
+    fixture.enable_sandbox();
+    let root = fixture.temp.path();
+    let app = fixture.start().await;
+    fixture.interrupt(app).await;
+    fixture.cold_wake();
+    let docker: Value = serde_json::from_str(&fixture.trace("docker.json")).unwrap();
+    for (field, bad) in [
+        ("/sandbox", Value::Null),
+        ("/restart", json!("unless-stopped")),
+        ("/sandbox/apparmor", json!("unconfined")),
+        ("/sandbox/options/0", json!("seccomp=unconfined")),
+        (
+            "/sandbox/options/0",
+            json!(
+                docker["sandbox"]["options"][0]
+                    .as_str()
+                    .unwrap()
+                    .replace("SCMP_ACT_ERRNO", "SCMP_ACT_ALLOW")
+            ),
+        ),
+        ("/sandbox/options/1", json!("apparmor=unconfined")),
+        ("/sandbox/options/2", json!("no-new-privileges=false")),
+        ("/sandbox/options", json!([])),
+        ("/sandbox/masked", Value::Null),
+        ("/sandbox/masked", json!(["/proc/kcore"])),
+        ("/sandbox/readonly", json!(["/proc/sys"])),
+        ("/sandbox/privileged", json!(true)),
+        ("/sandbox/init", Value::Null),
+        ("/sandbox/init", json!(false)),
+        ("/sandbox/shm", json!(64 * 1024 * 1024)),
+        ("/sandbox/cap_add/4", json!("SYS_ADMIN")),
+        (
+            "/sandbox/cap_add",
+            json!(["CHOWN", "SETUID", "SETGID", "KILL"]),
+        ),
+        ("/sandbox/cap_drop", json!(["NET_RAW"])),
+    ] {
+        let mut invalid = docker.clone();
+        *invalid.pointer_mut(field).unwrap() = bad;
+        write(root, "docker.json", &invalid.to_string(), 0o600);
+        fixture.refuse_start().await;
+        assert_eq!(fixture.trace("docker-actions"), "start\n", "{field}");
+    }
+    let mut invalid = docker.clone();
+    invalid["sandbox"]
+        .as_object_mut()
+        .unwrap()
+        .remove("privileged");
+    write(root, "docker.json", &invalid.to_string(), 0o600);
+    fixture.refuse_start().await;
+    assert_eq!(fixture.trace("docker-actions"), "start\n");
+}
+
+#[tokio::test]
+async fn sandbox_and_files_cold_thaw_require_both_host_checks() {
+    let fixture = Fixture::files().await;
+    fixture.enable_sandbox();
+    let request = fixture.freeze_and_interrupt().await;
+    fixture.cold_wake();
+    let root = fixture.temp.path();
+    fs::remove_file(root.join("sandbox-loaded")).unwrap();
+    let resumed = fixture.start().await;
+    resumed.assert_artifact_blocked(request).await;
+    write(root, "sandbox-fails", "", 0o600);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::SERVICE_UNAVAILABLE);
+    fs::remove_file(root.join("sandbox-fails")).unwrap();
+    write(root, "start", "unavailable", 0o600);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\n");
+    fs::remove_file(root.join("start")).unwrap();
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(resumed.thaw(FIRST).await, StatusCode::OK);
+    assert_eq!(resumed.native(true).await, StatusCode::OK);
+    assert_eq!(fixture.trace("docker-actions"), "start\npause\nstart\n");
+}

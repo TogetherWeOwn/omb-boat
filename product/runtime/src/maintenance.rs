@@ -557,7 +557,7 @@ impl Maintenance {
         }) = held
         {
             lease.cancel.cancel();
-            if self.config.paths.files_mount {
+            if self.config.paths.files_mount || self.config.paths.sandbox {
                 lease
                     .journal
                     .retain_matching_artifact(&self.config.paths.state_dir, None)

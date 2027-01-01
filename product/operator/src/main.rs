@@ -5,6 +5,7 @@ mod http;
 mod private;
 mod renewal;
 mod runtime_switch;
+mod sandbox;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -701,6 +702,7 @@ impl Operator {
         self.boat.require_network(id)?;
         self.boat
             .exec(id, &["sha256sum", "--check", "--strict", BINARIES_MANIFEST])?;
+        self.install_sandbox(id)?;
         self.boat.exec(id, &["chmod", "700", RUNTIME, VAULT])?;
         self.boat.exec(
             id,
@@ -726,6 +728,7 @@ impl Operator {
             .as_ref()
             .context("missing binary receipt")?;
         self.upload_text(id, BINARIES_MANIFEST, binaries.manifest().as_bytes())?;
+        self.stage_sandbox(id)?;
         let local = self.vault(vault);
         self.upload_private(id, &local.key(), VAULT_KEY)?;
         let home = &self.state.home;
@@ -735,6 +738,7 @@ impl Operator {
             "publicOrigin": app_origin,
             "boatOrigin": hosting.origin,
             "dataDir": DATA,
+            "sandbox": true,
             "stateDir": STATE,
             "runtimeTokenFile": RUNTIME_TOKEN,
             "homeEnvFile": HOME_ENV,
@@ -822,7 +826,7 @@ impl Operator {
                 self.require_absent(id, RESTORE_DATA).context(
                     "restore staging was populated before this operator recorded its intent",
                 )?;
-                self.copy_restore_input(id, VAULT, RESTORE_VAULT, "700")?;
+                self.copy_root_file(id, VAULT, RESTORE_VAULT, "700")?;
                 let observed = self
                     .boat
                     .exec_text(id, &["sudo", "-n", "sha256sum", "--", RESTORE_VAULT])?;
@@ -835,9 +839,9 @@ impl Operator {
                     observed.trim() == format!("{}  {RESTORE_VAULT}", binaries.vault_sha256),
                     "root-owned Vault executable does not match the trusted build"
                 );
-                self.copy_restore_input(id, VAULT_KEY, RESTORE_KEY, "600")?;
+                self.copy_root_file(id, VAULT_KEY, RESTORE_KEY, "600")?;
                 for generation in 1..=pin.generation {
-                    self.copy_restore_input(
+                    self.copy_root_file(
                         id,
                         &format!("{CHAIN}/{generation}.ombv"),
                         &format!("{RESTORE_CHAIN}/{generation}.ombv"),
@@ -926,7 +930,7 @@ impl Operator {
             .exec(id, &["sudo", "-n", "sync", "-f", "--", ROOT])
     }
 
-    fn copy_restore_input(&self, id: &str, source: &str, target: &str, mode: &str) -> Result<()> {
+    fn copy_root_file(&self, id: &str, source: &str, target: &str, mode: &str) -> Result<()> {
         self.boat.exec(
             id,
             &[

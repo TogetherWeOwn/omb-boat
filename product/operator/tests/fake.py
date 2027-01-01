@@ -85,6 +85,8 @@ def key_inventory(state):
 
 
 def sandbox_path(machine, remote):
+    if remote.startswith(("/etc/mausbot", "/etc/apparmor.d/", "/etc/sudoers.d/", "/usr/local/libexec")):
+        return ROOT / machine / remote.lstrip("/")
     assert remote.startswith("/home/user/omb")
     return ROOT / machine / remote.removeprefix("/home/user/")
 
@@ -99,19 +101,40 @@ def sudo_exec(machine, params, state):
         assert args == ["cap_dac_read_search=ep", "/home/user/omb/bin/omb-vault"]
     elif command == "install":
         if args[0] == "-d":
-            assert args[:7] == ["-d", "-m", "700", "-o", "0", "-g", "0"]
+            assert args[2:7] in [["700", "-o", "0", "-g", "0"], ["755", "-o", "0", "-g", "0"]]
             for path in args[7:]:
-                assert path.startswith("/home/user/omb/restore-stage")
-                remote(path).mkdir(mode=0o700, exist_ok=True)
+                assert path.startswith(("/home/user/omb/restore-stage", "/etc/mausbot", "/usr/local/libexec"))
+                remote(path).mkdir(mode=int(args[2], 8), parents=True, exist_ok=True)
         else:
             assert args[:1] == ["-m"] and args[2:6] == ["-o", "0", "-g", "0"]
             source, target = args[6:]
-            assert target.startswith("/home/user/omb/restore-stage/")
-            shutil.copyfile(remote(source), remote(target))
-            remote(target).chmod(int(args[1], 8))
+            assert target.startswith(("/home/user/omb/restore-stage/", "/etc/", "/usr/local/libexec/"))
+            destination = remote(target)
+            if target.startswith(("/etc/apparmor.d/", "/etc/sudoers.d/")):
+                destination.parent.mkdir(exist_ok=True)
+            destination.unlink(missing_ok=True)
+            shutil.copyfile(remote(source), destination)
             if target.endswith("/omb-vault") and state.get("corruptStagedVault"):
-                with remote(target).open("ab") as vault:
+                with destination.open("ab") as vault:
                     vault.write(b"changed after copying")
+            if target == "/etc/mausbot/.omb-sandbox-stage/seccomp-omb-home.json" and state.get("corruptStagedSandbox"):
+                with destination.open("ab") as profile:
+                    profile.write(b"changed after copying")
+            destination.chmod(int(args[1], 8))
+    elif command == "/usr/sbin/visudo":
+        assert args == ["-cf", "/etc/mausbot/.omb-sandbox-stage/omb-sandbox-sudoers"]
+        rule = remote(args[1]).read_text()
+        assert rule == 'user ALL=(root) NOPASSWD: /usr/local/libexec/omb-sandbox-check ""\n'
+    elif command == "/usr/local/libexec/omb-sandbox-check":
+        assert not args
+        assert not next(m for m in state["machines"] if m["id"] == machine).get("inboundAllow")
+        for path, digest in [
+                ("/etc/apparmor.d/omb-home-narrow", "ac9c78c9e570856ee53ed86e6bdcf1c23d54fc8d8227e7423ba2b143a84b55ae"),
+                ("/etc/mausbot/seccomp-omb-home.json", "18ff83942a77d1dd6c460a91c2e024af6b1a008e0a097d8e2541e6d729adb61d")]:
+            assert hashlib.sha256(remote(path).read_bytes()).hexdigest() == digest
+        log("sandbox:load:" + machine)
+        if state.get("failSandboxLoad"):
+            die()
     elif command == "test":
         if args[0] == "-d":
             if not remote(args[1]).is_dir():
@@ -233,6 +256,8 @@ def boat_exec(args, state):
         "success": exit_code == 0, "timedOut": False,
     }
     key = f"sudo {params[1]}" if command == "sudo" else Path(command).name
+    if key == "sudo sha256sum" and not params[-1].startswith("/home/user/omb/restore-stage/"):
+        key = "sudo sandbox sha256sum"
     override = state.get("execReceipts", {}).get(key, {})
     receipt.update(override.get("fields", {}))
     for field in override.get("omit", []):

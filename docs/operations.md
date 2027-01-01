@@ -563,6 +563,95 @@ digests before recording the new runtime hash. Repeat the exact command
 if its reply is lost. Verify readiness and identity before resuming the
 Worker with the same-machine procedure below.
 
+### Verify the container sandbox on Boat
+
+Use the reviewed runtime and sandbox assets from the same commit on the
+disposable `bx_w7t3t8xh` Home. Confirm ownership, the machine's hold status,
+and authorization for the fresh-machine resume. Use its private test
+Worker and operator state. Follow the [same-Boat sandbox upgrade](../product/operator/README.md#enable-the-container-sandbox-on-an-existing-boat)
+with `"sandbox": true`. For the combined test, provision
+[disposable R2 Files storage](files/README.md) and the
+[Files helper](files.md) before creating the container with
+`"filesMount": true`.
+
+1. Establish a warm baseline. Run these commands from the control host.
+   The AppArmor line should be in enforce mode, inspect should print
+   `omb-home-narrow false true 536870912`, and Chrome should exit zero
+   and print the empty HTML document. Exercise the built-in browser
+   from a bot in the private test Home as well.
+
+   ```sh
+   id=bx_w7t3t8xh
+   home=omb-boat-runtime-home
+   boat exec "$id" -- sudo -n grep -Fx 'omb-home-narrow (enforce)' /sys/kernel/security/apparmor/profiles
+   boat exec "$id" -- docker inspect --format '{{.AppArmorProfile}} {{.HostConfig.Privileged}} {{.HostConfig.Init}} {{.HostConfig.ShmSize}}' "$home"
+   boat exec "$id" --timeout 120 -- docker exec --user maus "$home" \
+     /opt/openmausbot-browser/chrome --headless=new --disable-dev-shm-usage \
+     --no-first-run --dump-dom about:blank
+   op health --diagnose
+   ```
+
+   Once the Worker is active, expect `isolation.box: "bwrap"`,
+   `isolation.hardening.seccomp: "on"`, and 33 passed out of 34 stock
+   self-checks on this test image. Record the remaining stock check from
+   the owner diagnostic. Open an owner-only published page and verify
+   that its authenticated asset reads work through the test Worker.
+2. With Files enabled, write a marker through the mounted path as the
+   Home user. Check the running PID and wait for the helper to report
+   `clean: true`. Read the marker back independently from the test R2
+   bucket using the [Files procedure](files/README.md#enable-and-verify).
+
+   ```sh
+   boat exec "$id" -- docker exec --user maus "$home" sh -c \
+     'printf "%s\n" sandbox-files-smoke > /mnt/omb-files/sandbox-files-smoke.txt'
+   pid=$(boat exec "$id" -- docker inspect --format '{{.State.Pid}}' "$home")
+   boat exec "$id" -- sudo -n /usr/local/libexec/omb-files-check "$pid"
+   ```
+
+   Exercise the Worker-driven sleep path with dirty and clean Files.
+   Verify that dirty Files refuse sleep, then that a clean freeze produces
+   a committed backup and a wake thaws it. Keep the warm baseline commands
+   and repeat the checks after the cold boot below.
+3. Pause the test Worker, verify and export its backup, and drain Home.
+   Record the boot ID. Stop Home cleanly and, with Files enabled, use the
+   no-PID Files helper to confirm the host is clean. Take a normal Boat
+   stop and wait for its completed snapshot. Check `boat limits` before
+   starting the fresh machine.
+
+   ```sh
+   before=$(boat exec "$id" -- cat /proc/sys/kernel/random/boot_id)
+   boat exec "$id" --timeout 90 -- docker stop --time 60 "$home"
+   boat exec "$id" -- sudo -n /usr/local/libexec/omb-files-check  # Files-enabled Home
+   boat stop "$id"
+   boat limits
+   boat resume "$id" --fresh-machine --ttl 1800
+   after=$(boat exec "$id" -- cat /proc/sys/kernel/random/boot_id)
+   test "$before" != "$after"
+   ```
+
+4. With the Worker still paused, check that the AppArmor file has hydrated.
+   Record whether the profile is already present in the kernel. Leave the
+   profile load to the runtime so the test covers late hydration.
+
+   ```sh
+   boat exec "$id" -- test -f /etc/apparmor.d/omb-home-narrow
+   boat exec "$id" -- sudo -n grep -Fx 'omb-home-narrow (enforce)' /sys/kernel/security/apparmor/profiles
+   boat exec "$id" -- sudo -n /usr/local/libexec/omb-files-check  # Files-enabled Home
+   boat exec "$id" --timeout 420 -- /home/user/omb/bin/omb-runtime start
+   ```
+
+   If the first `grep` returns 1, the cold-resume ordering issue was
+   reproduced. A subsequent successful runtime start must leave the
+   profile in enforce mode. If the mount check fails, reconcile the
+   [Files services and mount](files/README.md) before starting Home.
+   For an outstanding local freeze lease, use the matching Worker thaw
+   or wait for lease expiry before checking app health.
+5. Verify the same Home identity and reconcile and resume the test Worker.
+   Repeat the warm inspect, Chrome, browser, owner-page and signed
+   isolation checks. For Files, repeat the PID check and read
+   `/mnt/omb-files/sandbox-files-smoke.txt` as `maus`. Record the boot IDs,
+   commit, profile status, Chrome exit code and stock isolation counts.
+
 ### Same-machine key renewal
 
 Schedule renewal before the old key expires so rollback remains possible.

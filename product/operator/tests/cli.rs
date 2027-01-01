@@ -199,6 +199,8 @@ impl Lab {
     fn assert_app_config(&self, machine: &str, app_origin: Option<&str>) {
         let path = self.root.path().join(machine).join("omb");
         let canonical = app_origin.unwrap_or(CONTROL_ORIGIN);
+        assert_eq!(read_json(&path.join("runtime.json"))["sandbox"], true);
+        assert!(self.count(&format!("sandbox:load:{machine}")) >= 1);
         assert_eq!(
             read_json(&path.join("runtime.json"))["publicOrigin"],
             canonical
@@ -359,6 +361,47 @@ impl Lab {
         private_json(&path, &key);
         (path, key)
     }
+}
+
+#[test]
+fn sandbox_install_verifies_assets_before_publication_and_retries_failed_load() {
+    let lab = Lab::new();
+    let install = lab.install_args("install");
+    let host = lab.root.path().join("bx_sample1");
+    lab.provider_change(|p| p["corruptStagedSandbox"] = json!(true));
+    lab.fails(&install, "did not match the trusted asset");
+    assert!(!host.join("etc/apparmor.d/omb-home-narrow").exists());
+    assert!(!host.join("etc/sudoers.d/omb-sandbox").exists());
+    assert_eq!(lab.count("sandbox:load:bx_sample1"), 0);
+
+    lab.provider_change(|p| {
+        p["corruptStagedSandbox"] = json!(false);
+        p["failSandboxLoad"] = json!(true);
+    });
+    lab.fails(&install, "could not load the pinned Home sandbox profiles");
+    lab.fails(&["start"], "installation or restore is incomplete");
+    assert!(!host.join("omb/data").exists());
+
+    lab.provider_change(|p| p["failSandboxLoad"] = json!(false));
+    lab.ok(&install);
+    let config = host.join("omb/runtime.json");
+    assert_eq!(read_json(&config)["sandbox"], true);
+    for (path, mode) in [
+        ("etc/apparmor.d/omb-home-narrow", 0o644),
+        ("etc/mausbot/seccomp-omb-home.json", 0o644),
+        ("usr/local/libexec/omb-sandbox-check", 0o755),
+        ("etc/sudoers.d/omb-sandbox", 0o440),
+    ] {
+        assert_eq!(fs::metadata(host.join(path)).unwrap().mode() & 0o777, mode);
+    }
+    // Re-running install on an installed deployment leaves its setting alone.
+    let mut existing = read_json(&config);
+    existing.as_object_mut().unwrap().remove("sandbox");
+    private_json(&config, &existing);
+    lab.ok(&install);
+    assert_eq!(read_json(&config), existing);
+    assert_eq!(lab.count("sandbox:load:bx_sample1"), 2);
+    assert_eq!(lab.count("boat:new"), 1);
 }
 
 fn signed_home() -> Lab {

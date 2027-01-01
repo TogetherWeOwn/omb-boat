@@ -11,6 +11,12 @@ args = sys.argv[1:]
 assert args[:1] == ["--config"]
 assert not any(Path(args[1]).iterdir())
 assert args[2:4] == ["--host", "unix:///var/run/docker.sock"]
+if args[4:] == ["info", "--format", "{{json .SecurityOptions}}"]:
+    options = ["name=seccomp,profile=builtin", "name=cgroupns"]
+    if not (root / "docker-no-apparmor").exists():
+        options.append("name=apparmor")
+    print(json.dumps(options))
+    sys.exit(0)
 kind, action = args[4:6]
 args = args[6:]
 cold = (root / "cold-daemon").exists()
@@ -69,8 +75,9 @@ elif action == "create":
     assert flag("--publish") == "127.0.0.1:8080:8080"
     assert flag("--mount") == f"type=bind,source={root / 'data'},target=/data"
     files = (root / "files-enabled").exists()
+    sandbox = (root / "sandbox-enabled").exists()
     assert args.count("--mount") == (2 if files else 1)
-    assert flag("--restart") == ("no" if files else "unless-stopped")
+    assert flag("--restart") == ("no" if files or sandbox else "unless-stopped")
     if files:
         assert args[args.index("--mount", args.index("--mount") + 1) + 1] == (
             "type=bind,source=/srv/omb-files,target=/mnt/omb-files"
@@ -89,6 +96,26 @@ elif action == "create":
         "state": {"Running": False, "Paused": False, "Pid": 0, "StartedAt": "synthetic"},
     }
     state["restart"] = flag("--restart")
+    if sandbox:
+        assert (root / "sandbox-loaded").exists()
+        assert "--init" in args and flag("--shm-size") == "512m"
+        assert [args[i+1] for i, v in enumerate(args) if v == "--security-opt"] == [
+            "seccomp=/etc/mausbot/seccomp-omb-home.json", "apparmor=omb-home-narrow",
+            "systempaths=unconfined", "no-new-privileges=true",
+        ]
+        assert flag("--cap-drop") == "ALL"
+        caps = [args[i+1] for i, v in enumerate(args) if v == "--cap-add"]
+        assert caps == ["CHOWN", "SETUID", "SETGID", "KILL", "SYS_CHROOT"]
+        assert "--privileged" not in args
+        compact = json.dumps(json.loads((root / "pinned-seccomp.json").read_text()),
+                             separators=(",", ":"), ensure_ascii=False)
+        state["sandbox"] = {
+            "apparmor": "omb-home-narrow", "options": [
+                "seccomp=" + compact, "apparmor=omb-home-narrow", "no-new-privileges=true",
+            ],
+            "masked": [], "readonly": [], "privileged": False, "init": True,
+            "shm": 512 * 1024 * 1024, "cap_add": caps, "cap_drop": ["ALL"],
+        }
     if files:
         state["mounts"].append({"Type": "bind", "Source": "/srv/omb-files",
                                 "Destination": "/mnt/omb-files", "RW": True})
@@ -105,6 +132,8 @@ elif action in ("start", "pause", "unpause"):
     current = state["state"]
     if action == "start":
         assert not current["Running"]
+        if (root / "sandbox-enabled").exists():
+            assert (root / "sandbox-loaded").exists()
         if (root / "cold-wake").exists():
             current.update(Running=True, Pid=84, StartedAt="new-boot")
         else:

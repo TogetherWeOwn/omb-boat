@@ -38,6 +38,36 @@ Use literal `KEY=value` lines in `home.env`. Supply `OMB_CLOUD_ROLE=home`, `OMB_
 
 `omb-runtime [--config FILE] start` detaches the supervisor and waits for a startup receipt. The supervisor gives Docker up to five minutes to become available, pull the pinned image if missing, and reconcile the container. It checks observed state before retrying an unconfirmed pull, create or start. It uses the existing data bind mount when the VM resumes without a Docker cache. Concurrent invocations share startup and return a receipt only after the supervisor is ready. A startup failure returns a nonzero exit status. `omb-runtime [--config FILE] serve` runs the same supervisor in the foreground. Detached diagnostics go in `stateDir/runtime.log`. The start receipt establishes supervisor startup. Application readiness comes from the authenticated stock health endpoint. Submit the startup command through Boat as detached work and probe health separately. Budget for Boat resume and Home readiness outside the supervisor's five-minute window. [Docker pull cancellation](https://docs.docker.com/reference/cli/docker/image/pull/#cancel-a-pull)
 
+## Container sandbox
+
+Set `"sandbox": true` in `runtime.json` after provisioning the host.
+Omitting the field or setting it to false retains legacy Docker behavior.
+New operator installs and recoveries enable it. Existing Homes can opt in
+during the [same-Boat upgrade](../operator/README.md#enable-the-container-sandbox-on-an-existing-boat).
+
+Sandboxed Home uses the [pinned upstream profiles](sandbox/README.md),
+Docker init, 512 MiB of shared memory and no new privileges. It drops all
+Docker capabilities and adds `CHOWN`, `SETUID`, `SETGID`, `KILL` and
+`SYS_CHROOT`. Docker evaluates the seccomp profile's `chroot` rule against
+that initial capability set. The profile pair permits nested user namespaces
+for stock Chrome and bubblewrap. The AppArmor policy supplies restrictions
+for the paths exposed by Docker's `systempaths=unconfined`.
+
+The supervisor checks Docker's AppArmor and seccomp support and calls
+`sudo -n /usr/local/libexec/omb-sandbox-check` before Docker create or start.
+The host helper verifies both files by SHA-256, loads the verified AppArmor
+policy and confirms enforce mode. A cold Boat resume can restore the files
+after the boot-time AppArmor service has already run. The managed container
+uses restart policy `no` so the runtime owns that startup sequence. The
+supervisor refuses a container whose inspected settings differ from the
+pinned configuration. Diagnose host-check failures by running the same
+helper as the Boat user and inspecting `stateDir/runtime.log`.
+
+`"filesMount": true` can be used together with `"sandbox": true`. The
+supervisor requires both host checks around the applicable Docker effects.
+A live freeze lease keeps app admission closed after cold wake until thaw
+or expiry starts the verified Home.
+
 ## Origin requests
 
 For each app request, the Worker supplies the Boat `_port_auth` cookie and `X-Omb-Runtime` with the runtime token. It validates the browser Origin against the public origin and replaces a present Origin with the Boat origin for the private hop. The runtime validates Origin, removes both origin credentials, and sets Home's Host and HTTPS forwarding headers. It restores a present Origin to the public origin and preserves the signed request target and body. Home response bodies stream back to the Worker. WebSockets use the same authorization and forwarding rules.
