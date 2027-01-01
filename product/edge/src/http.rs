@@ -1,4 +1,7 @@
-use crate::{auth, transport::Io};
+use crate::{
+    auth, phone,
+    transport::{Io, Result},
+};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
@@ -257,86 +260,105 @@ impl Request {
         } else if !primary
             && self.authorization.is_empty()
             && !path.starts_with("/api/pair")
-            && crate::phone::desktop_cookie(&self.cookies).is_some()
+            && phone::desktop_cookie(&self.cookies).is_some()
         {
             // Only a candidate. The object checks the exact stock session
             // before a wake. This never grants signed owner bootstrap.
-            // Electron's saved-place inbox badge sends no Origin. It only
-            // needs the count, never the personal lending session view.
-            if self.canonical
-                && !self.upgrade
-                && self.method == "GET"
-                && self.path == "/api/inbox/count"
-                && self.origin.is_none()
-                && matches!(self.fetch_site.as_deref(), None | Some("none"))
-                && self.background.as_deref() == Some("1")
-                && self.computer_secret.is_none()
-            {
-                return Route::DesktopStatus;
-            }
-            if self.canonical
-                && !self.upgrade
-                && self.origin.as_ref() == Some(&self.site)
-                && matches!(
-                    self.fetch_site.as_deref(),
-                    None | Some("none" | "same-origin")
-                )
-            {
-                if self.method == "GET" && self.computer_secret.is_none() {
-                    match (self.path.as_str(), self.background.as_deref()) {
-                        (crate::lending::SESSION | crate::lending::DISCOVERY, Some("1")) => {
-                            return Route::DesktopBackground;
-                        }
-                        (crate::lending::SESSION | crate::lending::DISCOVERY, None) => {
-                            return Route::DesktopStatus;
-                        }
-                        _ => (),
-                    }
-                }
-                if self.method == "POST"
-                    && self.background.as_deref() == Some("1")
-                    && crate::lending::computer_path(&self.path)
-                {
-                    return if self.content_type == "application/json"
-                        && !self.content_encoding
-                        && self
-                            .computer_secret
-                            .as_deref()
-                            .is_some_and(crate::lending::computer_secret)
-                    {
-                        Route::DesktopBackground
-                    } else {
-                        Route::Deny
-                    };
-                }
-            }
-            Route::Desktop
+            self.desktop_background_route().unwrap_or(Route::Desktop)
         } else if path == "/" && !self.query && !self.upgrade && self.method == "GET" {
             Route::Prompt
         } else {
             Route::Deny
         }
     }
+
+    fn desktop_background_route(&self) -> Option<Route> {
+        if !self.canonical || self.upgrade {
+            return None;
+        }
+        // Electron's saved-place inbox badge sends no Origin. It only
+        // needs the count, never the personal lending session view.
+        if self.method == "GET"
+            && self.path == "/api/inbox/count"
+            && self.origin.is_none()
+            && matches!(self.fetch_site.as_deref(), None | Some("none"))
+            && self.background.as_deref() == Some("1")
+            && self.computer_secret.is_none()
+        {
+            return Some(Route::DesktopStatus);
+        }
+        if self.origin.as_ref() != Some(&self.site)
+            || !matches!(
+                self.fetch_site.as_deref(),
+                None | Some("none" | "same-origin")
+            )
+        {
+            return None;
+        }
+        if self.method == "GET" && self.computer_secret.is_none() {
+            return match (self.path.as_str(), self.background.as_deref()) {
+                (crate::lending::SESSION | crate::lending::DISCOVERY, Some("1")) => {
+                    Some(Route::DesktopBackground)
+                }
+                (crate::lending::SESSION | crate::lending::DISCOVERY, None) => {
+                    Some(Route::DesktopStatus)
+                }
+                _ => None,
+            };
+        }
+        if self.method == "POST"
+            && self.background.as_deref() == Some("1")
+            && crate::lending::computer_path(&self.path)
+        {
+            return Some(
+                if self.content_type == "application/json"
+                    && !self.content_encoding
+                    && self
+                        .computer_secret
+                        .as_deref()
+                        .is_some_and(crate::lending::computer_secret)
+                {
+                    Route::DesktopBackground
+                } else {
+                    Route::Deny
+                },
+            );
+        }
+        None
+    }
 }
 
 #[wasm_bindgen]
-pub fn ingress(env: &Io, metadata: &str) -> Route {
+pub fn ingress(env: &Io, metadata: &str, check_registry: bool) -> Result<Route> {
     let Ok(req) = serde_json::from_str::<Request>(metadata) else {
-        return Route::Deny;
+        return Ok(Route::Deny);
     };
     if !configured(env) {
-        return Route::Deny;
+        return Ok(Route::Deny);
     }
     let primary = req.site == env.setting("PUBLIC_ORIGIN");
     if !primary && (req.site != env.setting("BOOKMARK_ORIGIN") || !bookmark_origin(&req.site)) {
-        return Route::Deny;
+        return Ok(Route::Deny);
     }
-    req.route(
+    let route = req.route(
         primary,
         &env.setting("OWNER_KEY"),
         &env.setting("EXPORT_KEY"),
         env.now() / 1000.,
-    )
+    );
+    // The effect of an earlier owner login is overridden only for the
+    // stock background protocol and only with a live exact desktop grant.
+    // The public ingress has no registry access.
+    if route == Route::Visit
+        && !primary
+        && check_registry
+        && req.authorization.is_empty()
+        && let Some(background) = req.desktop_background_route()
+        && phone::desktop_session(env, &req.cookies, false)?.is_some()
+    {
+        return Ok(background);
+    }
+    Ok(route)
 }
 
 #[wasm_bindgen]
