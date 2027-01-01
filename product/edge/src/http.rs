@@ -1,5 +1,5 @@
 use crate::{
-    auth, phone,
+    auth, pages, phone,
     transport::{Io, Result},
     wake,
 };
@@ -29,6 +29,8 @@ pub enum Route {
     Pause,
     Activate,
     Wake,
+    PageGrant,
+    PageFile,
 }
 
 fn domain(value: &str, suffix: &str) -> bool {
@@ -115,9 +117,11 @@ pub fn configured(env: &Io) -> bool {
 struct Request {
     site: String,
     path: String,
+    raw_path: String,
     query: bool,
     search: String,
     token: bool,
+    page_codes: Vec<String>,
     method: String,
     origin: Option<String>,
     cross_site: bool,
@@ -128,6 +132,8 @@ struct Request {
     canonical: bool,
     canonical_path: bool,
     fetch_site: Option<String>,
+    fetch_mode: Option<String>,
+    fetch_dest: Option<String>,
     background: Option<String>,
     computer_secret: Option<String>,
     content_encoding: bool,
@@ -153,8 +159,50 @@ impl Request {
     }
 
     fn route(&self, primary: bool, owner: &str, export: &str, now: f64) -> Route {
-        if self.token || self.cross_site {
+        if self.token {
             return Route::Deny;
+        }
+        let page_read = matches!(self.method.as_str(), "GET" | "HEAD") && !self.upgrade;
+        if self.path.starts_with(pages::FILES) {
+            return if page_read
+                && pages::file_path(&self.raw_path, &self.path)
+                && self.page_codes.is_empty()
+                && self
+                    .origin
+                    .as_ref()
+                    .is_none_or(|origin| origin == "null" || *origin == self.site)
+            {
+                Route::PageFile
+            } else {
+                Route::Deny
+            };
+        }
+        let page_grant = page_read
+            && pages::page_path(&self.raw_path, &self.path)
+            && self.authorization.is_empty()
+            && self
+                .origin
+                .as_ref()
+                .is_none_or(|origin| *origin == self.site)
+            && match self.page_codes.as_slice() {
+                [] => pages::page_cookie(&self.cookies).is_some(),
+                [code] => auth::key_shape(code),
+                _ => false,
+            };
+        if self.cross_site {
+            return if page_grant
+                && self.origin.is_none()
+                && self.fetch_mode.as_deref() == Some("navigate")
+                && self.fetch_dest.as_deref() == Some("document")
+            {
+                Route::PageGrant
+            } else {
+                Route::Deny
+            };
+        }
+        let owner_session = auth::authorize(owner, &self.site, &self.cookies, now);
+        if page_grant && !owner_session {
+            return Route::PageGrant;
         }
         let path = self.path.to_ascii_lowercase();
         if path == wake::PATH {
@@ -295,7 +343,7 @@ impl Request {
         {
             return Route::Deny;
         }
-        if auth::authorize(owner, &self.site, &self.cookies, now) {
+        if owner_session {
             Route::Visit
         } else if !primary
             && self.authorization.is_empty()
@@ -375,6 +423,14 @@ pub fn ingress(env: &Io, metadata: &str, check_registry: bool) -> Result<Route> 
         &env.setting("EXPORT_KEY"),
         env.now() / 1000.,
     );
+    if route == Route::PageGrant
+        && !primary
+        && check_registry
+        && !req.cross_site
+        && phone::desktop_session(env, &req.cookies, false)?.is_some()
+    {
+        return Ok(Route::Desktop);
+    }
     // The effect of an earlier owner login is overridden only for the
     // stock background protocol and only with a live exact desktop grant.
     // The public ingress has no registry access.

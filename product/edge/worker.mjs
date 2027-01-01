@@ -1,5 +1,6 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
+  page_cookie, page_redirect, page_sandbox, page_set_cookie,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
   quiet_credential, quiet_owner_can_defer, browser_reload_hint, revoke_browser, wake_receipt } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
@@ -80,13 +81,15 @@ function classify(req,env,url,io) {
   const h=req.headers
   const path=decodeURIComponent(url.pathname)
   return ingress(io ?? settings(env),JSON.stringify({
-    site:url.origin, path, query:!!url.search, search:url.search,
+    site:url.origin, path, raw_path:url.pathname, query:!!url.search, search:url.search,
     canonical:req.url===url.origin+path, canonical_path:req.url===url.origin+path+url.search,
     token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
+    page_codes:url.searchParams.getAll("omb_page_code"),
     cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
     content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
     authorization:h.get("authorization") || "",
-    fetch_site:h.get("sec-fetch-site"), background:h.get("x-omb-background"),
+    fetch_site:h.get("sec-fetch-site"), fetch_mode:h.get("sec-fetch-mode"), fetch_dest:h.get("sec-fetch-dest"),
+    background:h.get("x-omb-background"),
     computer_secret:h.get("x-omb-computer-secret"), content_encoding:h.has("content-encoding"),
   }),!!io)
 }
@@ -148,7 +151,9 @@ async function android(req,env,site) {
   }})
 }
 
-async function proxy(req, env, native = false, signal, background = false, computerSecret) {
+const pageOriginHeader="x-omb-page-origin"
+
+async function proxy(req, env, {native=false,signal,background=false,computerSecret,pageRead=false}={}) {
   const url = new URL(req.url)
   const headers = new Headers(req.headers)
   for (const key of [...headers.keys()]) {
@@ -159,7 +164,10 @@ async function proxy(req, env, native = false, signal, background = false, compu
   headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
   if (background) headers.set("x-omb-background","1")
   if (computerSecret) headers.set("x-omb-computer-secret",computerSecret)
-  if (headers.has("origin")) headers.set("origin", env.BOAT_ORIGIN)
+  if (pageRead) headers.set(pageOriginHeader,url.origin)
+  if (headers.has("origin") && !(pageRead && headers.get("origin")==="null")) {
+    headers.set("origin",env.BOAT_ORIGIN)
+  }
   // Home's own validators describe the original HTML, before the Devices
   // adapter. A 304 would leave a previously cached browser without it.
   if (url.origin===env.BOOKMARK_ORIGIN && url.pathname==="/" && req.method==="GET") {
@@ -189,6 +197,84 @@ async function proxy(req, env, native = false, signal, background = false, compu
   }
   out.set("cache-control", "no-store, no-transform")
   return new Response(response.body, {status:response.status, headers:out, webSocket:response.webSocket})
+}
+
+async function pageRead(io, req, url, file) {
+  const privateHeaders={
+    "cache-control":"private, no-store, no-transform","referrer-policy":"no-referrer",
+  }
+  const empty=status=>new Response(null,{status,headers:privateHeaders})
+  if (!io.controller.begin_page_read(io)) return empty(503)
+  const abort=new AbortController()
+  const signal=AbortSignal.any([req.signal,abort.signal])
+  const timer=setTimeout(()=>abort.abort(),6000)
+  let released=false
+  let streaming=false
+  const release=()=>{
+    if (released) return
+    released=true
+    clearTimeout(timer)
+    signal.removeEventListener("abort",release)
+    io.controller.end_background()
+  }
+  signal.addEventListener("abort",release,{once:true})
+  try {
+    const headers=new Headers()
+    for (const name of ["origin","sec-fetch-mode","sec-fetch-dest"]) {
+      if (req.headers.has(name)) headers.set(name,req.headers.get(name))
+    }
+    const cookie=file ? null : page_cookie(req.headers.get("cookie") || "")
+    if (cookie) headers.set("cookie",cookie)
+    const clean=new Request(req.url,{method:req.method,headers})
+    const response=await proxy(clean,io.env,{signal,pageRead:true})
+    const discard=status=>{
+      response.body?.cancel().catch(()=>{})
+      return empty(status)
+    }
+    if (signal.aborted || !io.controller.background_available(io,false)) return discard(503)
+    if (response.headers.get(pageOriginHeader)!==url.origin) return discard(403)
+
+    const out=new Headers(privateHeaders)
+    const status=response.status
+    const location=response.headers.get("location")
+    if (location) {
+      const target=new URL(location,url)
+      if (target.origin!==url.origin || target.hash || target.searchParams.has("omb_page_code") ||
+          !page_redirect(url.pathname,target.pathname,status)) return discard(403)
+      const cookies=response.headers.getAll("set-cookie")
+      if (!file && status===303) {
+        if (!url.searchParams.has("omb_page_code") || cookies.length!==1 ||
+            !page_set_cookie(cookies[0],url.pathname)) return discard(403)
+        out.set("set-cookie",cookies[0])
+      }
+      out.set("location",location)
+      response.body?.cancel().catch(()=>{})
+      return new Response(null,{status,headers:out})
+    }
+    if (status!==200) return discard(status>=400 ? status : 403)
+    const csp=response.headers.get("content-security-policy") || ""
+    if (!page_sandbox(csp,url.origin)) return discard(403)
+    for (const name of ["content-type","content-encoding","content-length","vary"]) {
+      if (response.headers.has(name)) out.set(name,response.headers.get(name))
+    }
+    out.set("content-security-policy",csp)
+    out.set("x-content-type-options","nosniff")
+    if (file && headers.get("origin")==="null" && response.headers.get("access-control-allow-origin")==="null") {
+      out.set("access-control-allow-origin","null")
+    }
+    if (!response.body) return new Response(null,{status,headers:out})
+    // Keep power admission held while the stream is open, including
+    // backpressure from the caller. Cancel upstream when the pipe ends.
+    const {readable,writable}=new TransformStream()
+    const reply=new Response(readable,{status,headers:out})
+    response.body.pipeTo(writable,{signal}).then(release,release)
+    streaming=true
+    return reply
+  } catch {
+    return empty(503)
+  } finally {
+    if (!streaming) release()
+  }
 }
 
 const invalidPair = () => Response.json({code:"pairing_code_wrong",error:"Open a fresh invitation in Home settings."},
@@ -253,7 +339,7 @@ async function quietRead(io,req,url) {
     if (authorization) headers.set("authorization",authorization)
     if (req.headers.has("origin")) headers.set("origin",origin)
     stage="home"
-    const upstream=await proxy(new Request(req.url,{headers}),io.env,true,signal,true)
+    const upstream=await proxy(new Request(req.url,{headers}),io.env,{native:true,signal,background:true})
     stage="response"
     const {response}=await jsonReply(upstream,4*1024*1024)
     signal.throwIfAborted()
@@ -291,7 +377,8 @@ async function desktopBackground(io,req,route) {
           ...(req.headers.has("origin") ? {origin} : {}),cookie,"accept-encoding":"gzip",...(sending ? {"content-type":"application/json"} : {}),
         },
       })
-      const response=await proxy(request,io.env,false,signal,true,sending ? req.headers.get("x-omb-computer-secret") : "")
+      const response=await proxy(request,io.env,{signal,background:true,
+        computerSecret:sending ? req.headers.get("x-omb-computer-secret") : ""})
       return jsonReply(response,limit)
     }
 
@@ -354,6 +441,7 @@ async function visit(io, req) {
     return response
   }
   if (route===Route.QuietRead) return quietRead(io,req,url)
+  if (route===Route.PageFile || route===Route.PageGrant) return pageRead(io,req,url,route===Route.PageFile)
   const redeem = route === Route.DesktopPair
   const desktop = route === Route.Desktop
   const pairing = route === Route.Pair || redeem
@@ -392,7 +480,7 @@ async function visit(io, req) {
     const cookie = await session(io,req.method,path,req.headers.get("cookie") || "",req.headers.has("upgrade"),url.origin,bookmarkCookieVisit)
     if (cookie) return page(303,"",{location:"/", "set-cookie":cookie})
   }
-  const response = await proxy(req,io.env,device || (pairing && !redeem))
+  const response = await proxy(req,io.env,{native:device || (pairing && !redeem)})
   // Only extend the signed-in app shell. Never rewrite a JS bundle, user
   // document, iframe, error page, or the operator origin.
   if ((desktop || route===Route.Visit) && url.origin===io.env.BOOKMARK_ORIGIN &&
@@ -422,7 +510,7 @@ async function visit(io, req) {
     let descriptor=""
     try {
       const request=new Request(url.origin+"/.well-known/openmausbot/environment")
-      const info=await proxy(request,io.env,true,AbortSignal.timeout(3000))
+      const info=await proxy(request,io.env,{native:true,signal:AbortSignal.timeout(3000)})
       if (info.ok) descriptor=utf8(await jsonBytes(info,16384))
     } catch { /* Older Homes can pair without discovery. */ }
     phone_offer(io,reply,descriptor)
