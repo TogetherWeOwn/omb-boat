@@ -1,6 +1,6 @@
 import { initSync, export_head, export_archive, session, Controller, Route, ingress, login, waiting_page, private_cookie, forward_header, allow_redirect,
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
-  phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view } from "./pkg/omb_edge.js"
+  phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view, wake_receipt } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -15,6 +15,7 @@ const page = (status, body, extra = {}) => new Response(
   } },
 )
 const denied = () => page(403, "Access denied.")
+const wakeReply = status => new Response(null,{status,headers:{"cache-control":"no-store"}})
 // A no-referrer document sends Origin: null on a form POST.
 const prompt = () => page(401, '<form method="post" action="/_omb/login"><label>Owner key <input type="password" name="key" autocomplete="current-password" required></label> <button>Open Home</button></form>', {"referrer-policy":"same-origin"})
 const unavailable = () => page(503, 'Home is unavailable. <a href="/">Try again</a>.', {"retry-after":"5"})
@@ -44,6 +45,10 @@ async function bounded(body, max) {
 
 const settings = env => ({ setting:name=>env[name] ?? "", now:()=>Date.now() })
 const home = env => env.HOME.getByName("home")
+function checkWake(io,req,body,store) {
+  const header = name => req.headers.get("x-omb-cloud-"+name) || ""
+  return wake_receipt(io,body,header("machine"),header("timestamp"),header("nonce"),header("signature"),store)
+}
 function classify(req,env,url,io) {
   const h=req.headers
   const path=decodeURIComponent(url.pathname)
@@ -64,6 +69,13 @@ export default {
       if (!req.url.startsWith(url.origin + "/")) return denied()
       const route = classify(req,env,url)
       if (route === Route.Deny) return denied()
+      if (route === Route.Wake) {
+        let body
+        try { body = await bounded(req.body,256) } catch { return wakeReply(400) }
+        const status = checkWake(settings(env),req,body,false)
+        if (status !== 204) return wakeReply(status)
+        return await home(env).fetch(new Request(req.url,{method:"POST",headers:req.headers,body}))
+      }
       if (route === Route.PairPage) return new Response(pair_page(),{headers:{
         "content-type":"text/html;charset=UTF-8","cache-control":"private, no-store, no-transform",
         "referrer-policy":"same-origin","x-content-type-options":"nosniff","x-robots-tag":"noindex, nofollow",
@@ -253,6 +265,10 @@ async function visit(io, req) {
   const url = new URL(req.url)
   const path = url.pathname
   const route = classify(req,io.env,url,io)
+  if (route===Route.Wake) {
+    const body = new Uint8Array(await req.arrayBuffer())
+    return wakeReply(checkWake(io,req,body,true))
+  }
   if (route===Route.DesktopBackground || route===Route.DesktopStatus) return desktopBackground(io,req,route)
   const redeem = route === Route.DesktopPair
   const desktop = route === Route.Desktop

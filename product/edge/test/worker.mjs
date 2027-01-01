@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto"
+import { createHash, createHmac, randomBytes } from "node:crypto"
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { Miniflare, convertV4MiniflareOptions, Response, WebSocketPair } from "miniflare"
@@ -12,6 +12,7 @@ const maxBytes=128*1024*1024
 const origin = "https://fixture.example.workers.dev"
 const bookmark = "https://bookmark.example.com"
 const boat = "https://fixture-8787.on.boat.dev"
+const wokePath = "/api/cloud/machines/woke"
 const key = Buffer.alloc(32, 1).toString("base64url")
 const bindings = {
   OMB_CLOUD_BOOTSTRAP_SECRET:Buffer.alloc(32,4).toString("base64url"),
@@ -26,6 +27,19 @@ const limits = () => ({
   keepGoing:{enabled:false,mode:"wallet"}, wallet:{balanceDollars:9},subscriptionRemainingSeconds:3600,
   starts:{hour:{remaining:3},minute:{remaining:3},day:{remaining:3}},
 })
+
+function wokeRequest({
+  wokeAt=Date.now(), signedAt=Math.floor(Date.now()/1000), machineId=bindings.OMB_CLOUD_MACHINE_ID,
+  body=JSON.stringify({v:1,wokeAt}), nonce=randomBytes(18).toString("base64url"),
+  secret=bindings.OMB_CLOUD_BOOTSTRAP_SECRET,
+}={}) {
+  const hash=createHash("sha256").update(body).digest("hex")
+  const signature=createHmac("sha256",secret).update(["omb-power-woke-v1",machineId,signedAt,nonce,hash].join("\n")).digest("base64url")
+  return {method:"POST",body,headers:{
+    "content-type":"application/json","x-omb-cloud-machine":machineId,
+    "x-omb-cloud-timestamp":String(signedAt),"x-omb-cloud-nonce":nonce,"x-omb-cloud-signature":"v1="+signature,
+  }}
+}
 
 async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
   const calls = []
@@ -74,7 +88,13 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
               }
               return Response.json(await this.storage.getAlarm())
             }
+            if (${!!lab.failWakeForward} && new URL(req.url).pathname===${JSON.stringify(wokePath)}) {
+              throw new Error("invalid receipt reached the controller")
+            }
             const response=await super.fetch(req)
+            if (${!!lab.loseWakeReply} && new URL(req.url).pathname===${JSON.stringify(wokePath)} && response.ok) {
+              return new Response(null,{status:503})
+            }
             if (origin==="https://activate.invalid" && ${!!lab.loseReply} && response.ok) {
               return new Response(null,{status:503})
             }
@@ -110,6 +130,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
           }
           write(key,value) {
             if (${!!lab.failQuickCount} && key==="resumeAccepted") throw new Error("interrupted resume count")
+            if (${!!lab.failWakeWrite} && key==="lastHomeWake") throw new Error("interrupted wake receipt")
             if (${!!lab.noWrites} || (${!!lab.failCommit} && key==="paused" && value==="no"))throw new Error("blocked write")
             super.write(key,value)
           }
@@ -296,6 +317,133 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
   }
   return lab
 }
+
+test("a stock wake receipt on either configured origin is private and leaves an asleep Home alone", async t=>{
+  const lab=await fixture(t,{metrics:true,probeAlarm:true,bookmarkOrigin:bookmark})
+  const send=(request,site)=>lab.send(wokePath,request,site)
+  assert.equal((await send(wokeRequest())).status,204)
+  assert.equal((await lab.status()).lastHomeWake,undefined,"a receipt cannot bind a fresh controller")
+  assert.deepEqual(lab.calls,[])
+
+  await lab.idle()
+  await lab.tick()
+  const before=await lab.status()
+  const alarm=await lab.alarm()
+  assert.ok(alarm>0)
+  assert.equal(before.stopRequests,1)
+  assert.equal(lab.machine.state,"archived")
+  lab.calls.length=0
+
+  const now=Date.now()
+  // The stock sender captures wokeAt before correcting its signing clock.
+  const wokeAt=now-6*3600000
+  const signedAt=Math.floor(now/1000)-2
+  for (const [site,wake,stamp] of [[origin,wokeAt,signedAt],[bookmark,wokeAt+1,signedAt+1]]) {
+    const r=await send(wokeRequest({wokeAt:wake,signedAt:stamp}),site)
+    assert.equal(r.status,204)
+    assert.equal(r.headers.get("cache-control"),"no-store")
+    assert.equal(await r.text(),"")
+  }
+  const {lastHomeWake,dbBytes,wasmBytes,...after}=await lab.status()
+  const {dbBytes:oldDb,wasmBytes:oldWasm,...expected}=before
+  assert.deepEqual(after,expected)
+  assert.equal(lastHomeWake.wokeAt,wokeAt+1)
+  assert.ok(lastHomeWake.receivedAt>=now)
+  assert.equal(await lab.alarm(),alarm)
+  assert.deepEqual(lab.calls,[])
+  assert.equal((await lab.send("/_omb/status",{headers:wokeRequest().headers})).status,403)
+})
+
+test("wake receipt rejects wrong identity, authentication, clock, body and route", async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.calls.length=0
+  lab.failWakeForward=true
+  await lab.restart()
+  const before=await lab.status()
+  const request=wokeRequest()
+  const stamp=Number(request.headers["x-omb-cloud-timestamp"])
+  const invalid=[
+    [wokeRequest({machineId:"another-home"}),401],
+    [wokeRequest({machineId:bindings.BOAT_MACHINE_ID}),401],
+    [wokeRequest({secret:key}),401],
+    [wokeRequest({nonce:"a".repeat(23)}),401],
+    [wokeRequest({signedAt:stamp-302}),401],
+    [wokeRequest({signedAt:stamp+315}),401],
+    [wokeRequest({signedAt:"0"+stamp}),401],
+    [{...request,headers:{"content-type":"application/json"}},401],
+    [{...request,body:request.body+" "},401],
+    [{...request,body:request.body.slice(0,-1)},401],
+    [wokeRequest({body:'{"v":2,"wokeAt":1}'}),400],
+    [wokeRequest({body:'{"v":1,"wokeAt":1,"machineId":"other"}'}),400],
+    [wokeRequest({body:'{"v":1,"wokeAt":1,"wokeAt":2}'}),400],
+    [wokeRequest({body:Buffer.from([0xff])}),400],
+    [wokeRequest({wokeAt:0}),400],
+    [wokeRequest({wokeAt:1.5}),400],
+    [wokeRequest({wokeAt:9007199254740992}),400],
+    [wokeRequest({body:request.body.padEnd(257," ")}),400],
+    ...["origin","cookie","authorization","content-encoding"].map(header=>[
+      {...request,headers:{...request.headers,[header]:"invalid"}},403,
+    ]),
+  ]
+  for (const [bad,code] of invalid) assert.equal((await lab.send(wokePath,bad)).status,code)
+  for (const path of [wokePath+"?",wokePath+"?x=1",wokePath+"/",wokePath.toUpperCase(),
+    wokePath.replace("/woke","/%77oke"),"/api/cloud/desktop/wake","/_omb/pause","/_omb/activate"]) {
+    assert.equal((await lab.send(path,request)).status,403,path)
+  }
+  assert.equal((await lab.send(wokePath,{headers:request.headers})).status,403)
+  assert.equal((await lab.send(wokePath,request,"https://other.example.com")).status,403)
+  assert.deepEqual(await lab.status(),before)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("delayed and concurrent wake receipts cannot overwrite a newer observation", async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.calls.length=0
+  const now=Date.now()
+  const signedAt=Math.floor(now/1000)-1
+  const newer=wokeRequest({wokeAt:now-6000,signedAt})
+  const older=wokeRequest({wokeAt:now-2000,signedAt:signedAt-5,nonce:"a".repeat(24)})
+  const tie=wokeRequest({wokeAt:now,signedAt,nonce:"b".repeat(24)})
+  assert.equal((await lab.send(wokePath,newer)).status,204)
+  const after=await lab.status()
+  assert.equal(after.lastHomeWake.wokeAt,now-6000)
+  await lab.restart()
+  const replies=await Promise.all([newer,older,tie,newer].map(r=>lab.send(wokePath,r)))
+  assert.ok(replies.every(r=>r.status===204))
+  assert.deepEqual(await lab.status(),after)
+  await lab.restart(320000)
+  assert.equal((await lab.send(wokePath,newer)).status,401,"replay outside the clock window")
+  assert.deepEqual(await lab.status(),after)
+  assert.deepEqual(lab.calls,[])
+})
+
+test("wake receipt can be repeated after an interrupted write or a lost reply", async t=>{
+  const lab=await fixture(t,{probeAlarm:true})
+  await lab.idle()
+  lab.calls.length=0
+  const before=await lab.status()
+  const alarm=await lab.alarm()
+  const request=wokeRequest()
+  lab.failWakeWrite=true
+  await lab.restart()
+  assert.equal((await lab.send(wokePath,request)).status,503)
+  assert.deepEqual(await lab.status(),before)
+
+  lab.failWakeWrite=false
+  lab.loseWakeReply=true
+  await lab.restart()
+  assert.equal((await lab.send(wokePath,request)).status,503)
+  const after=await lab.status()
+  assert.equal(after.lastHomeWake.wokeAt,JSON.parse(request.body).wokeAt)
+  lab.loseWakeReply=false
+  await lab.restart()
+  assert.equal((await lab.send(wokePath,request)).status,204)
+  assert.deepEqual(await lab.status(),after)
+  assert.equal(await lab.alarm(),alarm)
+  assert.deepEqual(lab.calls,[])
+})
 
 for (const [state, action] of [["archived","POST /resume"], ["running","PATCH TTL"]]) {
   test(action+" requires a personal sandbox and personal limits", async t=>{
@@ -1155,6 +1303,30 @@ async function maintenance(t,options) {
   }
   return lab
 }
+
+test("wake receipts preserve pause and do not transfer a prior binding's observation", async t=>{
+  const lab=await maintenance(t,{probeAlarm:true})
+  lab.calls.length=0
+  const stamp=Math.floor(Date.now()/1000)-3
+  const prior=wokeRequest({signedAt:stamp})
+  assert.equal((await lab.send(wokePath,prior)).status,204)
+  const previous=(await lab.status()).lastHomeWake
+  const newer=wokeRequest({signedAt:stamp+1,nonce:"a".repeat(24)})
+  await lab.replace()
+  const paused=await lab.status()
+  const alarm=await lab.alarm()
+  assert.equal(paused.paused,true)
+  assert.deepEqual(paused.lastHomeWake,previous)
+  assert.equal((await lab.send(wokePath,newer)).status,204)
+  assert.deepEqual(await lab.status(),paused)
+  assert.equal(await lab.alarm(),alarm)
+  assert.equal((await lab.activate()).status,200)
+  const active=await lab.status()
+  assert.equal(active.lastHomeWake,undefined)
+  assert.equal((await lab.send(wokePath,prior)).status,204)
+  assert.deepEqual(await lab.status(),active)
+  assert.deepEqual(lab.calls,[])
+})
 
 test("a lost activation receipt survives a newer backup without replaying the old write",async t=>{
   const lab=await maintenance(t)

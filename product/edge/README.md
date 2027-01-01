@@ -267,6 +267,29 @@ while active or draining and for legacy or malformed pause markers.
 status makes no Boat or app request, schedules no alarm and writes no state.
 Keep the entire response private.
 
+When stock Home's `OMB_CLOUD_ADMIN_URL` points at the primary Worker or its
+configured bookmark, Home v0.1.227 can send
+`POST /api/cloud/machines/woke`. The Worker verifies the configured Home ID,
+the v1 HMAC over the raw body and the signing time within five minutes of
+the Worker's clock before contacting the Durable Object. Home captures
+`wokeAt` before it corrects its signing clock, so the two times may differ
+substantially.
+
+An authenticated, well-formed notice gets an empty, uncached 204. A bound,
+unpaused controller stores one observation. The signed second must advance
+for that Home ID, so a repeated, older or same-second notice has no effect.
+On the existing export-key status route, `lastHomeWake` contains Home's
+`wokeAt` and the Worker's `receivedAt`, in Unix milliseconds. The field is
+absent until this binding has an observation. It is historical and can
+describe a Home that is now asleep. The signature identifies the logical
+Home even when a replacement reuses the Home ID and secret.
+
+The receipt handler reads the controller's binding and pause marker and
+writes that one observation. Ordinary readiness checks and the sleep alarm
+continue to govern access and lifecycle. An interrupted or missed notice
+leaves the normal reconciliation path available. The managed desktop's
+`cloud.power` still comes from its own Admin session.
+
 The Worker records each resume dispatch before sending it. Boat's documented
 HTTP 202 increments the acceptance count immediately. A quick resume in the
 live pilot returned HTTP 200. For that response the Worker requires a

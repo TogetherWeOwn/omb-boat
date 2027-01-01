@@ -606,6 +606,9 @@ impl Controller {
         if let Some(id) = marker.filter(|id| valid_pause_id(id)) {
             status["pauseId"] = json!(id);
         }
+        if let Some(wake) = crate::wake::observation(io, &machine)? {
+            status["lastHomeWake"] = wake;
+        }
         Ok(status.to_string())
     }
 }
@@ -643,7 +646,7 @@ fn increment(io: &Io, key: &str) -> Result<()> {
     )
 }
 
-fn paused(io: &Io) -> Result<bool> {
+pub(crate) fn paused(io: &Io) -> Result<bool> {
     Ok(pause_marker(io)?.is_some())
 }
 

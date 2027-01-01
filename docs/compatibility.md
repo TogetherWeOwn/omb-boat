@@ -113,6 +113,49 @@ has no retry. Reconcile with a fresh power read. This callback cannot start
 a stopped machine.
 [cloud-power.ts L133–138](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L133-L138) [cloud-power.ts L167–178](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-power.ts#L167-L178) [index.ts L14146–14150](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L14146-L14150) [cloud-woke.ts L8–36](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/cloud-woke.ts#L8-L36)
 
+The Worker accepts this callback and records it for private operator status.
+The receipt is an observation of the logical Home. Signed power reads and
+provider readiness still determine the controller's lifecycle.
+[Worker wake behavior](../product/edge/README.md#wake-behavior)
+
+## Other parity gaps in v0.1.227
+
+The private browser flow uses Home's signed pairing and its stock session.
+Native phone pairing uses a Home invitation and bearer session. A paired
+desktop uses its registered Home cookie for quiet status and lending calls.
+The local Worker suite covers these paths, including discovery, pairing,
+session revocation and background admission. The wake receipt checks use
+synthetic requests based on the pinned sender. A stock Home delivery after a
+stop or resume and end-to-end browser and native behavior on this exact
+revision are separate acceptance checks.
+[Worker pairing and lending](../product/edge/README.md#how-bookmark-pairing-works)
+
+- **Quiet private Home traffic.** The stock web app marks background polls
+  with `x-omb-background: 1` and holds them while hidden or asleep. The Worker
+  already has a quiet path for specific paired desktop calls. General browser
+  visits and native device requests use the regular visit path, and the proxy
+  strips the stock background header. A Worker can admit specific authenticated
+  background routes without starting a Home and return the stock asleep
+  response. Derive the allowlist from the pinned callers and test it separately
+  from desktop lending.
+  [api.ts L27–39](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/src/state/api.ts#L27-L39) [cloud-pro.md L2198–2218](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L2198-L2218)
+- **Managed desktop power.** The session response can carry `cloud.power`,
+  and opening a sleeping managed Cloud uses `POST /api/cloud/desktop/wake`.
+  A Worker can produce the power fields from confirmed controller state.
+  The pinned Electron app selects a fixed production or staging Admin and
+  requires its device bearer. Connecting a stock managed session to this
+  Worker would also need a supported client origin and an account and device
+  grant flow. Private bookmark pairing uses Home's separate protocol.
+  [cloud-account.mjs L11–22](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/cloud-account.mjs#L11-L22) [cloud-pro.md L2585–2601](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/cloud-pro.md#L2585-L2601)
+- **Service callbacks.** The Connected Apps broker can request a start at
+  `POST /api/cloud/machines/wake`, using its own grant secret, a queued event
+  and a non-polling Home. Adding it would require an authorized broker and
+  admission through the existing capacity and pause checks. Closed-app phone
+  push uses separately scoped `/api/cloud/machines/push/*` requests. A Worker
+  could validate and forward them, but delivery requires a configured control
+  plane with its own relay credential and phone push infrastructure.
+  [Broker wake contract](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/cloudflare/composio-broker/README.md#waking-a-sleeping-cloud) [Phone push L315–357](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/docs/phone-push.md#L315-L357)
+
 ## Dependencies and limits
 
 - **Infrastructure.** Provide persistent storage, a reachable HTTPS Home,
