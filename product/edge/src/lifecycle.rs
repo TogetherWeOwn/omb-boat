@@ -11,6 +11,7 @@ use serde_json::json;
 use std::cell::Cell;
 use wasm_bindgen::prelude::*;
 
+const BROWSER_QUIESCED: &str = "browserStreamQuiesced";
 const RUNTIME_START_MS: i64 = 300_000;
 const COLD_WAKE_MS: i64 = RUNTIME_START_MS + 120_000;
 // Stock Home's desktop poll holds the runtime's read guard for up to 20 s.
@@ -360,16 +361,37 @@ impl State {
             self.last_start = None;
             self.start_pending = false;
             self.save(io)?;
+            if !active {
+                controller.last_human_activity_at.set(io.ms());
+            }
+            if !active
+                || trigger != Trigger::Scheduled
+                || power.sleeping
+                || visits != counter(io, "visits")?
+                || paused(io)?
+                || io.ms() >= until
+                || !prefs.allows_sleep()
+                || prefs != PowerPrefs::load(io)?
+            {
+                return Ok(Progress::Ready);
+            }
+            // Stock Home counts open previews as maintenance and reconnects as
+            // activity. Give its two-minute work window time to clear, then
+            // require fresh signed power and native consent as usual.
+            if !power.idle
+                && io.ms() - controller.last_human_activity_at.get() >= prefs.idle_ms()
+                && !power
+                    .busy
+                    .iter()
+                    .any(|code| crate::reports::ACTIVE_WORK.contains(&code.as_str()))
+                && io.abort_browser_streams()
+            {
+                io.write(BROWSER_QUIESCED, "yes")?;
+                io.arm((io.ms() + 130_000) as f64).await?;
+                return Ok(Progress::Ready);
+            }
             let background = controller.background.get() != 0;
-            if active
-                && trigger == Trigger::Scheduled
-                && (power.idle || (background && power.busy == ["maintenance"]))
-                && !power.sleeping
-                && visits == counter(io, "visits")?
-                && !paused(io)?
-                && io.ms() < until
-                && prefs.allows_sleep()
-                && prefs == PowerPrefs::load(io)?
+            if (power.idle || (background && power.busy == ["maintenance"]))
                 && io.archive_budget(1)?.is_some()
             {
                 controller.draining.set(true);
@@ -533,13 +555,32 @@ pub struct Controller {
     draining: Cell<bool>,
     ready_until: Cell<i64>,
     background: Cell<u32>,
+    last_human_activity_at: Cell<i64>,
 }
 
 #[wasm_bindgen]
 impl Controller {
     #[wasm_bindgen(constructor)]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(io: &Io) -> Self {
+        Self {
+            last_human_activity_at: Cell::new(io.ms()),
+            ..Self::default()
+        }
+    }
+
+    pub fn human_activity(&self, io: &Io) -> Result<()> {
+        self.last_human_activity_at.set(io.ms());
+        // Keep the reconnect gate across object eviction, without writing on every visit.
+        if io.read(BROWSER_QUIESCED)?.as_deref() == Some("yes") {
+            io.write(BROWSER_QUIESCED, "no")?;
+        }
+        Ok(())
+    }
+
+    pub fn stream_available(&self, io: &Io, browser: bool) -> Result<bool> {
+        Ok(self.owner_phase(io, &State::load(io)?)? == "awake"
+            && io.read("machine")?.as_deref() == Some(&io.setting("BOAT_MACHINE_ID"))
+            && (!browser || io.read(BROWSER_QUIESCED)?.as_deref() != Some("yes")))
     }
 
     pub async fn cycle(&self, io: Io, visit: bool) -> Result<bool> {
@@ -779,6 +820,7 @@ impl Controller {
         if paused(&io)? {
             return Ok(409);
         }
+        self.human_activity(&io)?;
         Ok(if self.cycle(io, true).await? {
             200
         } else {
@@ -828,6 +870,7 @@ impl Controller {
             return Ok(400);
         };
         prefs.save(io)?;
+        self.human_activity(io)?;
         Ok(204)
     }
 

@@ -100,6 +100,10 @@ impl PowerPrefs {
         omb_home::IdleMinutes::new(self.idle_minutes).map_err(|_| JsValue::NULL)
     }
 
+    pub fn idle_ms(self) -> i64 {
+        i64::from(self.idle_minutes) * 60_000
+    }
+
     pub fn allows_sleep(self) -> bool {
         self.stay_awake_until.is_none()
     }

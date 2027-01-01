@@ -118,7 +118,7 @@ function render(data) {
     ["Isolation checks", checks && checks.passed + " / " + checks.total + " passed"],
     ["Warnings", checks?.warnings],
     ["Clock error", clock?.errorMs == null ? null : clock.errorMs + " ms"],
-    ["Power", power.idle ? "Idle" : "Busy (" + power.busy + ")"],
+    ["Power", power.idle ? "Idle" : "Busy (" + (power.reasons?.join(", ") || power.busy) + ")"],
     ["Next work due", time(power.nextDueAt)],
     ["Disk free", disk && bytes(disk.freeBytes) + " of " + bytes(disk.totalBytes)],
   ] : [])

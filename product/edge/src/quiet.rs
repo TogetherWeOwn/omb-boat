@@ -63,7 +63,7 @@ fn job_query(query: &str) -> bool {
             .is_some_and(|id| id.len() == 16 && identifier(id))
 }
 
-fn identifier(value: &str) -> bool {
+pub(crate) fn identifier(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()

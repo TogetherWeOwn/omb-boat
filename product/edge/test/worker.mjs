@@ -129,6 +129,10 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
           }
           async fetch(req) {
             const origin=new URL(req.url).origin
+            if (origin==="https://test-time.invalid") {
+              this.elapsed=Number(new URL(req.url).pathname.slice(1))
+              return Response.json(this.browserStreams.size)
+            }
             if (origin==="https://test-abort.invalid") {
               if (req.method==="DELETE") {
                 this.pollAbort.abort()
@@ -236,7 +240,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
             if (key==="paused" && ${!!lab.failPauseRead})throw new Error("blocked pause read")
             return super.read(key)
           }
-          now(){return Date.now()+${offset}}
+          now(){return Date.now()+${offset}+(this.elapsed ?? 0)}
           async alarm_time(){
             if (${!!lab.failAlarmRead}) throw new Error("alarm read failed")
             return ${lab.badAlarm?"null":"super.alarm_time()"}
@@ -355,7 +359,7 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin,grantSec
           return Response.json({ok:true,nextDueAt:lab.due??null})
         }
         await lab.onPower?.()
-        const now=Date.now()+offset
+        const now=Date.now()+offset+(lab.elapsed ?? 0)
         return Response.json({v:1,at:now,bootedAt:now-600000,wokeAt:now-600000,idle:false,busy:["work"],
           lastActivityAt:null,lastWorkAt:null,nextDueAt:null,sleeping:false,wokeBy:null,...lab.power})
       }
@@ -2866,6 +2870,194 @@ test("stock auth refusals on admitted cookie reads stay quiet without hiding pho
   assert.equal((await lab.status()).resumeRequests,initial.resumeRequests)
 })
 
+const previewPath="/api/bots/Bot_1-2/browser/stream"
+async function asleepStream(reply) {
+  assert.equal(reply.status,503)
+  assert.equal(reply.headers.get("x-omb-cloud-power"),"asleep")
+  assert.deepEqual(await reply.json(),{error:"asleep"})
+}
+
+for (const desktop of [false,true]) {
+  test((desktop ? "desktop" : "browser")+" passive streams preserve sleep while a foreground session wakes Home",async t=>{
+    const lab=await lendingFixture(t,{ownerProfile:true})
+    const read=path=>lab.mobile(path,desktop ? desktopRead : {headers:{cookie:lab.owner.cookie+"; "+lab.session}})
+    const before=await lab.status()
+    assert.equal((await read("/api/events")).status,200)
+    assert.equal((await read(previewPath)).status,200)
+    assert.equal((await lab.status()).visits,before.visits)
+    lab.power={idle:true,busy:[]}
+    await lab.tick()
+    await lab.tick()
+    assert.equal((await dashboard(lab.owner)).phase,"asleep")
+    const n=lab.calls.length
+    for (const path of ["/api/events",previewPath,"/api/events",previewPath+"?quality=low"]) {
+      await asleepStream(await read(path))
+    }
+    assert.equal(lab.calls.length,n)
+    assert.equal((await lab.status()).visits,before.visits)
+    assert.equal((await read(sessionPath)).status,503)
+    assert.equal((await lab.status()).resumeRequests,1)
+    const starting=lab.calls.length
+    await asleepStream(await read("/api/events"))
+    assert.equal(lab.calls.length,starting)
+  })
+}
+
+test("a native phone event ticket still wakes an asleep Home and is spent once",async t=>{
+  const lab=await phoneFixture(t)
+  await lab.open()
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  const ticket=await lab.mobile("/api/auth/stream-ticket",jsonPost({},phoneHeaders))
+  const path="/api/events?ticket="+(await ticket.json()).ticket
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  await lab.tick()
+  assert.equal((await dashboard(lab.owner)).phase,"asleep")
+  assert.equal((await lab.mobile(path)).status,503)
+  assert.equal((await lab.status()).resumeRequests,1)
+  assert.equal((await lab.mobile(path)).status,403)
+})
+
+async function previewFixture(t) {
+  const lab=await lendingFixture(t,{ownerProfile:true})
+  const save=value=>lab.owner(settingsPath,settingsRequest(value,bookmark))
+  assert.equal((await save({idleMinutes:5})).status,204)
+  lab.save=save
+  lab.power={idle:false,busy:["maintenance","recent-activity"]}
+  // Advance both ends of the signed power check without restarting workerd
+  // or closing live response bodies.
+  lab.advance=async(ms=0)=>{
+    lab.elapsed=(lab.elapsed ?? 0)+ms
+    lab.machine.archiveAfter=new Date(Date.now()+lab.elapsed+900000).toISOString()
+    return (await lab.controller("https://test-time.invalid/"+lab.elapsed)).json()
+  }
+  lab.onHome=(_req,url)=>{
+    if (url.pathname===previewPath) return new Response(new ReadableStream({
+      start(c) { c.enqueue(Buffer.of(42)) },
+    }),{headers:{"content-type":"text/event-stream"}})
+  }
+  lab.preview=async(desktop=false)=>{
+    const response=await (desktop ? lab.mobile(previewPath,desktopRead) : lab.owner(previewPath))
+    assert.equal(response.status,200)
+    const reader=response.body.getReader()
+    assert.deepEqual(Array.from((await reader.read()).value),[42])
+    return reader
+  }
+  return lab
+}
+
+test("idle browser previews close across tabs, block retries and allow protected sleep",{timeout:15000},async t=>{
+  const lab=await previewFixture(t)
+  const first=await lab.preview()
+  assert.equal(await lab.advance(290000),1)
+  await lab.tick()
+  const second=await lab.preview(true)
+  assert.equal((await lab.owner("/api/events")).status,200)
+  assert.equal(await lab.advance(11000),2)
+  for (const work of ["turn","run","handoff","live-call","computer","due-soon"]) {
+    lab.power.busy.push(work)
+    await lab.tick()
+    assert.equal(await lab.advance(),2,work)
+    lab.power.busy.pop()
+  }
+  const now=Date.now()+lab.elapsed
+  await lab.tick()
+  assert.equal(await lab.advance(),0)
+  for (const reader of [first,second]) {
+    assert.equal((await reader.read()).done,true)
+  }
+  const {wakeAt}=await dashboard(lab.owner)
+  assert.ok(wakeAt>=now+130000 && wakeAt<=Date.now()+lab.elapsed+130000)
+  assert.equal((await lab.status()).stopRequests,0)
+  const n=lab.calls.length
+  await asleepStream(await lab.owner(previewPath))
+  await asleepStream(await lab.mobile(previewPath,desktopRead))
+  assert.equal(lab.calls.length,n)
+  assert.equal((await lab.owner("/api/events")).status,200)
+  await lab.advance(130000)
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
+  assert.ok(lab.calls.some(c=>c.path==="/api/cloud/power/sleep"))
+  await lab.tick()
+  assert.equal((await dashboard(lab.owner)).phase,"asleep")
+  const stopped=lab.calls.length
+  await asleepStream(await lab.owner(previewPath))
+  assert.equal(lab.calls.length,stopped)
+})
+
+test("stay awake and foreground activity protect previews and reset the idle clock",{timeout:15000},async t=>{
+  const lab=await previewFixture(t)
+  await lab.preview()
+  assert.equal((await lab.save({stayAwakeMinutes:120})).status,204)
+  await lab.advance(301000)
+  await lab.tick()
+  assert.equal(await lab.advance(),1)
+  assert.equal((await lab.save({stayAwakeMinutes:0})).status,204)
+  await lab.tick()
+  assert.equal(await lab.advance(290000),1)
+  assert.equal((await lab.mobile(sessionPath,desktopRead)).status,200)
+  await lab.advance(11000)
+  await lab.tick()
+  assert.equal(await lab.advance(),1)
+  await lab.advance(290000)
+  await lab.tick()
+  assert.equal(await lab.advance(),0)
+  await asleepStream(await lab.owner(previewPath))
+  assert.equal((await lab.owner("/app")).status,200)
+  const reopened=await lab.preview()
+  await lab.tick()
+  assert.equal(await lab.advance(),1)
+  await reopened.cancel()
+})
+
+test("foreground settings during a delayed power check keep an open preview alive",{timeout:10000},async t=>{
+  const lab=await previewFixture(t)
+  const reader=await lab.preview()
+  await lab.advance(301000)
+  const gate=Promise.withResolvers(), reading=Promise.withResolvers()
+  lab.onPower=async()=>{reading.resolve(); await gate.promise}
+  const tick=lab.tick()
+  await reading.promise
+  try {
+    assert.equal((await lab.save({idleMinutes:5})).status,204)
+  } finally { gate.resolve() }
+  await tick
+  assert.equal(await lab.advance(),1)
+  await lab.advance(301000)
+  await lab.tick()
+  assert.equal((await reader.read()).done,true)
+  await asleepStream(await lab.owner(previewPath))
+  // Eviction during the grace period must not let an abandoned tab back in.
+  await lab.restart()
+  await lab.advance()
+  const n=lab.calls.length
+  await asleepStream(await lab.owner(previewPath))
+  assert.equal(lab.calls.length,n)
+  assert.equal((await lab.owner(manualWakePath,postFrom(bookmark))).status,200)
+  const afterWake=await lab.preview(true)
+  await lab.advance(301000)
+  await lab.tick()
+  assert.equal((await afterWake.read()).done,true)
+  await asleepStream(await lab.owner(previewPath))
+  assert.equal((await lab.save({idleMinutes:10})).status,204)
+  await (await lab.preview()).cancel()
+})
+
+test("completed previews cannot quiesce later connections and a pause blocks both streams",async t=>{
+  const lab=await previewFixture(t)
+  lab.onHome=()=>undefined
+  assert.equal(await (await lab.owner(previewPath)).text(),"app:"+previewPath)
+  assert.equal(await lab.advance(301000),0)
+  await lab.tick()
+  assert.equal((await lab.owner(previewPath)).status,200)
+  assert.equal((await lab.admin("pause",{})).status,200)
+  const n=lab.calls.length
+  await asleepStream(await lab.owner(previewPath))
+  await asleepStream(await lab.mobile("/api/events",desktopRead))
+  assert.equal(lab.calls.length,n)
+})
+
 test("a background marker cannot change write, event or restricted route admission",async t=>{
   const lab=await phoneFixture(t,{ownerProfile:true})
   const renderer=await browserPolls(lab)
@@ -4829,7 +5021,7 @@ test("owner dashboard projects signed live reports, handles pinned box and drops
   }
   const live=await read()
   assert.deepEqual(live,{status:"awake",disk:{totalBytes:9000,freeBytes:1500},clock:{errorMs:-5},
-    box:"bwrap",checks:{passed:5,total:7,warnings:1},seccomp:"on",power:{idle:false,busy:1,nextDueAt:lab.power.nextDueAt}})
+    box:"bwrap",checks:{passed:5,total:7,warnings:1},seccomp:"on",power:{idle:false,busy:1,reasons:[],nextDueAt:lab.power.nextDueAt}})
   assert.deepEqual(lab.calls.slice(n).map(c=>c.path),["/api/v1/sandboxes/"+lab.machine.id,
     "/api/cloud/power","/api/cloud/health","/api/cloud/box"])
   for (const reply of [()=>new Response("private-report",{status:500}),()=>new Response("x".repeat(65537)),()=>Response.json({})]) {
@@ -4841,6 +5033,38 @@ test("owner dashboard projects signed live reports, handles pinned box and drops
   assert.ok(lab.calls.slice(n).every(c=>c.method==="GET"))
   assert.equal(await lab.alarm(),alarm)
   assert.equal((await lab.status()).visits,before.visits)
+})
+
+test("the hashed dashboard renders only fixed busy codes and falls back to the count",async t=>{
+  const lab=await fixture(t)
+  await lab.idle()
+  lab.report=reports
+  const codes=["turn","run","handoff","live-call","computer","due-soon","maintenance","recent-activity","recent-work","just-woke"]
+  const unknown=["private-report","turn: private-key","RUN","run ","computer/secret","<script>"]
+  const html=await ownerDocument(await lab.visit(manage),200)
+  const element=()=>({
+    dataset:{},children:[],addEventListener(){},
+    append(...items){this.children.push(...items)},
+    replaceChildren(){this.children=[]},
+  })
+  const elements={}
+  const document={createElement:element,getElementById:id=>elements[id]??=element()}
+  for (const [busy,reasons,label] of [
+    [[...unknown,...codes,...codes],codes,"Busy ("+codes.join(", ")+")"],
+    [["maintenance","private-report","recent-activity"],["maintenance","recent-activity"],"Busy (maintenance, recent-activity)"],
+    [unknown,[],"Busy ("+unknown.length+")"],
+    [[],[],"Idle"],
+  ]) {
+    lab.power={idle:!busy.length,busy}
+    const data=await dashboard(lab.visit)
+    assertPrivate(JSON.stringify(data))
+    assert.deepEqual(data.home.power,{idle:!busy.length,busy:busy.length,reasons,nextDueAt:null})
+    await runInNewContext(html.split("<script>")[1].split("</script>")[0],{
+      document,window:{},fetch:async()=>Response.json(data),
+    })
+    const row=elements.live.children.find(row=>row.children[0].textContent==="Power")
+    assert.equal(row.children[1].textContent,label)
+  }
 })
 
 test("owner dashboard stops live reads on a concurrent maintenance pause and hides pause IDs",{timeout:8000},async t=>{
@@ -4934,6 +5158,8 @@ test("owner dashboard does not contact Home during a protected stop",{timeout:80
     const n=lab.calls.length
     const data=await (await lab.visit(dashboardPath)).json()
     assert.equal(data.phase,"stopping")
+    await asleepStream(await lab.visit("/api/events"))
+    await asleepStream(await lab.visit(previewPath))
     assert.equal((await lab.visit(settingsPath,settingsRequest({stayAwakeMinutes:120}))).status,409)
     assert.deepEqual(await (await lab.visit(readyPath)).json(),{ready:false,phase:"stopping"})
     assert.deepEqual(data.home,{status:"asleep"})
