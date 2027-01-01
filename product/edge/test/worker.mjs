@@ -2749,14 +2749,9 @@ test("open browser background polls preserve x-omb-background while awake and st
     "/api/needs-you",
     "/api/me",
     "/api/computers/browsing",
-    "/api/connectors/connected",
-    "/api/published-apps",
     "/api/license",
-    "/api/automation-folders",
     "/api/usb-phones",
-    "/api/browser-sites?bot=bot_1",
     "/api/bots/bot_1/bot-api",
-    "/api/bots/bot_1/computer/recovery",
   ]
   for (const path of quietPaths) {
     const r=await lab.mobile(path,renderer)
@@ -2768,12 +2763,23 @@ test("open browser background polls preserve x-omb-background while awake and st
   }
   assert.equal((await lab.status()).visits,visits)
 
-  // Forced limit refresh stays foreground so it never enters the quiet read path.
-  const refresh=await lab.mobile("/api/limit-resets?refresh=1",renderer)
-  assert.equal(refresh.status,200)
-  await refresh.text()
-  assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),null)
-  assert.equal((await lab.status()).visits,visits+1)
+  // Forced limit refresh and side-effecting GETs stay outside quiet admission.
+  let expectedVisits=visits
+  for (const path of [
+    "/api/limit-resets?refresh=1",
+    "/api/connectors/connected",
+    "/api/browser-sites?bot=bot_1",
+    "/api/published-apps",
+    "/api/automation-folders",
+    "/api/bots/bot_1/computer/recovery",
+  ]) {
+    const reply=await lab.mobile(path,renderer)
+    assert.equal(reply.status,200,path)
+    await reply.text()
+    assert.equal(lab.calls.at(-1).headers.get("x-omb-background"),null,path)
+    expectedVisits+=1
+  }
+  assert.equal((await lab.status()).visits,expectedVisits)
 
   lab.power={idle:true,busy:[]}
   await lab.tick()

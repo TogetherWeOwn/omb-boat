@@ -243,15 +243,23 @@ another when the first reports Home as unreachable. [api.ts](https://github.com/
 ### Edge scope
 
 The [Rust allowlist](../product/edge/src/quiet.rs) matches the observed
-GETs above and the personal renderer's read-only background polls
-(including cached `/api/limit-resets`, `/api/diagnostics/storage`,
-`/api/needs-you`, `/api/me`, `/api/computers/browsing`,
-`/api/connectors/connected`, `/api/published-apps`, `/api/license`,
-`/api/automation-folders`, `/api/usb-phones`, `/api/browser-sites?bot=<id>`,
-`/api/bots/<id>/bot-api`, `/api/bots/<id>/computer/recovery`, and the
+GETs above and the personal renderer's periodic background polls
+(`/api/diagnostics/storage`, `/api/needs-you`, `/api/me`,
+`/api/computers/browsing`, `/api/license`, `/api/usb-phones`,
+`/api/bots/<id>/bot-api`, queryless `/api/limit-resets`, and the
 device, pending, time-zone and custom-domain reads). Bot previews can
 use `/api/bots/<id>?messages=80`.
-The fixed paths use an empty query. The Worker validates the exact marker,
+The fixed paths use an empty query. Queryless `GET /api/limit-resets`
+is included because every open stock v0.1.227 browser tab polls it every
+minute with `x-omb-background: 1`; admitting it only when Home is awake
+and outside a power decision, backup or pause prevents open tabs from
+resetting `lastActivityAt` or waking a sleeping Home. While Home is
+awake, stock Home's `/api/limit-resets` handler still invokes
+`LimitResetClock.ensureFresh()` without `refresh=1`, which after five
+minutes can asynchronously refresh provider usage, release expired
+holds and reschedule waiting routines after the HTTP response finishes
+(outside the Worker's quiet-read drain). Explicit forced refreshes
+(`?refresh=1`) stay outside quiet admission. The Worker validates the exact marker,
 origin, method and target before checking the origin-bound browser owner
 grant or the custom-origin desktop or phone grant. The desktop's own
 explicit lending checks still use their dedicated path. Ordinary reads
@@ -272,9 +280,12 @@ report auth refusals directly.
 
 Other routes keep their normal admission. This includes inbox writes,
 pairing and invitations, team APIs, file or event streams, stream
-tickets, and operator routes. Marked GETs that can perform extra work,
-such as plan usage, limit refresh, framing checks and workspace export,
-fall outside this read allowance. The public identity and cached
+tickets, and operator routes. Marked GETs that can mutate state or
+perform extra work, such as plan usage, forced limit refresh
+(`?refresh=1`), connected-app inventory, browser-site listing,
+published-app workspace scans, automation-folder listing, computer
+recovery status, framing checks and workspace export, fall outside this
+read allowance. The public identity and cached
 discovery checks retain their existing handling. Unmarked phone reads
 and renderer event reconnects keep their foreground routing. Home's
 power header is a response signal. The edge strips incoming special
