@@ -342,13 +342,15 @@ impl Boat {
             .context("launch Boat CLI")?;
         let mut child_stdout = child.stdout.take().context("capture Boat stdout")?;
         let mut child_stderr = child.stderr.take().context("capture Boat stderr")?;
-        let out_reader = std::thread::spawn(move || {
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let mut buf = Vec::new();
-            child_stdout.read_to_end(&mut buf).map(|_| buf)
+            let _ = out_tx.send(child_stdout.read_to_end(&mut buf).map(|_| buf));
         });
-        let err_reader = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut buf = Vec::new();
-            child_stderr.read_to_end(&mut buf).map(|_| buf)
+            let _ = err_tx.send(child_stderr.read_to_end(&mut buf).map(|_| buf));
         });
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -362,14 +364,22 @@ impl Boat {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let stdout = out_reader
-            .join()
-            .map_err(|_| anyhow!("read Boat stdout"))?
-            .context("read Boat stdout")?;
-        let stderr = err_reader
-            .join()
-            .map_err(|_| anyhow!("read Boat stderr"))?
-            .context("read Boat stderr")?;
+        let collect = |rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+                       stream: &str|
+         -> Result<Vec<u8>> {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(result) => result.with_context(|| format!("read Boat {stream}")),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(anyhow!("Boat CLI timed out"))
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(anyhow!("read Boat {stream}"))
+                }
+            }
+        };
+        let stdout = collect(out_rx, "stdout")?;
+        let stderr = collect(err_rx, "stderr")?;
         Ok(Output {
             status,
             stdout,
@@ -1085,17 +1095,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn bounded_output_times_out_a_stalled_boat_cli() {
+    fn bounded_output_times_out_stalled_children_and_open_pipes() {
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("slow-boat");
-        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let boat = Boat::open(Some(script))
-            .unwrap()
-            .with_timeout(Duration::from_millis(150));
-        let start = Instant::now();
-        let error = boat.output(["list"]).unwrap_err();
-        assert!(error.to_string().contains("timed out"), "{error}");
-        assert!(start.elapsed() < Duration::from_secs(3));
+        for (name, body) in [
+            ("slow-boat", "#!/bin/sh\nexec sleep 30\n"),
+            ("leaky-boat", "#!/bin/sh\n(sleep 2) &\nexit 0\n"),
+        ] {
+            let script = dir.path().join(name);
+            fs::write(&script, body).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let boat = Boat::open(Some(script))
+                .unwrap()
+                .with_timeout(Duration::from_millis(150));
+            let start = Instant::now();
+            let error = boat.output(["list"]).unwrap_err();
+            assert!(error.to_string().contains("timed out"), "{name}: {error}");
+            assert!(start.elapsed() < Duration::from_secs(1), "{name}");
+        }
     }
 }
