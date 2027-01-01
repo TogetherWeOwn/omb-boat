@@ -16,6 +16,8 @@ const RUNTIME_START_MS: i64 = 300_000;
 const COLD_WAKE_MS: i64 = RUNTIME_START_MS + 120_000;
 // Stock Home's desktop poll holds the runtime's read guard for up to 20 s.
 const BACKGROUND_DRAIN_MS: i64 = 23_000;
+const LIMIT_RESET_POLL_MS: i64 = 300_000;
+const LIMIT_RESET_FENCE_MS: i64 = 90_000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Trigger {
@@ -62,6 +64,8 @@ struct State {
     last_start: Option<i64>,
     #[serde(default)]
     start_pending: bool,
+    #[serde(default)]
+    limit_reset_fence_until: Option<i64>,
 }
 
 impl State {
@@ -174,6 +178,7 @@ impl State {
             return thaw;
         }
         ledger::observe(io, false)?;
+        self.limit_reset_fence_until = None;
         self.phase = Phase::Stopping {
             visits,
             wake_at,
@@ -363,6 +368,7 @@ impl State {
             self.save(io)?;
             if !active {
                 controller.last_human_activity_at.set(io.ms());
+                controller.last_limit_resets_at.set(0);
             }
             if !active
                 || trigger != Trigger::Scheduled
@@ -374,6 +380,17 @@ impl State {
                 || prefs != PowerPrefs::load(io)?
             {
                 return Ok(Progress::Ready);
+            }
+            if let Some(fence) = active_limit_reset_fence(self.limit_reset_fence_until, io.ms()) {
+                if self.limit_reset_fence_until != Some(fence) {
+                    self.limit_reset_fence_until = Some(fence);
+                    self.save(io)?;
+                }
+                io.arm(fence as f64).await?;
+                return Ok(Progress::Ready);
+            }
+            if self.limit_reset_fence_until.take().is_some() {
+                self.save(io)?;
             }
             // Stock Home counts open previews as maintenance and reconnects as
             // activity. Give its two-minute work window time to clear, then
@@ -398,6 +415,12 @@ impl State {
                 let cancelled_sync = io.abort_link_sync();
                 if background {
                     if !controller.drain_background(io, visits, until).await? {
+                        return Ok(Progress::Ready);
+                    }
+                    if let Some(fence) =
+                        active_limit_reset_fence(State::load(io)?.limit_reset_fence_until, io.ms())
+                    {
+                        io.arm(fence as f64).await?;
                         return Ok(Progress::Ready);
                     }
                     let fresh = io.power(until).await?;
@@ -556,6 +579,8 @@ pub struct Controller {
     ready_until: Cell<i64>,
     background: Cell<u32>,
     last_human_activity_at: Cell<i64>,
+    last_limit_resets_at: Cell<i64>,
+    limit_resets_in_flight: Cell<bool>,
 }
 
 #[wasm_bindgen]
@@ -757,6 +782,71 @@ impl Controller {
         self.background.set(self.background.get() - 1);
     }
 
+    pub async fn begin_limit_resets(&self, io: &Io) -> Result<String> {
+        if self.draining.get() || !self.background_available(io, true)? {
+            return Ok("asleep".into());
+        }
+        let now = io.ms();
+        if self.limit_resets_in_flight.get()
+            || active_limit_reset_fence(State::load(io)?.limit_reset_fence_until, now).is_some()
+        {
+            return Ok("unconfirmed".into());
+        }
+        let last = self.last_limit_resets_at.get();
+        if last > 0 && now >= last && now - last < LIMIT_RESET_POLL_MS {
+            return Ok("unconfirmed".into());
+        }
+        let until = now + 3000;
+        let machine = io
+            .machine(until)
+            .await
+            .map_err(|_| JsValue::from_str("provider"))?;
+        if !matches!(machine, Machine::Ready { expires } if expires > io.ms())
+            || self.draining.get()
+            || !self.background_available(io, true)?
+        {
+            return Ok("asleep".into());
+        }
+        let power = io
+            .power(until)
+            .await
+            .map_err(|_| JsValue::from_str("power"))?;
+        if power.sleeping || self.draining.get() || !self.background_available(io, true)? {
+            return Ok("asleep".into());
+        }
+        let now = io.ms();
+        let last = self.last_limit_resets_at.get();
+        if power.idle
+            || self.limit_resets_in_flight.get()
+            || active_limit_reset_fence(State::load(io)?.limit_reset_fence_until, now).is_some()
+            || (last > 0 && now >= last && now - last < LIMIT_RESET_POLL_MS)
+        {
+            return Ok("unconfirmed".into());
+        }
+        self.limit_resets_in_flight.set(true);
+        self.background.set(self.background.get() + 1);
+        Ok("ready".into())
+    }
+
+    pub fn finish_limit_resets(&self, io: &Io, completed: bool, ok: bool) -> Result<()> {
+        self.limit_resets_in_flight.set(false);
+        self.background.set(self.background.get().saturating_sub(1));
+        if completed {
+            if ok {
+                self.last_limit_resets_at.set(io.ms());
+            }
+            return Ok(());
+        }
+        if !paused(io)? {
+            let mut state = State::load(io)?;
+            if matches!(state.phase, Phase::Awake) {
+                state.limit_reset_fence_until = Some(io.ms() + LIMIT_RESET_FENCE_MS);
+                state.save(io)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn pause(&self, io: &Io) -> Result<Option<String>> {
         self.ready_until.set(0);
         io.abort_link_sync();
@@ -808,6 +898,7 @@ impl Controller {
         }
         let initial = serde_json::to_string(&State::default()).map_err(|_| JsValue::NULL)?;
         ledger::observe(io, false)?;
+        self.last_limit_resets_at.set(0);
         io.commit_activation(&previous, id, &receipt, &initial)?;
         Ok(reply)
     }
@@ -1033,6 +1124,11 @@ fn can_stop(now: i64, expires: i64, alarm: i64) -> bool {
     (expires - 85_000..expires - 15_000).contains(&now) && alarm > expires + 30_000
 }
 
+fn active_limit_reset_fence(until: Option<i64>, now: i64) -> Option<i64> {
+    let until = until?.min(now.saturating_add(LIMIT_RESET_FENCE_MS));
+    (until > now).then_some(until)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,5 +1138,17 @@ mod tests {
         assert!(!can_stop(9_000, 95_000, 300_000));
         assert!(!can_stop(80_000, 95_000, 300_000));
         assert!(!can_stop(10_000, 95_000, 120_000));
+    }
+
+    #[test]
+    fn limit_reset_fence_expires_and_clamps_clock_rollback() {
+        assert_eq!(active_limit_reset_fence(None, 10_000), None);
+        assert_eq!(active_limit_reset_fence(Some(10_000), 10_000), None);
+        assert_eq!(active_limit_reset_fence(Some(9_999), 10_000), None);
+        assert_eq!(active_limit_reset_fence(Some(55_000), 10_000), Some(55_000));
+        assert_eq!(
+            active_limit_reset_fence(Some(500_000), 10_000),
+            Some(10_000 + LIMIT_RESET_FENCE_MS)
+        );
     }
 }

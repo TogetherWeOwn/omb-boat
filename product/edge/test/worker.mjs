@@ -2228,8 +2228,8 @@ const byQr={credential:invitation.credential,deviceName:"Android",platform:"andr
 const byCode={code:"7kq2m9xdh4tp",label:"Android",attemptId:"fixture-code"}
 const jsonPost=(input,headers={})=>({method:"POST",body:JSON.stringify(input),headers:{"content-type":"application/json; charset=utf-8",...headers}})
 
-async function phoneFixture(t,{ownerProfile=false}={}) {
-  const lab=await fixture(t,{bookmarkOrigin:bookmark,metrics:ownerProfile})
+async function phoneFixture(t,{ownerProfile=false,probeAlarm=false}={}) {
+  const lab=await fixture(t,{bookmarkOrigin:bookmark,metrics:ownerProfile,probeAlarm})
   lab.machine.state="idle"
   const browser=await lab.login(bookmark)
   lab.owner=browser
@@ -2758,7 +2758,7 @@ test("open browser background polls preserve x-omb-background while awake and st
     assert.equal(r.status,200,path)
     await r.text()
     const sent=lab.calls.at(-1)
-    assert.equal(sent.path+sent.search,path)
+    assert.equal(sent.path+sent.search,path==="/api/limit-resets" ? "/api/limit-resets?refresh=1" : path)
     assert.equal(sent.headers.get("x-omb-background"),"1",path)
   }
   assert.equal((await lab.status()).visits,visits)
@@ -2793,6 +2793,113 @@ test("open browser background polls preserve x-omb-background while awake and st
   }
   assert.equal(lab.calls.length,before)
   assert.equal((await lab.status()).resumeRequests,0)
+})
+
+test("limit-resets background poll awaits refresh=1 before sleep consent and preserves updated wake deadline",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true,probeAlarm:true})
+  const renderer=await browserPolls(lab)
+  const started=Promise.withResolvers()
+  const release=Promise.withResolvers()
+  const sleepSeen=[]
+  const staleDue=Date.now()+48*3600_000
+  const updatedDue=Date.now()+16*60_000
+  lab.power={idle:false,busy:["recent-activity"]}
+  lab.due=staleDue
+  lab.onHome=async(req,url)=>{
+    if (url.pathname==="/api/limit-resets") {
+      assert.equal(url.search,"?refresh=1")
+      assert.equal(req.headers.get("x-omb-background"),"1")
+      started.resolve()
+      await release.promise
+      // Simulate LimitResetClock.ensureFresh releasing a hold and retiming a routine
+      // before sending the awaited HTTP 200 reply.
+      lab.due=updatedDue
+      return Response.json({checkedAt:Date.now(),engines:[]})
+    }
+    if (url.pathname==="/api/cloud/power/sleep") sleepSeen.push(lab.due)
+  }
+  const poll=lab.mobile("/api/limit-resets",renderer)
+  let tick
+  try {
+    await started.promise
+    lab.power={idle:true,busy:[]}
+    const overlap=await lab.mobile("/api/limit-resets",renderer)
+    assert.equal(overlap.status,503)
+    assert.equal(overlap.headers.get("x-omb-cloud-power"),"unconfirmed")
+    await overlap.text()
+    tick=lab.tick()
+    await new Promise(resolve=>setTimeout(resolve,200))
+    assert.deepEqual(sleepSeen,[])
+    release.resolve()
+    const reply=await poll
+    assert.equal(reply.status,200)
+    await reply.text()
+    await tick
+  } finally { release.resolve() }
+  assert.deepEqual(sleepSeen,[updatedDue])
+  const status=await lab.status()
+  assert.equal(status.stopRequests,1)
+  assert.equal(status.wakeAt,updatedDue-420_000)
+  lab.machine.state="archived"
+  await lab.tick()
+  assert.equal(await lab.alarm(),updatedDue-420_000)
+})
+
+test("limit-resets gates idle and cooldown polls and fences idle sleep after an interrupted refresh",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true,probeAlarm:true})
+  const renderer=await browserPolls(lab)
+  lab.power={idle:false,busy:["recent-activity"]}
+  const first=await lab.mobile("/api/limit-resets",renderer)
+  assert.equal(first.status,200)
+  await first.text()
+
+  // A second poll within five minutes is deferred without calling Home.
+  let before=lab.calls.length
+  const cooled=await lab.mobile("/api/limit-resets",renderer)
+  assert.equal(cooled.status,503)
+  assert.equal(cooled.headers.get("x-omb-cloud-power"),"unconfirmed")
+  await cooled.text()
+  assert.equal(lab.calls.length,before)
+
+  // Once Home is already idle, marked /api/limit-resets never starts a refresh.
+  await lab.restart(301_000)
+  lab.power={idle:true,busy:[]}
+  before=lab.calls.length
+  const idlePoll=await lab.mobile("/api/limit-resets",renderer)
+  assert.equal(idlePoll.status,503)
+  assert.equal(idlePoll.headers.get("x-omb-cloud-power"),"unconfirmed")
+  await idlePoll.text()
+  assert.equal(lab.calls.slice(before).some(c=>c.path==="/api/limit-resets"),false)
+
+  // An interrupted refresh (502 before Home replies) persists a 90s sleep fence
+  // so idle sleep consent cannot race delayed completion.
+  lab.power={idle:false,busy:["recent-activity"]}
+  lab.onHome=(_req,url)=>url.pathname==="/api/limit-resets"
+    ? new Response("upstream failed",{status:502}) : undefined
+  const aborted=await lab.mobile("/api/limit-resets",renderer)
+  assert.equal(aborted.status,502)
+  await aborted.text()
+  lab.onHome=undefined
+
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,0)
+  const fenceAlarm=await lab.alarm()
+  assert.ok(fenceAlarm>Date.now()+301_000)
+
+  // A poll during the fence is deferred without touching Home or extending the fence.
+  before=lab.calls.length
+  const duringFence=await lab.mobile("/api/limit-resets",renderer)
+  assert.equal(duringFence.status,503)
+  assert.equal(duringFence.headers.get("x-omb-cloud-power"),"unconfirmed")
+  await duringFence.text()
+  assert.equal(lab.calls.length,before)
+
+  // After the 90s fence expires across restart, Home sleeps cleanly.
+  await lab.restart(396_000)
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
 })
 
 test("quiet reads stay outside the power decision, backup, stop and pause",async t=>{

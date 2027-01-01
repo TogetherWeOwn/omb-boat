@@ -518,14 +518,26 @@ async function quietRead(io,req,url) {
   // The renderer follows a cookie-auth refusal with an unmarked session
   // probe. Defer an admitted cookie read if its credential stops working.
   const lostCredential=()=>authorization ? denied() : powerUnavailable("unconfirmed")
-  const signal=AbortSignal.any([req.signal,AbortSignal.timeout(pathname.endsWith("/job") ? 30_000 : 10_000)])
+  const limitReset=pathname==="/api/limit-resets"
+  const signal=AbortSignal.any([req.signal,AbortSignal.timeout(
+    limitReset || pathname.endsWith("/job") ? 30_000 : 10_000)])
   if (signal.aborted) return powerUnavailable("unconfirmed")
-  const ready=await io.controller.begin_background(io,pathname,true).catch(stage=>{
-    if (!req.signal.aborted && (stage==="provider" || stage==="power")) quietWarning(stage)
-    return null
-  })
-  if (!ready) return powerUnavailable(ready===null ? "unconfirmed" : "asleep")
+  const ready=limitReset
+    ? await io.controller.begin_limit_resets(io).catch(stage=>{
+      if (!req.signal.aborted && (stage==="provider" || stage==="power")) quietWarning(stage)
+      return "unconfirmed"
+    })
+    : await io.controller.begin_background(io,pathname,true).catch(stage=>{
+      if (!req.signal.aborted && (stage==="provider" || stage==="power")) quietWarning(stage)
+      return null
+    })
+  if (limitReset ? ready!=="ready" : !ready) {
+    return powerUnavailable(limitReset ? ready : ready===null ? "unconfirmed" : "asleep")
+  }
   let stage
+  let started=false
+  let completed=false
+  let ok=false
   try {
     if (credential()===undefined) return lostCredential()
     if (!io.controller.background_available(io,true)) return powerUnavailable()
@@ -535,10 +547,17 @@ async function quietRead(io,req,url) {
     if (authorization) headers.set("authorization",authorization)
     if (req.headers.has("origin")) headers.set("origin",origin)
     stage="home"
-    const upstream=await proxy(new Request(req.url,{headers}),io.env,{native:true,signal,background:true})
+    // Stock Home starts an unawaited refresh on queryless /api/limit-resets.
+    // Force refresh=1 on this gated quiet path so Home awaits completion while
+    // the edge drain and runtime read guard remain held.
+    const target=limitReset ? origin+"/api/limit-resets?refresh=1" : req.url
+    started=true
+    const upstream=await proxy(new Request(target,{headers}),io.env,{native:true,signal,background:true})
     stage="response"
     const {response}=await jsonReply(upstream,4*1024*1024)
     signal.throwIfAborted()
+    completed=response.status!==502 && response.status!==504
+    ok=response.ok && !response.headers.has("location")
     stage=undefined
     if (credential()===undefined) return lostCredential()
     if (!io.controller.background_available(io,false)) return powerUnavailable()
@@ -551,7 +570,10 @@ async function quietRead(io,req,url) {
   } catch {
     if (!req.signal.aborted && (stage || signal.aborted)) quietWarning(signal.aborted ? "timeout" : stage)
     return powerUnavailable("unconfirmed")
-  } finally { io.controller.end_background() }
+  } finally {
+    if (limitReset) io.controller.finish_limit_resets(io,!started || completed,started && ok)
+    else io.controller.end_background()
+  }
 }
 
 async function desktopBackground(io,req,route) {

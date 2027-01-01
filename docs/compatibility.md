@@ -250,16 +250,23 @@ GETs above and the personal renderer's periodic background polls
 device, pending, time-zone and custom-domain reads). Bot previews can
 use `/api/bots/<id>?messages=80`.
 The fixed paths use an empty query. Queryless `GET /api/limit-resets`
-is included because every open stock v0.1.227 browser tab polls it every
-minute with `x-omb-background: 1`; admitting it only when Home is awake
-and outside a power decision, backup or pause prevents open tabs from
-resetting `lastActivityAt` or waking a sleeping Home. While Home is
-awake, stock Home's `/api/limit-resets` handler still invokes
-`LimitResetClock.ensureFresh()` without `refresh=1`, which after five
-minutes can asynchronously refresh provider usage, release expired
-holds and reschedule waiting routines after the HTTP response finishes
-(outside the Worker's quiet-read drain). Explicit forced refreshes
-(`?refresh=1`) stay outside quiet admission. The Worker validates the exact marker,
+uses a dedicated quiet path because every open stock v0.1.227 browser
+tab polls it every minute with `x-omb-background: 1`, while stock Home's
+queryless handler can start an unawaited `LimitResetClock.ensureFresh()`
+refresh that outlives the HTTP response and reschedules routines after
+sleep consent. The Worker only forwards marked `/api/limit-resets` when
+Home is awake and not idle, at most once every five minutes per awake
+session, and rewrites the upstream target to
+`GET /api/limit-resets?refresh=1` with `x-omb-background: 1` so stock
+Home awaits refresh completion inside the Worker's 30-second background
+drain and runtime read guard without resetting `lastActivityAt`. Polls
+while Home is idle, within the five-minute cooldown, or while another
+refresh is in flight return `503 unconfirmed` without contacting Home;
+polls while Home is asleep return `503 asleep`. If a forwarded refresh
+aborts, times out or receives a 502/504 before Home replies, the Worker
+persists a 90-second sleep fence so idle sleep consent cannot race
+delayed completion. Explicit `?refresh=1` requests from clients stay
+outside quiet admission. The Worker validates the exact marker,
 origin, method and target before checking the origin-bound browser owner
 grant or the custom-origin desktop or phone grant. The desktop's own
 explicit lending checks still use their dedicated path. Ordinary reads
