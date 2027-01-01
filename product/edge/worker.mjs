@@ -537,7 +537,6 @@ async function quietRead(io,req,url) {
   let stage
   let started=false
   let completed=false
-  let ok=false
   try {
     if (credential()===undefined) return lostCredential()
     if (!io.controller.background_available(io,true)) return powerUnavailable()
@@ -557,7 +556,6 @@ async function quietRead(io,req,url) {
     const {response}=await jsonReply(upstream,4*1024*1024)
     signal.throwIfAborted()
     completed=response.status!==502 && response.status!==504
-    ok=response.ok && !response.headers.has("location")
     stage=undefined
     if (credential()===undefined) return lostCredential()
     if (!io.controller.background_available(io,false)) return powerUnavailable()
@@ -571,7 +569,7 @@ async function quietRead(io,req,url) {
     if (!req.signal.aborted && (stage || signal.aborted)) quietWarning(signal.aborted ? "timeout" : stage)
     return powerUnavailable("unconfirmed")
   } finally {
-    if (limitReset) io.controller.finish_limit_resets(io,!started || completed,started && ok)
+    if (limitReset) io.controller.finish_limit_resets(io,!started || completed)
     else io.controller.end_background()
   }
 }

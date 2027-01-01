@@ -256,17 +256,21 @@ queryless handler can start an unawaited `LimitResetClock.ensureFresh()`
 refresh that outlives the HTTP response and reschedules routines after
 sleep consent. The Worker only forwards marked `/api/limit-resets` when
 Home is awake and not idle, at most once every five minutes per awake
-session, and rewrites the upstream target to
+session (persisted in an independent controller key and clamped against
+clock rollback, with concurrent polls serialized before Boat/Home
+checks), and rewrites the upstream target to
 `GET /api/limit-resets?refresh=1` with `x-omb-background: 1` so stock
-Home awaits refresh completion inside the Worker's 30-second background
-drain and runtime read guard without resetting `lastActivityAt`. Polls
-while Home is idle, within the five-minute cooldown, or while another
-refresh is in flight return `503 unconfirmed` without contacting Home;
-polls while Home is asleep return `503 asleep`. If a forwarded refresh
-aborts, times out or receives a 502/504 before Home replies, the Worker
-persists a 90-second sleep fence so idle sleep consent cannot race
-delayed completion. Explicit `?refresh=1` requests from clients stay
-outside quiet admission. The Worker validates the exact marker,
+Home awaits refresh completion inside the Worker's 23-second background
+drain (30-second upstream read timeout) and runtime read guard without
+resetting `lastActivityAt`. Polls while Home is idle, within the
+five-minute cooldown, or while another refresh is in flight return
+`503 unconfirmed` without contacting Home; polls while Home is asleep
+return `503 asleep`. If a forwarded refresh aborts, times out or
+receives a 502/504 before Home replies, the Worker persists a 90-second
+sleep fence in its own independent controller key and rechecks it
+unconditionally immediately before sleep negotiation so concurrent
+reconciliation cannot overwrite it or race delayed completion. Explicit
+`?refresh=1` requests from clients stay outside quiet admission. The Worker validates the exact marker,
 origin, method and target before checking the origin-bound browser owner
 grant or the custom-origin desktop or phone grant. The desktop's own
 explicit lending checks still use their dedicated path. Ordinary reads

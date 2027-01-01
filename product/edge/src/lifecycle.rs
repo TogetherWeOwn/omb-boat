@@ -12,6 +12,8 @@ use std::cell::Cell;
 use wasm_bindgen::prelude::*;
 
 const BROWSER_QUIESCED: &str = "browserStreamQuiesced";
+const LIMIT_RESET_FENCE_KEY: &str = "limitResetFence";
+const LIMIT_RESET_NEXT_KEY: &str = "limitResetNext";
 const RUNTIME_START_MS: i64 = 300_000;
 const COLD_WAKE_MS: i64 = RUNTIME_START_MS + 120_000;
 // Stock Home's desktop poll holds the runtime's read guard for up to 20 s.
@@ -64,8 +66,6 @@ struct State {
     last_start: Option<i64>,
     #[serde(default)]
     start_pending: bool,
-    #[serde(default)]
-    limit_reset_fence_until: Option<i64>,
 }
 
 impl State {
@@ -178,7 +178,7 @@ impl State {
             return thaw;
         }
         ledger::observe(io, false)?;
-        self.limit_reset_fence_until = None;
+        clear_deadline(io, LIMIT_RESET_FENCE_KEY)?;
         self.phase = Phase::Stopping {
             visits,
             wake_at,
@@ -368,7 +368,8 @@ impl State {
             self.save(io)?;
             if !active {
                 controller.last_human_activity_at.set(io.ms());
-                controller.last_limit_resets_at.set(0);
+                clear_deadline(io, LIMIT_RESET_NEXT_KEY)?;
+                clear_deadline(io, LIMIT_RESET_FENCE_KEY)?;
             }
             if !active
                 || trigger != Trigger::Scheduled
@@ -381,16 +382,11 @@ impl State {
             {
                 return Ok(Progress::Ready);
             }
-            if let Some(fence) = active_limit_reset_fence(self.limit_reset_fence_until, io.ms()) {
-                if self.limit_reset_fence_until != Some(fence) {
-                    self.limit_reset_fence_until = Some(fence);
-                    self.save(io)?;
-                }
+            if let Some(fence) =
+                reconcile_deadline(io, LIMIT_RESET_FENCE_KEY, LIMIT_RESET_FENCE_MS)?
+            {
                 io.arm(fence as f64).await?;
                 return Ok(Progress::Ready);
-            }
-            if self.limit_reset_fence_until.take().is_some() {
-                self.save(io)?;
             }
             // Stock Home counts open previews as maintenance and reconnects as
             // activity. Give its two-minute work window time to clear, then
@@ -417,12 +413,6 @@ impl State {
                     if !controller.drain_background(io, visits, until).await? {
                         return Ok(Progress::Ready);
                     }
-                    if let Some(fence) =
-                        active_limit_reset_fence(State::load(io)?.limit_reset_fence_until, io.ms())
-                    {
-                        io.arm(fence as f64).await?;
-                        return Ok(Progress::Ready);
-                    }
                     let fresh = io.power(until).await?;
                     if !fresh.idle
                         || fresh.sleeping
@@ -432,6 +422,15 @@ impl State {
                     {
                         return Ok(Progress::Ready);
                     }
+                }
+                // Recheck the independent fence key unconditionally right before
+                // sleep negotiation so an interrupted refresh during health,
+                // power or drain I/O can never be overwritten or bypassed.
+                if let Some(fence) =
+                    reconcile_deadline(io, LIMIT_RESET_FENCE_KEY, LIMIT_RESET_FENCE_MS)?
+                {
+                    io.arm(fence as f64).await?;
+                    return Ok(Progress::Ready);
                 }
                 self.suspend(io, visits, until, cancelled_sync).await?;
                 return Ok(Progress::Waiting);
@@ -579,7 +578,6 @@ pub struct Controller {
     ready_until: Cell<i64>,
     background: Cell<u32>,
     last_human_activity_at: Cell<i64>,
-    last_limit_resets_at: Cell<i64>,
     limit_resets_in_flight: Cell<bool>,
 }
 
@@ -788,14 +786,19 @@ impl Controller {
         }
         let now = io.ms();
         if self.limit_resets_in_flight.get()
-            || active_limit_reset_fence(State::load(io)?.limit_reset_fence_until, now).is_some()
+            || active_deadline(
+                read_deadline(io, LIMIT_RESET_FENCE_KEY)?,
+                now,
+                LIMIT_RESET_FENCE_MS,
+            )
+            .is_some()
+            || reconcile_deadline(io, LIMIT_RESET_NEXT_KEY, LIMIT_RESET_POLL_MS)?.is_some()
         {
             return Ok("unconfirmed".into());
         }
-        let last = self.last_limit_resets_at.get();
-        if last > 0 && now >= last && now - last < LIMIT_RESET_POLL_MS {
-            return Ok("unconfirmed".into());
-        }
+        // Reserve admission before async Boat and Home checks so concurrent
+        // polls do not amplify provider or Home power traffic.
+        let mut slot = FlagGuard::acquire(&self.limit_resets_in_flight);
         let until = now + 3000;
         let machine = io
             .machine(until)
@@ -815,34 +818,39 @@ impl Controller {
             return Ok("asleep".into());
         }
         let now = io.ms();
-        let last = self.last_limit_resets_at.get();
         if power.idle
-            || self.limit_resets_in_flight.get()
-            || active_limit_reset_fence(State::load(io)?.limit_reset_fence_until, now).is_some()
-            || (last > 0 && now >= last && now - last < LIMIT_RESET_POLL_MS)
+            || active_deadline(
+                read_deadline(io, LIMIT_RESET_FENCE_KEY)?,
+                now,
+                LIMIT_RESET_FENCE_MS,
+            )
+            .is_some()
+            || reconcile_deadline(io, LIMIT_RESET_NEXT_KEY, LIMIT_RESET_POLL_MS)?.is_some()
         {
             return Ok("unconfirmed".into());
         }
-        self.limit_resets_in_flight.set(true);
+        // Persist the bounded five-minute cooldown at admission so restarts,
+        // clock rollbacks, or error replies cannot bypass it.
+        io.write(
+            LIMIT_RESET_NEXT_KEY,
+            &(now.saturating_add(LIMIT_RESET_POLL_MS)).to_string(),
+        )?;
+        slot.defuse();
         self.background.set(self.background.get() + 1);
         Ok("ready".into())
     }
 
-    pub fn finish_limit_resets(&self, io: &Io, completed: bool, ok: bool) -> Result<()> {
+    pub fn finish_limit_resets(&self, io: &Io, completed: bool) -> Result<()> {
         self.limit_resets_in_flight.set(false);
         self.background.set(self.background.get().saturating_sub(1));
         if completed {
-            if ok {
-                self.last_limit_resets_at.set(io.ms());
-            }
             return Ok(());
         }
-        if !paused(io)? {
-            let mut state = State::load(io)?;
-            if matches!(state.phase, Phase::Awake) {
-                state.limit_reset_fence_until = Some(io.ms() + LIMIT_RESET_FENCE_MS);
-                state.save(io)?;
-            }
+        if !paused(io)? && matches!(State::load(io)?.phase, Phase::Awake) {
+            io.write(
+                LIMIT_RESET_FENCE_KEY,
+                &(io.ms().saturating_add(LIMIT_RESET_FENCE_MS)).to_string(),
+            )?;
         }
         Ok(())
     }
@@ -898,7 +906,8 @@ impl Controller {
         }
         let initial = serde_json::to_string(&State::default()).map_err(|_| JsValue::NULL)?;
         ledger::observe(io, false)?;
-        self.last_limit_resets_at.set(0);
+        clear_deadline(io, LIMIT_RESET_NEXT_KEY)?;
+        clear_deadline(io, LIMIT_RESET_FENCE_KEY)?;
         io.commit_activation(&previous, id, &receipt, &initial)?;
         Ok(reply)
     }
@@ -1124,9 +1133,69 @@ fn can_stop(now: i64, expires: i64, alarm: i64) -> bool {
     (expires - 85_000..expires - 15_000).contains(&now) && alarm > expires + 30_000
 }
 
-fn active_limit_reset_fence(until: Option<i64>, now: i64) -> Option<i64> {
-    let until = until?.min(now.saturating_add(LIMIT_RESET_FENCE_MS));
+struct FlagGuard<'a> {
+    flag: &'a Cell<bool>,
+    active: bool,
+}
+
+impl<'a> FlagGuard<'a> {
+    fn acquire(flag: &'a Cell<bool>) -> Self {
+        flag.set(true);
+        Self { flag, active: true }
+    }
+
+    fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.flag.set(false);
+        }
+    }
+}
+
+fn active_deadline(until: Option<i64>, now: i64, max_ms: i64) -> Option<i64> {
+    let until = until?.min(now.saturating_add(max_ms));
     (until > now).then_some(until)
+}
+
+fn read_deadline(io: &Io, key: &str) -> Result<Option<i64>> {
+    match io.read(key)? {
+        None => Ok(None),
+        Some(raw) => {
+            let value = raw.parse::<i64>().map_err(|_| JsValue::NULL)?;
+            Ok((value > 0).then_some(value))
+        }
+    }
+}
+
+fn clear_deadline(io: &Io, key: &str) -> Result<()> {
+    if read_deadline(io, key)?.is_some() {
+        io.write(key, "0")?;
+    }
+    Ok(())
+}
+
+fn reconcile_deadline(io: &Io, key: &str, max_ms: i64) -> Result<Option<i64>> {
+    let Some(saved) = read_deadline(io, key)? else {
+        return Ok(None);
+    };
+    let now = io.ms();
+    match active_deadline(Some(saved), now, max_ms) {
+        Some(clamped) => {
+            if clamped != saved {
+                io.write(key, &clamped.to_string())?;
+            }
+            Ok(Some(clamped))
+        }
+        None => {
+            io.write(key, "0")?;
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1141,14 +1210,27 @@ mod tests {
     }
 
     #[test]
-    fn limit_reset_fence_expires_and_clamps_clock_rollback() {
-        assert_eq!(active_limit_reset_fence(None, 10_000), None);
-        assert_eq!(active_limit_reset_fence(Some(10_000), 10_000), None);
-        assert_eq!(active_limit_reset_fence(Some(9_999), 10_000), None);
-        assert_eq!(active_limit_reset_fence(Some(55_000), 10_000), Some(55_000));
+    fn limit_reset_deadlines_expire_and_clamp_clock_rollback() {
+        assert_eq!(active_deadline(None, 10_000, LIMIT_RESET_FENCE_MS), None);
         assert_eq!(
-            active_limit_reset_fence(Some(500_000), 10_000),
+            active_deadline(Some(10_000), 10_000, LIMIT_RESET_FENCE_MS),
+            None
+        );
+        assert_eq!(
+            active_deadline(Some(9_999), 10_000, LIMIT_RESET_FENCE_MS),
+            None
+        );
+        assert_eq!(
+            active_deadline(Some(55_000), 10_000, LIMIT_RESET_FENCE_MS),
+            Some(55_000)
+        );
+        assert_eq!(
+            active_deadline(Some(500_000), 10_000, LIMIT_RESET_FENCE_MS),
             Some(10_000 + LIMIT_RESET_FENCE_MS)
+        );
+        assert_eq!(
+            active_deadline(Some(999_999), 10_000, LIMIT_RESET_POLL_MS),
+            Some(10_000 + LIMIT_RESET_POLL_MS)
         );
     }
 }
