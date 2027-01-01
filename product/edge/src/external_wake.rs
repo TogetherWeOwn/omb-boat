@@ -125,7 +125,7 @@ impl Attempt {
                 503
             });
         }
-        if same_boat && next.at.saturating_sub(self.at) < COOLDOWN_MS {
+        if same_boat && next.at >= self.at && next.at - self.at < COOLDOWN_MS {
             return Some(if self.accepted { 200 } else { 503 });
         }
         None
@@ -221,5 +221,11 @@ mod tests {
         next.boat_id = "first".into();
         assert_eq!(success.coalesce(&next), Some(200));
         assert_eq!(failure.coalesce(&next), Some(503));
+
+        // A backward Worker clock adjustment must not trap newer signed wakes in cooldown.
+        let mut clock_back = attempt("first", 10, false);
+        clock_back.at = NOW - 5_000;
+        assert_eq!(success.coalesce(&clock_back), None);
+        assert_eq!(failure.coalesce(&clock_back), None);
     }
 }

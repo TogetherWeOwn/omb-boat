@@ -90,13 +90,24 @@ async function receiveExternalWake(req,env,io) {
   const status = verify_external_wake(config,body,timestamp,signature)
   if (status!==200) return wakeReply(status)
   if (io) {
-    const result = await io.controller.external_wake(io,timestamp)
+    let result
+    try {
+      result = await io.controller.external_wake(io,timestamp)
+    } catch {
+      boundedWarning("external_app_wake","storage")
+      return wakeReply(503)
+    }
     if (result!==200 && result!==202) return wakeReply(result)
     return Response.json({ok:true,woke:result===202},{headers:{"cache-control":"no-store"}})
   }
-  return home(env).fetch(req.url,{method:"POST",body,headers:{
-    "content-type":"application/json","x-omb-wake-timestamp":timestamp,"x-omb-wake-signature":signature,
-  }})
+  try {
+    return await home(env).fetch(req.url,{method:"POST",body,headers:{
+      "content-type":"application/json","x-omb-wake-timestamp":timestamp,"x-omb-wake-signature":signature,
+    }})
+  } catch {
+    boundedWarning("external_app_wake","controller")
+    return wakeReply(503)
+  }
 }
 
 function classify(req,env,url,io) {

@@ -489,6 +489,9 @@ test("external wake resumes a sleeping Home and coalesces concurrent and replaye
   const first=lab.send(externalWakePath,request)
   await Promise.race([started.promise,first.then(r=>assert.fail("wake returned before resume: "+r.status))])
   const concurrent=lab.send(externalWakePath,request)
+  while (await (await lab.controller("https://test-external-wake.invalid/")).json() < 2) {
+    await new Promise(resolve=>setTimeout(resolve,10))
+  }
   release.resolve()
   for (const [reply,woke] of [[await first,true],[await concurrent,false]]) {
     assert.ok(reply.ok)
@@ -583,6 +586,21 @@ test("external wake applies the billing guard and reports provider refusal once 
   assert.equal((await send()).status,503)
   assert.equal(lab.calls.filter(c=>c.path.endsWith("/resume")).length,1)
   assert.deepEqual(logs.map(JSON.parse),Array(2).fill({event:"external_app_wake",status:503}))
+})
+
+test("external wake refuses 503 when an unhealthy Home is throttled after a prior failed runtime start",async t=>{
+  const lab=await fixture(t,{metrics:true,grantSecret:externalWakeSecret})
+  await lab.idle()
+  await lab.restart()
+  lab.health={app:"openmausbot",ok:false}
+  lab.commandStatus=502
+  // A foreground visit triggers a failed /commands start, setting last_start within the throttle window.
+  assert.equal((await lab.visit("/app")).status,503)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/commands")).length,1)
+  lab.calls.length=0
+  const reply=await lab.send(externalWakePath,externalWakeRequest())
+  assert.equal(reply.status,503)
+  assert.equal(lab.calls.filter(c=>c.path.endsWith("/commands")).length,0)
 })
 
 test("a maintenance pause during the external wake capacity check prevents dispatch",async t=>{

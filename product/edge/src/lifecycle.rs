@@ -408,6 +408,10 @@ impl State {
                     Err(JsValue::NULL)
                 };
             }
+        } else if trigger == Trigger::External {
+            // Do not acknowledge an unhealthy Home when a recent start attempt
+            // throttled dispatch and readiness is still unconfirmed.
+            return Err(JsValue::NULL);
         }
         Ok(Progress::Waiting)
     }
