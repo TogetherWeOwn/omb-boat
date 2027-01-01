@@ -459,16 +459,35 @@ impl Maintenance {
         })
         .await
         .context("metadata dump failed")?;
-        let file = fs::symlink_metadata(dir.path().join("meta.json.gz"))?;
+        let uid = rustix::process::geteuid().as_raw();
+        let check_dir = |name: &str, file_name: &str, max_len: Option<u64>| -> Result<()> {
+            let sub = dir.path().join(name);
+            let sub_meta = fs::symlink_metadata(&sub)?;
+            ensure!(
+                sub_meta.is_dir()
+                    && sub_meta.uid() == uid
+                    && sub_meta.mode() & 0o7777 == 0o700
+                    && fs::read_dir(&sub)?.count() == 1,
+                "invalid metadata snapshot directory"
+            );
+            let file = fs::symlink_metadata(sub.join(file_name))?;
+            ensure!(
+                file.is_file()
+                    && file.len() > 0
+                    && max_len.is_none_or(|limit| file.len() <= limit)
+                    && file.nlink() == 1
+                    && file.uid() == uid
+                    && file.mode() & 0o7777 == 0o600,
+                "invalid metadata snapshot"
+            );
+            Ok(())
+        };
         ensure!(
-            file.is_file()
-                && file.len() > 0
-                && file.nlink() == 1
-                && file.uid() == rustix::process::geteuid().as_raw()
-                && file.mode() & 0o7777 == 0o600
-                && fs::read_dir(dir.path())?.count() == 1,
-            "invalid metadata snapshot"
+            fs::read_dir(dir.path())?.count() == 2,
+            "unexpected metadata snapshot entries"
         );
+        check_dir("dump", "meta.json.gz", None)?;
+        check_dir("marker", ".omb-cloud-home.json", Some(4096))?;
         Ok(dir)
     }
 
@@ -520,9 +539,10 @@ impl Maintenance {
         } else {
             None
         };
-        let source = snapshot
-            .as_ref()
-            .map_or(self.config.paths.data_dir.as_path(), |dir| dir.path());
+        let source = snapshot.as_ref().map_or_else(
+            || self.config.paths.data_dir.clone(),
+            |dir| dir.path().join("dump"),
+        );
         ensure!(
             !deadline.expired() && !cancel.is_cancelled(),
             "lease ended before Vault"
@@ -530,15 +550,15 @@ impl Maintenance {
         let mut vault = command(&self.config.paths.vault_bin);
         vault
             .args(["snapshot", "--source"])
-            .arg(source)
+            .arg(&source)
             .args(["--quiesced", "--vault"])
             .arg(&vault_dir)
             .arg("--key")
             .arg(&self.config.paths.vault_key_file)
             .arg("--generation")
             .arg(request.generation.to_string());
-        if snapshot.is_some() {
-            vault.arg("--juicefs-data").arg(&self.config.paths.data_dir);
+        if let Some(dir) = &snapshot {
+            vault.arg("--juicefs-data").arg(dir.path().join("marker"));
         }
         if let Some(parent) = &request.parent_sha256 {
             vault

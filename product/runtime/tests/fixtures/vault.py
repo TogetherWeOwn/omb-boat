@@ -22,11 +22,14 @@ def digest(contents):
 assert args[0] == "snapshot"
 assert "--quiesced" in args
 if (root / "data-enabled").exists():
-    assert flag("--juicefs-data") == str(root / "data")
-    source = root / "state/meta-snapshots" / Path(flag("--vault")).name
+    lease_dir = root / "state/meta-snapshots" / Path(flag("--vault")).name
+    source = lease_dir / "dump"
+    marker_dir = lease_dir / "marker"
+    assert Path(flag("--juicefs-data")) == marker_dir
     assert Path(flag("--source")) == source
     assert list(source.iterdir()) == [source / "meta.json.gz"]
     assert (source / "meta.json.gz").read_bytes() == b"synthetic dump"
+    assert list(marker_dir.iterdir()) == [marker_dir / ".omb-cloud-home.json"]
 else:
     assert "--juicefs-data" not in args
     assert flag("--source") == str(root / "data")

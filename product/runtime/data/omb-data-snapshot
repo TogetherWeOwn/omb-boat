@@ -19,20 +19,37 @@ as_user() {
             cd -P -- "$1"
             [[ $(pwd -P) == "$1" && $(stat -c "%u %a" .) == "$EUID 700" ]]
             if [[ $2 == publish ]]; then
-                stage=$(mktemp .meta.XXXXXXXX)
+                sub=$3
+                name=$4
+                mkdir -m 0700 -- "$sub"
+                [[ -d $sub && ! -L $sub && $(stat -c "%u %a" "$sub") == "$EUID 700" ]]
+                cd -P -- "$sub"
+                stage=$(mktemp .stage.XXXXXXXX)
                 trap "rm -f -- $stage" EXIT
                 cat > "$stage"
                 [[ -s $stage && $(stat -c "%U:%G %a" "$stage") == "user:user 600" ]]
-                mv -T -- "$stage" meta.json.gz
+                mv -T -- "$stage" "$name"
             fi
-        ' omb-data-snapshot "$dest" "$1"
+        ' omb-data-snapshot "$dest" "$@"
 }
 
 as_user check
+# Read the live Home marker as root because Linux FUSE does not forward
+# CAP_DAC_READ_SEARCH across the kernel/daemon boundary.
+[[ -d /srv/omb-data && ! -L /srv/omb-data ]]
+[[ -d /srv/omb-data/data && ! -L /srv/omb-data/data ]]
+marker=/srv/omb-data/data/.omb-cloud-home.json
+
 tmp=$(mktemp /var/lib/omb-data/.snapshot.XXXXXXXX.json.gz)
-trap 'rm -f -- "$tmp" "$tmp.tmp"' EXIT
+tmp_marker=$(mktemp /var/lib/omb-data/.marker.XXXXXXXX.json)
+trap 'rm -f -- "$tmp" "$tmp.tmp" "$tmp_marker"' EXIT
 trap 'exit 1' HUP INT TERM
+[[ -f $marker && ! -L $marker ]]
+dd if="$marker" of="$tmp_marker" iflag=nofollow bs=4097 count=1 status=none
+marker_size=$(stat -c '%s' -- "$tmp_marker")
+(( marker_size > 0 && marker_size <= 4096 ))
 /usr/local/bin/omb-juicefs dump sqlite3:///var/lib/omb-data/meta.db "$tmp"
 [[ -f $tmp && ! -L $tmp && -s $tmp ]]
 gzip -t -- "$tmp"
-as_user publish < "$tmp"
+as_user publish dump meta.json.gz < "$tmp"
+as_user publish marker .omb-cloud-home.json < "$tmp_marker"

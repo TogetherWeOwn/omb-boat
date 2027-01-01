@@ -18,13 +18,20 @@ if Path(__file__).name == "omb-data-snapshot":
         assert path.stat().st_mode & 0o777 == 0o700 and not path.is_symlink()
     with (root / "data-dumps").open("a") as log:
         log.write(lease + "\n")
-    output = dest / "meta.json.gz"
+    dump_dir = dest / "dump"
+    marker_dir = dest / "marker"
     control = root / "dump-mode"
     mode = control.read_text() if control.exists() else ""
     if mode == "fail":
         sys.exit(1)
     if mode == "stall":
         time.sleep(20)
+    dump_dir.mkdir(mode=0o700)
+    marker_dir.mkdir(mode=0o700)
+    output = dump_dir / "meta.json.gz"
+    marker = marker_dir / ".omb-cloud-home.json"
+    marker.write_bytes(b'{"machineId":"synthetic"}')
+    marker.chmod(0o600)
     if mode == "link":
         output.symlink_to(root / "runtime.token")
     else:

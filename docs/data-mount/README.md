@@ -163,10 +163,12 @@ Keep Home awake and resolve a persistent backlog or cache space problem.
 
 The root helper uses [JuiceFS dump](https://juicefs.com/docs/community/command_reference/#juicefs-dump)
 with default secret removal. The R2 secret is recorded as `removed`.
-It publishes only `meta.json.gz` into a private lease directory. Vault
-captures that directory with `--juicefs-data /srv/omb-data/data` and checks
-the live Home marker against its parent generation. The runtime removes
-the dump, checks the same paused process and mounts, and rechecks on
+It publishes `dump/meta.json.gz` and a root-read copy of
+`marker/.omb-cloud-home.json` into a private lease directory (since Linux
+FUSE does not forward `CAP_DAC_READ_SEARCH` to the userspace JuiceFS
+daemon). Vault captures `dump/` with `--juicefs-data <lease>/marker` and
+checks the Home marker against its parent generation. The runtime removes
+the staged directory, checks the same paused process and mounts, and rechecks on
 archive retrieval and final confirmation. Vault authenticates the dump
 and chain. It cannot run SQLite integrity checks on remote blocks.
 
