@@ -1,3 +1,4 @@
+use crate::prefs::PowerPrefs;
 use crate::transport::{Io, Reply, Result};
 use omb_home::{self as home, BrowserOwner, PowerReport, Signer, Signing};
 use serde::Deserialize;
@@ -98,7 +99,8 @@ impl Io {
     }
 
     pub async fn sleep(&self, until: i64) -> Result<Option<home::SleepDecision>> {
-        let req = self.signed(|signer, s| signer.sleep(None, s))?;
+        let idle = PowerPrefs::load(self)?.idle()?;
+        let req = self.signed(|signer, s| signer.sleep(Some(idle), s))?;
         let r = self.app(req, until).await?;
         // The runtime's proxy can refuse before Home sees the signed
         // request. Stock Home's own conflict carries a JSON busy report.
@@ -109,7 +111,12 @@ impl Io {
     }
 
     pub async fn power(&self, until: i64) -> Result<PowerReport> {
-        let req = self.signed(|signer, s| signer.power(None, s))?;
+        self.power_with(PowerPrefs::load(self)?, until).await
+    }
+
+    pub(crate) async fn power_with(&self, prefs: PowerPrefs, until: i64) -> Result<PowerReport> {
+        let idle = prefs.idle()?;
+        let req = self.signed(|signer, s| signer.power(Some(idle), s))?;
         let r = self.app(req, until).await?;
         let report = valid(home::parse_power(r.status, &r.body))?;
         if report.at.abs_diff(self.ms() as u64) > 30_000 || self.ms() >= until {

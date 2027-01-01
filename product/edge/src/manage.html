@@ -15,6 +15,13 @@
 <p id="health">Waiting for Home status…</p>
 <dl id="live"></dl><progress id="disk" aria-label="Disk space used" hidden></progress></section>
 <section class="card"><h2>Storage</h2><dl id="storage"></dl></section>
+<section class="card"><h2>Power settings</h2>
+<div class="actions"><label for="idle">Idle sleep</label>
+<select id="idle" disabled><option value="5">5m</option><option value="10" selected>10m</option><option value="30">30m</option></select>
+<button id="stay" class="secondary" disabled>Stay awake 2h</button></div>
+<small id="hold"></small></section>
+<section class="card"><h2>Awake Time &amp; Sleep Efficiency</h2>
+<dl id="usage"></dl><small id="tracked"></small></section>
 <section class="card"><h2>Wake &amp; sleep activity</h2><dl id="activity"></dl></section>
 <section class="card"><h2>Connected devices &amp; grants</h2><dl id="devices"></dl>
 <small>Active grants can include devices that are offline.</small></section>

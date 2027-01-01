@@ -40,11 +40,20 @@ Home asleep. Bookmark this page to check on Home without starting it.
   first visit the controller shows the configured machine as asleep.
 - **Live health** requires an awake, bound Home outside a drain or pause.
   A read-only Boat check confirms it is still running. Signed power,
-  health and isolation requests share a four-second deadline with that
-  check. For the pinned Home, the Worker falls back from
-  `/api/cloud/isolation` to `/api/cloud/box` on HTTP 404 or 405.
+  health and sandbox requests share a four-second deadline with that
+  check. The Worker reads the signed `GET /api/cloud/box` report directly
+  on stock OpenMausBot 0.1.227.
   Unavailable readings leave the controller data visible. Busy work is
   shown as a count so private task descriptions stay in Home.
+- **Idle sleep** sets the idle threshold to 5, 10 (default) or 30 minutes.
+  **Stay awake 2h** suspends idle sleep for two hours. **Allow sleep**
+  clears that override immediately. Neither action wakes a stopped Home.
+  Keeping Home awake uses Boat time. Maintenance pauses and the existing
+  billing and capacity checks still apply.
+- **Awake Time & Sleep Efficiency** shows hours awake over the last 24
+  hours, 7 days and 30 days. Sleep efficiency is the percentage of tracked
+  time outside the awake phase over the last 30 days. A dash means no
+  elapsed time has been tracked yet.
 - **Connected devices & grants** counts unexpired browser sessions,
   phone and desktop grants and bot links. Invitations are excluded.
   Earlier device records have no type and appear under **Older devices**
@@ -67,6 +76,30 @@ returning only count and bytes. A partial result has `truncated: true`.
 An unbound or unavailable bucket returns `available: false`. No R2
 binding is required by the checked-in Worker configuration.
 
+### Power settings and usage
+
+Send a same-origin owner-cookie `POST /_omb/manage/settings` with
+`Content-Type: application/json` on either host. For example,
+`{"idleMinutes":5,"stayAwakeMinutes":120}` sets both preferences.
+Supply one or both fields. Omitted fields keep their values. Only
+`5`, `10` and `30` are accepted for `idleMinutes`, and only `120` (start or
+renew) or `0` (clear) for `stayAwakeMinutes`. Success returns 204.
+Invalid JSON or settings return 400, and a pause or stop in progress
+returns 409. Refresh before retrying. The controller stores `powerPrefs/v1`
+in Durable Object KV. Dashboard data includes `powerPrefs.idleMinutes`
+and `powerPrefs.stayAwakeUntil` (Unix milliseconds or `null`).
+
+The controller records the first confirmed awake observation and closes
+the interval on stop, archival, pause or replacement. The `ledger/v1`
+history spans replacements and retains up to 512 intervals for 30 days.
+If the cap removes intervals within 30 days, tracking starts after the last evicted
+interval. The dashboard's `usage` object contains numeric `awakeMs24h`,
+`awakeMs7d`, `awakeMs30d`, `trackedMs30d`, `sleepPercent30d` and
+`intervals` (a count). The totals include the open interval and clip
+each interval to the reporting window. These are controller observations.
+Startup, maintenance and delayed detection of provider stops can make the
+totals differ from Boat billing.
+
 ### Return to a saved page
 
 Open an app link directly in the browser or use `/_omb/login` with a
@@ -74,8 +107,14 @@ URL-encoded `next` parameter, such as `/_omb/login?next=%2F_omb%2Fmanage`.
 Submit the key only in the form. The Worker validates the return path on
 both GET and POST. It must start with one slash and stay on this host.
 Unsafe, ambiguous, credential-bearing and login destinations fall back
-to `/`. During startup the waiting page refreshes the same URL every
-three seconds. **Try now** retries the same path and query immediately.
+to `/`. During startup the waiting page polls `GET /_omb/ready` once a
+second and returns to the saved destination as soon as `ready` is true.
+This uncached endpoint requires the host's owner cookie on either origin
+and returns 403 without it. It reports only `ready` and `phase`. A poll
+can finish a pending wake and start the runtime on a running Boat. It
+never records a visit, requests a Boat resume or negotiates sleep.
+The five-second HTTP refresh also retries the document if JavaScript
+is disabled or startup takes longer. **Try now** retries immediately.
 
 ## Pair an Android phone
 
@@ -495,7 +534,7 @@ allows only the fixed supervisor start command. After acceptance or an
 ambiguous response the object waits five minutes before another command.
 A definite rejection allows retry after a minute. Independent probes
 continue while Docker starts. Only health and signed power confirm
-readiness. An HTML visit refreshes every three seconds while starting.
+readiness. An HTML visit receives the waiting page described above.
 Other requests receive 503 and Retry-After. Visits share a seven-minute
 readiness window across restarts, with up to 15 seconds per check.
 A timeout shows a retry link. A confirmed ready result can
@@ -557,6 +596,12 @@ cookie also checks the stock session. Top-level browser navigations to
 deep-linked app documents use the same check. For a new session the Worker
 redeems a signed pairing window and confirms the owner, scopes and
 session ID before sending the stock cookie to the browser.
+
+The signed `GET /api/cloud/power?idleMinutes=N` and the JSON body
+`{"idleMinutes":N}` of `POST /api/cloud/power/sleep` use the selected
+threshold. While the stay-awake override is active, alarms continue
+normal TTL checks and skip sleep negotiation. The first check at or
+after expiry can request sleep again.
 
 On an idle power report, an alarm requests native consent. A refusal,
 a malformed reply or a clock difference greater than 30 seconds keeps

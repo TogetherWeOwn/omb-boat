@@ -2,6 +2,8 @@ use crate::{
     backup::pin,
     boat::{Machine, TTL_SECONDS},
     external_wake::Attempt,
+    ledger,
+    prefs::PowerPrefs,
     transport::{Io, Result},
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,7 @@ const BACKGROUND_DRAIN_MS: i64 = 23_000;
 #[derive(Clone, Copy, PartialEq)]
 enum Trigger {
     Scheduled,
+    Poll,
     Visit,
     External,
 }
@@ -169,6 +172,7 @@ impl State {
             io.arm((io.ms() + 60_000) as f64).await?;
             return thaw;
         }
+        ledger::observe(io, false)?;
         self.phase = Phase::Stopping {
             visits,
             wake_at,
@@ -208,6 +212,11 @@ impl State {
         let visits = counter(io, "visits")?;
         let expiry = match io.machine(until).await? {
             Machine::Off { stopped_at } => {
+                ledger::observe(io, false)?;
+                // A poll can finish a wake, never request another provider start.
+                if trigger == Trigger::Poll {
+                    return Ok(Progress::Waiting);
+                }
                 if trigger != Trigger::External {
                     if let Some((before, wake_at)) = self.sleep_plan() {
                         if before == visits && wake_at.is_none_or(|t| t > io.ms()) {
@@ -296,8 +305,15 @@ impl State {
                     _ => Ok(Progress::Waiting),
                 };
             }
-            Machine::Stopping if trigger == Trigger::External => return Err(JsValue::NULL),
-            Machine::Starting | Machine::Stopping => return Ok(Progress::Waiting),
+            Machine::Stopping => {
+                ledger::observe(io, false)?;
+                return if trigger == Trigger::External {
+                    Err(JsValue::NULL)
+                } else {
+                    Ok(Progress::Waiting)
+                };
+            }
+            Machine::Starting => return Ok(Progress::Waiting),
             Machine::Ready { expires } => {
                 self.confirm_quick_resume(io, expires)?;
                 expires
@@ -332,7 +348,12 @@ impl State {
             }
         }
         if self.release(io).await.is_ok() && io.healthy(until).await {
-            let power = io.power(until).await?;
+            let prefs = PowerPrefs::reconcile(io)?;
+            let power = io.power_with(prefs, until).await?;
+            if paused(io)? || (trigger == Trigger::Poll && power.sleeping) {
+                return Ok(Progress::Waiting);
+            }
+            ledger::observe(io, true)?;
             let active = matches!(self.phase, Phase::Awake);
             self.phase = Phase::Awake;
             self.waiting_since = None;
@@ -347,6 +368,8 @@ impl State {
                 && visits == counter(io, "visits")?
                 && !paused(io)?
                 && io.ms() < until
+                && prefs.allows_sleep()
+                && prefs == PowerPrefs::load(io)?
                 && io.archive_budget(1)?.is_some()
             {
                 controller.draining.set(true);
@@ -380,7 +403,7 @@ impl State {
             self.start_pending = true;
             self.save(io)?;
             io.sync().await?;
-            if trigger == Trigger::External && paused(io)? {
+            if paused(io)? {
                 self.start_pending = false;
                 self.last_start = None;
                 self.save(io)?;
@@ -430,11 +453,18 @@ async fn reconcile(io: &Io, trigger: Trigger, controller: &Controller) -> Result
     }
     let since = *state.waiting_since.get_or_insert(now);
     let expired = !(since..since + COLD_WAKE_MS).contains(&now);
+    if expired && trigger == Trigger::Poll {
+        return Ok(Progress::Waiting);
+    }
     if expired && trigger != Trigger::Scheduled {
         state.waiting_since = Some(now);
     }
-    state.save(io)?;
-    io.arm((now + 60_000) as f64).await?;
+    // A waiting page already has a durable wake and a retry alarm. Leave that
+    // alarm in place while polling so the scheduled retry can still run.
+    if trigger != Trigger::Poll {
+        state.save(io)?;
+        io.arm((now + 60_000) as f64).await?;
+    }
     if expired && trigger == Trigger::Visit {
         return Err(JsValue::NULL);
     }
@@ -456,7 +486,12 @@ async fn reconcile(io: &Io, trigger: Trigger, controller: &Controller) -> Result
     if io.ms() >= until || io.ms() < now {
         return Err(JsValue::NULL);
     }
-    if !ready && !expired {
+    if trigger == Trigger::Poll && ready {
+        io.arm((io.ms() + 60_000) as f64).await?;
+    } else if !ready
+        && !expired
+        && (trigger != Trigger::Poll || io.alarm_time().await?.as_f64().is_none())
+    {
         io.arm((io.ms() + 5_000) as f64).await?;
     }
     Ok(progress)
@@ -627,17 +662,17 @@ impl Controller {
         Ok(true)
     }
 
-    pub async fn begin_background(&self, io: Io, path: &str, quiet_read: bool) -> Result<bool> {
+    pub async fn begin_background(&self, io: &Io, path: &str, quiet_read: bool) -> Result<bool> {
         if path.ends_with("/lease") || path.ends_with("/result") {
             let until = io.ms() + 2000;
             while self.draining.get()
-                && self.background_available(&io, quiet_read)?
+                && self.background_available(io, quiet_read)?
                 && io.ms() < until
             {
                 io.delay(50).await;
             }
         }
-        if self.draining.get() || !self.background_available(&io, quiet_read)? {
+        if self.draining.get() || !self.background_available(io, quiet_read)? {
             return Ok(false);
         }
         // A persisted Awake can outlive a provider stop. This read-only
@@ -649,14 +684,14 @@ impl Controller {
             .map_err(|_| JsValue::from_str("provider"))?;
         if !matches!(machine, Machine::Ready { expires } if expires > io.ms())
             || self.draining.get()
-            || !self.background_available(&io, quiet_read)?
+            || !self.background_available(io, quiet_read)?
             || io
                 .power(until)
                 .await
                 .map_err(|_| JsValue::from_str("power"))?
                 .sleeping
             || self.draining.get()
-            || !self.background_available(&io, quiet_read)?
+            || !self.background_available(io, quiet_read)?
         {
             return Ok(false);
         }
@@ -669,7 +704,7 @@ impl Controller {
     }
 
     pub async fn begin_link_sync(&self, io: Io, path: &str) -> Result<bool> {
-        let ready = self.begin_background(io, path, true).await?;
+        let ready = self.begin_background(&io, path, true).await?;
         if ready {
             // Like stock Home, the edge never waits out standing exchanges.
             self.end_background();
@@ -684,6 +719,7 @@ impl Controller {
     pub fn pause(&self, io: &Io) -> Result<Option<String>> {
         self.ready_until.set(0);
         io.abort_link_sync();
+        ledger::observe(io, false)?;
         if self.busy.get() || self.background.get() != 0 {
             io.write("paused", "draining")?;
             return Ok(None);
@@ -730,6 +766,7 @@ impl Controller {
             return Err(JsValue::NULL);
         }
         let initial = serde_json::to_string(&State::default()).map_err(|_| JsValue::NULL)?;
+        ledger::observe(io, false)?;
         io.commit_activation(&previous, id, &receipt, &initial)?;
         Ok(reply)
     }
@@ -749,6 +786,51 @@ impl Controller {
         })
     }
 
+    pub async fn readiness(&self, io: Io) -> Result<String> {
+        let state = State::load(&io)?;
+        let phase = self.owner_phase(&io, &state)?;
+        let mut ready = false;
+        if !self.busy.get()
+            && !paused(&io)?
+            && io.read("machine")?.as_deref() == Some(&io.setting("BOAT_MACHINE_ID"))
+        {
+            if phase == "starting" && state.waiting_since.is_some() {
+                ready = matches!(self.run_cycle(&io, Trigger::Poll).await?, Progress::Ready);
+                if ready && !paused(&io)? {
+                    self.ready_until.set(io.ms() + 10_000);
+                }
+            } else if phase == "awake" {
+                // A stale tab must not postpone the idle alarm or extend Boat.
+                ready = (1..=10_000).contains(&(self.ready_until.get() - io.ms()));
+                if !ready && self.begin_background(&io, "/_omb/ready", true).await? {
+                    ready = io.healthy(io.ms() + 3000).await;
+                    self.end_background();
+                }
+            }
+        }
+        let phase = self.owner_phase(&io, &State::load(&io)?)?;
+        Ok(json!({"ready":ready && phase == "awake", "phase":phase}).to_string())
+    }
+
+    pub fn settings(&self, io: &Io, body: &str) -> Result<u16> {
+        // Once the drain starts, the power decision and its consent must use
+        // the same policy through freeze, backup and stop.
+        if paused(io)?
+            || self.draining.get()
+            || matches!(State::load(io)?.phase, Phase::Stopping { .. })
+            || io
+                .read("machine")?
+                .is_some_and(|id| id != io.setting("BOAT_MACHINE_ID"))
+        {
+            return Ok(409);
+        }
+        let Some(prefs) = PowerPrefs::load(io)?.update(body, io.ms()) else {
+            return Ok(400);
+        };
+        prefs.save(io)?;
+        Ok(204)
+    }
+
     pub fn dashboard(&self, io: &Io) -> Result<String> {
         self.report(io, true)
     }
@@ -764,6 +846,24 @@ impl Controller {
 }
 
 impl Controller {
+    fn owner_phase(&self, io: &Io, state: &State) -> Result<&'static str> {
+        Ok(if paused(io)? {
+            "paused"
+        } else if io.read("machine")?.is_none() {
+            "asleep"
+        } else {
+            match state.phase {
+                Phase::Asleep { .. } => "asleep",
+                Phase::Stopping { .. } => "stopping",
+                Phase::Resuming { .. } => "starting",
+                // A completed stop retains its lease until the next thaw.
+                Phase::Awake if self.draining.get() || state.lease.is_some() => "stopping",
+                Phase::Awake if state.start_pending || state.waiting_since.is_some() => "starting",
+                Phase::Awake => "awake",
+            }
+        })
+    }
+
     // The owner projection ends before any operator-only recovery data.
     fn report(&self, io: &Io, owner: bool) -> Result<String> {
         let configured = io.setting("BOAT_MACHINE_ID");
@@ -793,23 +893,9 @@ impl Controller {
             status["lastExternalWake"] = json!(external_wake);
         }
         if owner {
-            let phase = if paused {
-                "paused"
-            } else if io.read("machine")?.is_none() {
-                "asleep"
-            } else {
-                match state.phase {
-                    Phase::Asleep { .. } => "asleep",
-                    Phase::Stopping { .. } => "stopping",
-                    Phase::Resuming { .. } => "starting",
-                    // A completed stop retains its lease until the next thaw.
-                    Phase::Awake if self.draining.get() || state.lease.is_some() => "stopping",
-                    Phase::Awake if state.start_pending || state.waiting_since.is_some() => {
-                        "starting"
-                    }
-                    Phase::Awake => "awake",
-                }
-            };
+            let phase = self.owner_phase(io, &state)?;
+            status["powerPrefs"] = json!(PowerPrefs::load(io)?);
+            status["usage"] = ledger::usage(io)?;
             status["phase"] = json!(phase);
             status["archiveBytes"] = json!(head.map(|p| p.bytes));
             status["storageBytes"] = json!(io.storage_bytes());

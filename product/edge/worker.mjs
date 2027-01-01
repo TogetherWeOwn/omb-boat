@@ -71,7 +71,7 @@ const powerUnavailable = (state="asleep",extra) => Response.json({error:state,..
   "cache-control":"no-store", "x-omb-cloud-power":state,
 }})
 const waiting = req => waiting_page(req.method, req.headers.has("upgrade"), req.headers.get("accept") || "")
-  ? ownerPage(503,waking_page(retryPath(req)),{refresh:"3","retry-after":"3"})
+  ? ownerPage(503,waking_page(retryPath(req)),{refresh:"5","retry-after":"5"})
   : unavailable()
 
 async function bounded(body, max) {
@@ -755,6 +755,11 @@ async function filesUsage(bucket, timeoutMs = 3000) {
   } catch { return fetched ? {available:true,objectCount,totalBytes,truncated:true} : {available:false} }
 }
 
+const ownerHeaders = {
+  "cache-control":"private, no-store", "x-content-type-options":"nosniff",
+  "x-robots-tag":"noindex, nofollow",
+}
+
 async function dashboard(io) {
   const snapshot=()=>JSON.parse(io.controller.dashboard(io))
   const initial=snapshot()
@@ -770,10 +775,7 @@ async function dashboard(io) {
   // A pause, drain or replacement may have overtaken the reads.
   const home=data.phase==="awake" && initial.boatMachineId===data.boatMachineId
     ? report : {status:"asleep"}
-  return Response.json({...data,wakeAt,home,r2},{headers:{
-    "cache-control":"private, no-store", "x-content-type-options":"nosniff",
-    "x-robots-tag":"noindex, nofollow",
-  }})
+  return Response.json({...data,wakeAt,home,r2},{headers:ownerHeaders})
 }
 
 async function manualWake(io) {
@@ -796,6 +798,16 @@ async function visit(io, req) {
       return powerUnavailable("unconfirmed")
     }
     return response
+  }
+  if (route===Route.Ready) {
+    return Response.json(JSON.parse(await io.controller.readiness(io)),{headers:ownerHeaders})
+  }
+  if (route===Route.ManageSettings) {
+    let body
+    try { body=utf8(await bounded(req.body,256)) }
+    catch { return new Response(null,{status:400,headers:ownerHeaders}) }
+    if (classify(req,io.env,url,io)!==Route.ManageSettings) return denied()
+    return new Response(null,{status:io.controller.settings(io,body),headers:ownerHeaders})
   }
   if (route===Route.ManageData) return dashboard(io)
   if (route===Route.ManageWake) return manualWake(io)

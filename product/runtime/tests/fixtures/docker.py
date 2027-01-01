@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic Docker state for loopback runtime tests."""
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -31,7 +32,9 @@ state = json.loads(state_file.read_text()) if state_file.exists() else None
 
 
 def save():
-    state_file.write_text(json.dumps(state))
+    tmp = state_file.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, state_file)
 
 
 def flag(name):
@@ -128,19 +131,18 @@ elif action == "stop":
     assert args == ["--time", "60", container_id]
     assert not state["state"]["Paused"]
     state["state"].update(Running=False, Pid=0)
-    record("docker-actions", action)
     save()
+    record("docker-actions", action)
 elif action == "rm":
     assert args == [container_id]
     assert not state["state"]["Running"]
-    record("docker-actions", action)
     state_file.unlink()
+    record("docker-actions", action)
 elif action == "inspect":
     assert args[-1] == container_id
     print(json.dumps(state))
 elif action in ("start", "pause", "unpause"):
     assert args == [container_id]
-    record("docker-actions", action)
     current = state["state"]
     if action == "start":
         assert not current["Running"]
@@ -157,6 +159,7 @@ elif action in ("start", "pause", "unpause"):
         assert current["Paused"]
         current["Paused"] = False
     save()
+    record("docker-actions", action)
     if cold and action == "start":
         sys.exit(1)
 else:
