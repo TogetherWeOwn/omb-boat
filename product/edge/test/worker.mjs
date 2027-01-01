@@ -4973,7 +4973,7 @@ test("owner readiness and settings require canonical routes and host-bound owner
       assert.equal((await lab.controller(site+path,opts)).status,403)
       assert.equal((await visit(path,opts,other)).status,403)
       assert.equal((await visit(path+"?x",opts)).status,403)
-      assert.equal((await visit(path.replace("_","%5F"),opts)).status,403)
+      assert.equal((await visit(path.replaceAll("_","%5F"),opts)).status,403)
       for (const extra of [{origin:other},{"sec-fetch-site":"cross-site"},{cookie:desktopCookie},
         {authorization:"Bearer "+bindings.EXPORT_KEY},{"content-encoding":"gzip"}]) {
         assert.equal((await visit(path,{...opts,headers:{...opts.headers,...extra}})).status,403)
