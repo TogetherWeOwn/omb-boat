@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,7 +122,7 @@ pub struct Download {
 #[derive(Deserialize, Serialize)]
 pub struct Journal {
     request: Prepare,
-    artifact: Option<Artifact>,
+    artifact: Option<Box<Artifact>>,
 }
 
 impl Journal {
@@ -206,6 +206,29 @@ struct Held {
     stage: Stage,
 }
 
+fn cleanup_snapshots(state: &Path) -> Result<()> {
+    let parent = state.join("meta-snapshots");
+    match private_dir(&parent) {
+        Ok(()) => (),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::symlink_metadata(&parent)?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.mode() & 0o7777 == 0o700
+            && metadata.uid() == rustix::process::geteuid().as_raw(),
+        "unsafe metadata snapshot directory"
+    );
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(valid_lease) && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 pub struct Maintenance {
     config: Arc<Config>,
     container: Container,
@@ -228,7 +251,6 @@ impl Maintenance {
                 Ok(()) => (),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     let metadata = fs::symlink_metadata(&path)?;
-                    use std::os::unix::fs::MetadataExt;
                     ensure!(
                         metadata.is_dir()
                             && metadata.mode() & 0o077 == 0
@@ -238,6 +260,9 @@ impl Maintenance {
                 }
                 Err(error) => return Err(error).context("could not initialize runtime state"),
             }
+        }
+        if config.paths.data_mount {
+            cleanup_snapshots(&config.paths.state_dir)?;
         }
         let gate = Arc::new(RwLock::new(()));
         let held = if let Some(journal) = recovery {
@@ -283,8 +308,18 @@ impl Maintenance {
         self.recover.notify_one();
     }
 
+    fn check_host_mounts(&self) -> Result<(), Refusal> {
+        self.container.check_host_mounts().map_err(|_| {
+            if self.config.paths.data_mount {
+                self.recovery_pending.store(true, Ordering::Release);
+                self.recover.notify_one();
+            }
+            UNAVAILABLE
+        })
+    }
+
     pub fn admit(&self) -> Result<OwnedRwLockReadGuard<()>, Refusal> {
-        self.container.current_files().map_err(|_| UNAVAILABLE)?;
+        self.check_host_mounts()?;
         let guard = self
             .gate
             .clone()
@@ -297,7 +332,7 @@ impl Maintenance {
     }
 
     pub fn negotiate(&self) -> Result<OwnedRwLockWriteGuard<()>, Refusal> {
-        self.container.current_files().map_err(|_| UNAVAILABLE)?;
+        self.check_host_mounts()?;
         let guard = self.gate.clone().try_write_owned().map_err(|_| CONFLICT)?;
         if self.recovery_pending.load(Ordering::Acquire) {
             return Err(CONFLICT);
@@ -380,7 +415,7 @@ impl Maintenance {
             && let Stage::Leased(lease) = &mut current.stage
         {
             let receipt = artifact.receipt.clone();
-            lease.journal.artifact = Some(artifact);
+            lease.journal.artifact = Some(Box::new(artifact));
             if lease.journal.save(&self.config.paths.state_dir).is_ok()
                 && !expires.expired()
                 && !cancel.is_cancelled()
@@ -391,6 +426,50 @@ impl Maintenance {
         eprintln!("backup prepare failed or expired");
         let _ = self.release(&mut held, true).await;
         Err(UNAVAILABLE)
+    }
+
+    async fn snapshot_metadata(
+        &self,
+        lease: &str,
+        deadline: Deadline,
+        cancel: &CancellationToken,
+    ) -> Result<tempfile::TempDir> {
+        let dir = tempfile::Builder::new()
+            .prefix(lease)
+            .rand_bytes(0)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(self.config.paths.state_dir.join("meta-snapshots"))?;
+        #[cfg(not(test))]
+        let mut dump = {
+            let mut sudo = command("/usr/bin/sudo");
+            sudo.args(["-n", "/usr/local/libexec/omb-data-snapshot", lease]);
+            sudo
+        };
+        #[cfg(test)]
+        let mut dump = {
+            let mut fixture = self.container.snapshot_fixture();
+            fixture.arg(lease).arg(dir.path());
+            fixture
+        };
+        capture(&mut dump, async {
+            tokio::select! {
+                () = deadline.wait() => (),
+                () = cancel.cancelled() => (),
+            }
+        })
+        .await
+        .context("metadata dump failed")?;
+        let file = fs::symlink_metadata(dir.path().join("meta.json.gz"))?;
+        ensure!(
+            file.is_file()
+                && file.len() > 0
+                && file.nlink() == 1
+                && file.uid() == rustix::process::geteuid().as_raw()
+                && file.mode() & 0o7777 == 0o600
+                && fs::read_dir(dir.path())?.count() == 1,
+            "invalid metadata snapshot"
+        );
+        Ok(dir)
     }
 
     async fn capture(
@@ -428,16 +507,39 @@ impl Maintenance {
             "lease ended during pause"
         );
 
+        let snapshot = if self.config.paths.data_mount {
+            tokio::select! {
+                biased;
+                () = deadline.wait() => bail!("lease expired during data flush"),
+                result = self.container.wait_data_clean(deadline.monotonic, cancel) => result?,
+            }
+            Some(
+                self.snapshot_metadata(&request.lease, deadline, cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let source = snapshot
+            .as_ref()
+            .map_or(self.config.paths.data_dir.as_path(), |dir| dir.path());
+        ensure!(
+            !deadline.expired() && !cancel.is_cancelled(),
+            "lease ended before Vault"
+        );
         let mut vault = command(&self.config.paths.vault_bin);
         vault
             .args(["snapshot", "--source"])
-            .arg(&self.config.paths.data_dir)
+            .arg(source)
             .args(["--quiesced", "--vault"])
             .arg(&vault_dir)
             .arg("--key")
             .arg(&self.config.paths.vault_key_file)
             .arg("--generation")
             .arg(request.generation.to_string());
+        if snapshot.is_some() {
+            vault.arg("--juicefs-data").arg(&self.config.paths.data_dir);
+        }
         if let Some(parent) = &request.parent_sha256 {
             vault
                 .arg("--parent-sha256")
@@ -454,6 +556,9 @@ impl Maintenance {
         let output = capture(&mut vault, until)
             .await
             .context("Vault snapshot failed")?;
+        if let Some(dir) = snapshot {
+            dir.close()?;
+        }
         let stamp_after = self.container.paused().await?;
         ensure!(
             stamp == stamp_after && !deadline.expired(),
@@ -628,6 +733,9 @@ impl Maintenance {
                         continue;
                     }
                     Err(error) => {
+                        if self.config.paths.data_mount {
+                            self.recovery_pending.store(true, Ordering::Release);
+                        }
                         if !recovery_failed {
                             eprintln!("Home container check pending: {error:#}; retrying");
                             recovery_failed = true;
@@ -653,7 +761,7 @@ impl Maintenance {
                     Ok(()) => {
                         self.recovery_pending.store(false, Ordering::Release);
                         recovery_failed = false;
-                        eprintln!("managed Home container restarted after unexpected exit");
+                        eprintln!("managed Home recovery verified");
                         true
                     }
                     Err(error) => {
@@ -678,7 +786,7 @@ impl Maintenance {
         }) = held
         {
             lease.cancel.cancel();
-            if self.config.paths.files_mount || self.config.paths.sandbox {
+            if self.config.paths.managed_restart() {
                 lease
                     .journal
                     .retain_matching_artifact(&self.config.paths.state_dir, None)
@@ -694,6 +802,9 @@ impl Maintenance {
                 }
                 return Err(UNAVAILABLE);
             }
+        }
+        if self.config.paths.data_mount {
+            cleanup_snapshots(&self.config.paths.state_dir).map_err(|_| UNAVAILABLE)?;
         }
         *held = None;
         self.active.send_replace(None);

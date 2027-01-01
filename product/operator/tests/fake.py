@@ -129,6 +129,11 @@ def sudo_exec(machine, params, state):
         log("files:checked")
         if state.get("failNewFiles") and state.get("newImage"):
             die()
+    elif command == "/usr/local/libexec/omb-data-check":
+        assert not args
+        log("data:checked")
+        if state.get("failNewData") and state.get("newImage"):
+            die()
     elif command == "/usr/sbin/visudo":
         assert args == ["-cf", "/etc/mausbot/.omb-sandbox-stage/omb-sandbox-sudoers"]
         rule = remote(args[1]).read_text()
@@ -255,7 +260,8 @@ def run_exec(machine, timeout, command, params, state):
         config = json.loads(path.read_text())
         if params == ["image-info"]:
             reply({"image":config.get("image", OLD_IMAGE), "sandbox":config.get("sandbox",False),
-                   "filesMount":config.get("filesMount",False)})
+                   "filesMount":config.get("filesMount",False),
+                   **({"dataMount":config["dataMount"]} if "dataMount" in config else {})})
             return
         if params[0] in ("switch-image","rollback-image"):
             assert params[1:] == [OLD_IMAGE,NEW_IMAGE]

@@ -1,0 +1,2 @@
+user ALL=(root) NOPASSWD: /usr/local/libexec/omb-data-check "", /usr/local/libexec/omb-data-check ^(--sync )?[1-9][0-9]*$, /usr/local/libexec/omb-data-check --sync
+user ALL=(root) NOPASSWD: /usr/local/libexec/omb-data-snapshot ^[A-Za-z0-9_-]+$

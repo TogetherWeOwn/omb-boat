@@ -9,8 +9,8 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use omb_runtime::{CACHE, FILES, FilesMount, FilesStatus, Mount};
-use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, StatxFlags};
+use omb_runtime::{CACHE, FILES, FilesMount, FilesStatus, open_mount};
+use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
 use serde::Deserialize;
 
 const SOCKET: &str = "/run/omb-files/rc.sock";
@@ -67,23 +67,6 @@ fn run() -> Result<FilesStatus> {
         mounts.verify_bind(&String::from_utf8_lossy(&bytes))?;
     }
     Ok(FilesStatus { mounts, clean })
-}
-
-fn open_mount(path: &str, mount: Mount) -> Result<File> {
-    let file = File::from(fs::openat2(
-        fs::CWD,
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )?);
-    let status = fs::statx(&file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
-    ensure!(
-        status.stx_mnt_id == mount.id
-            && (status.stx_dev_major, status.stx_dev_minor) == mount.device,
-        "mount changed"
-    );
-    Ok(file)
 }
 
 fn socket_id() -> Result<(u64, u64)> {

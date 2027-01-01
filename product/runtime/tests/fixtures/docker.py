@@ -81,7 +81,7 @@ elif action == "create":
     files = (root / "files-enabled").exists()
     sandbox = (root / "sandbox-enabled").exists()
     assert args.count("--mount") == (2 if files else 1)
-    assert flag("--restart") == ("no" if files or sandbox else "unless-stopped")
+    assert flag("--restart") == ("no" if files or sandbox or (root / "data-enabled").exists() else "unless-stopped")
     if files:
         assert args[args.index("--mount", args.index("--mount") + 1) + 1] == (
             "type=bind,source=/srv/omb-files,target=/mnt/omb-files"

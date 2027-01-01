@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+exec >/dev/null 2>&1
+export PATH=/usr/bin:/bin LC_ALL=C
+umask 077
+[[ $EUID == 0 && $# == 1 && $1 =~ ^[A-Za-z0-9_-]{16,128}$ ]]
+dest=/home/user/omb/runtime-state/meta-snapshots/$1
+cd /var/lib/omb-data
+
+# Never write as root through a path controlled by the supervisor. Pin the
+# destination as the working directory and rename on its own filesystem.
+as_user() {
+    # Expansion belongs to the unprivileged shell.
+    # shellcheck disable=SC2016
+    setpriv --reuid=user --regid=user --clear-groups --no-new-privs \
+        /bin/bash -euc '
+            umask 077
+            [[ -d $1 && ! -L $1 ]]
+            cd -P -- "$1"
+            [[ $(pwd -P) == "$1" && $(stat -c "%u %a" .) == "$EUID 700" ]]
+            if [[ $2 == publish ]]; then
+                stage=$(mktemp .meta.XXXXXXXX)
+                trap "rm -f -- $stage" EXIT
+                cat > "$stage"
+                [[ -s $stage && $(stat -c "%U:%G %a" "$stage") == "user:user 600" ]]
+                mv -T -- "$stage" meta.json.gz
+            fi
+        ' omb-data-snapshot "$dest" "$1"
+}
+
+as_user check
+tmp=$(mktemp /var/lib/omb-data/.snapshot.XXXXXXXX.json.gz)
+trap 'rm -f -- "$tmp" "$tmp.tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+/usr/local/bin/omb-juicefs dump sqlite3:///var/lib/omb-data/meta.db "$tmp"
+[[ -f $tmp && ! -L $tmp && -s $tmp ]]
+gzip -t -- "$tmp"
+as_user publish < "$tmp"

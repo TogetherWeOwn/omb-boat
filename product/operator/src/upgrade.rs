@@ -38,6 +38,8 @@ struct Image {
     image: String,
     sandbox: bool,
     files_mount: bool,
+    #[serde(default)]
+    data_mount: bool,
 }
 
 pub fn run(dir: PathBuf, boat: Option<PathBuf>, image: &str, vault: &Path, confirm: bool) -> Value {
@@ -262,6 +264,10 @@ impl Operator {
         if expected.files_mount {
             self.boat
                 .exec(id, &["sudo", "-n", "/usr/local/libexec/omb-files-check"])?;
+        }
+        if expected.data_mount {
+            self.boat
+                .exec(id, &["sudo", "-n", "/usr/local/libexec/omb-data-check"])?;
         }
         ensure!(
             health_check::inspect(self, false, Some(pin))

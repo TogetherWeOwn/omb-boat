@@ -1,0 +1,25 @@
+[Unit]
+Description=OpenMausBot Home data on JuiceFS and private R2
+Wants=network-online.target
+After=network-online.target var-cache-ombdata.mount
+Requires=var-cache-ombdata.mount
+Before=docker.service
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+ExecStartPre=/usr/bin/mountpoint -q /var/cache/ombdata
+ExecStartPre=/usr/bin/test -x /usr/local/bin/omb-juicefs
+# Community Edition v1.4.2 exposes allow_other through the FUSE option list.
+ExecStart=/bin/sh -ec 'if /usr/local/bin/omb-juicefs mount --help | /usr/bin/grep -q -- "--allow-other"; then set -- --allow-other; else set -- -o allow_other; fi; exec /usr/local/bin/omb-juicefs mount "$$@" --writeback --cache-dir /var/cache/ombdata --cache-size 12288 --free-space-ratio 0.1 --metrics 127.0.0.1:9567 sqlite3:///var/lib/omb-data/meta.db /srv/omb-data'
+ExecStartPost=/bin/sh -ec 'until /usr/bin/mountpoint -q /srv/omb-data; do /usr/bin/sleep 1; done'
+ExecStop=/usr/local/bin/omb-juicefs umount /srv/omb-data
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=90
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

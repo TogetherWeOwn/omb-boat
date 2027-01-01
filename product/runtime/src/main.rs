@@ -177,8 +177,8 @@ async fn serve_until(
     let _lock = match lock.try_lock() {
         Ok(()) => FileLock(lock),
         Err(std::fs::TryLockError::WouldBlock) => {
-            let preserve_pause = (config.paths.files_mount || config.paths.sandbox)
-                && Journal::load(&config.paths.state_dir)?.is_some();
+            let preserve_pause =
+                config.paths.managed_restart() && Journal::load(&config.paths.state_dir)?.is_some();
             Container::check_existing(&config.paths, docker, preserve_pause, deadline).await?;
             return ready(listen);
         }
@@ -190,7 +190,7 @@ async fn serve_until(
     let mut recovery = Journal::load(&config.paths.state_dir)?;
     let (container, pause) =
         Container::start(&config.paths, docker, recovery.is_some(), deadline).await?;
-    if (config.paths.files_mount || config.paths.sandbox)
+    if config.paths.managed_restart()
         && let Some(journal) = &mut recovery
     {
         journal.retain_matching_artifact(&config.paths.state_dir, pause.as_ref())?;

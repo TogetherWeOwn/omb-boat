@@ -21,7 +21,15 @@ def digest(contents):
 
 assert args[0] == "snapshot"
 assert "--quiesced" in args
-assert flag("--source") == str(root / "data")
+if (root / "data-enabled").exists():
+    assert flag("--juicefs-data") == str(root / "data")
+    source = root / "state/meta-snapshots" / Path(flag("--vault")).name
+    assert Path(flag("--source")) == source
+    assert list(source.iterdir()) == [source / "meta.json.gz"]
+    assert (source / "meta.json.gz").read_bytes() == b"synthetic dump"
+else:
+    assert "--juicefs-data" not in args
+    assert flag("--source") == str(root / "data")
 assert flag("--key") == str(root / "vault.key")
 assert json.loads((root / "docker.json").read_text())["state"]["Paused"]
 generation = int(flag("--generation"))
