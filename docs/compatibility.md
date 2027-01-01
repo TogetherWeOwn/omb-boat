@@ -119,6 +119,35 @@ at most once. A paused or unbound controller returns 409. Signed power
 reads and provider readiness still determine the controller's lifecycle.
 [Worker wake behavior](../product/edge/README.md#wake-behavior)
 
+## Bot-to-Bot Linking on a personal Home
+
+OpenMausBot 0.1.227 issues the same `omb_sess_` token format for links and
+other sessions. Its link session restrictions admit only sync and file
+requests. The one-time invite has a separate scope for server redemption.
+The Worker observes successful owner-cookie issuance and invite redemption,
+then admits only recorded credentials bound to that origin and the active
+Home. The stock app still authorizes each operation and negotiates the
+`x-omb-bot-link` protocol level.
+[Bot-link routes](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/routes/bot-link.ts)
+[Desktop pairing](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/bot-link-main.mjs)
+[Server invite discovery](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/electron/server-cloud-links.mjs)
+
+Stock sync can hold for 25 seconds. Home excludes it from its workspace
+maintenance count and its sleep signal releases the poll. The edge cancels
+the upstream exchange on sleep drain or maintenance pause. A short retry
+window covers the runtime proxy's read guard releasing after cancellation.
+Stock also sends unmarked sync for user work or a wake attempt. The
+Worker handles those exchanges in background mode and requires a separate
+foreground Home visit to wake Boat. File transfers use the stock 100 MiB
+limit and hold maintenance admission while the body streams.
+[Stock dialer](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/bot-link/dial.ts)
+[Worker bot-link behavior](../product/edge/README.md#link-bots-across-your-own-places)
+
+The compiled Worker suite uses synthetic Home and Boat replies. It
+exercises browser and desktop pairing, server invites, quiet sync, streamed
+file bounds, cancellation, revocation and binding changes. A desktop
+session against a running stock Home remains unverified for this feature.
+
 ## Other parity gaps in v0.1.227
 
 The private browser flow uses Home's signed pairing and its stock session.

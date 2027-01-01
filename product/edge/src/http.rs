@@ -1,5 +1,5 @@
 use crate::{
-    auth, pages, phone,
+    auth, bot_link, pages, phone,
     transport::{Io, Result},
     wake,
 };
@@ -31,6 +31,11 @@ pub enum Route {
     Wake,
     PageGrant,
     PageFile,
+    LinkOwner,
+    LinkInvite,
+    LinkSync,
+    LinkFile,
+    LinkDiscovery,
 }
 
 fn domain(value: &str, suffix: &str) -> bool {
@@ -222,6 +227,9 @@ impl Request {
                 Route::Deny
             };
         }
+        if let Some(route) = self.bot_link_route(&path, primary, owner_session) {
+            return route;
+        }
         if !primary && !self.query && !self.upgrade && self.authorization.is_empty() {
             if self.path == "/pair" && self.method == "GET" && self.origin.is_none() {
                 return Route::PairPage;
@@ -343,7 +351,9 @@ impl Request {
         {
             return Route::Deny;
         }
-        if owner_session {
+        // An edge owner cookie cannot relay a stock bearer. Those
+        // credentials need the admission for their own purpose above.
+        if owner_session && !self.authorization.contains("omb_sess_") {
             Route::Visit
         } else if !primary
             && self.authorization.is_empty()
@@ -357,6 +367,78 @@ impl Request {
             Route::Prompt
         } else {
             Route::Deny
+        }
+    }
+
+    fn bot_link_route(&self, lower_path: &str, primary: bool, owner: bool) -> Option<Route> {
+        let background = self.background.as_deref();
+        if self.path == crate::lending::DISCOVERY
+            && self.method == "GET"
+            && self.canonical
+            && !self.upgrade
+            && !self.content_encoding
+            && self.origin.is_none()
+            && self.cookies.is_empty()
+            && self.authorization.is_empty()
+            && self.computer_secret.is_none()
+            && background == Some("1")
+        {
+            return Some(Route::LinkDiscovery);
+        }
+        if lower_path != "/api/bot-link" && !lower_path.starts_with("/api/bot-link/") {
+            return None;
+        }
+        let same_origin = self.origin.as_ref() == Some(&self.site);
+        let read = self.method == "GET";
+        if self.path != lower_path
+            || !self.canonical_path
+            || self.upgrade
+            || self.content_encoding
+            || !self.page_codes.is_empty()
+            || self.computer_secret.is_some()
+            || (self.origin.is_some() && !same_origin)
+            || (!read && !same_origin)
+            || !matches!(
+                self.fetch_site.as_deref(),
+                None | Some("none" | "same-origin")
+            )
+            || !matches!(background, None | Some("1"))
+        {
+            return Some(Route::Deny);
+        }
+        let json = self
+            .content_type
+            .split(';')
+            .next()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"));
+        if !self.authorization.is_empty() {
+            if phone::bearer(&self.authorization).is_none() || !self.cookies.is_empty() {
+                return Some(Route::Deny);
+            }
+            return Some(match bot_link::bearer_route(&self.path, &self.method) {
+                Some(route @ (Route::LinkInvite | Route::LinkSync)) if self.canonical && json => {
+                    route
+                }
+                Some(Route::LinkFile)
+                    if read || self.content_type == "application/octet-stream" =>
+                {
+                    Route::LinkFile
+                }
+                _ => Route::Deny,
+            });
+        }
+        match self.path.as_str() {
+            bot_link::PAIR
+                if (owner || !primary)
+                    && phone::desktop_cookie(&self.cookies).is_some()
+                    && ((self.method == "POST" && self.canonical && json)
+                        || self.method == "DELETE") =>
+            {
+                Some(Route::LinkOwner)
+            }
+            bot_link::PAIR | bot_link::FILE | bot_link::SYNC => Some(Route::Deny),
+            // Stock owns the cookie-authenticated controls, including /commands.
+            _ => None,
         }
     }
 

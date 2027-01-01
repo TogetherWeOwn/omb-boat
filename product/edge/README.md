@@ -207,6 +207,41 @@ During planned sleep the Worker lets polls finish before asking the
 runtime for consent. Opening Home in the foreground can wake it using
 the paired session. Browser owner sign-in still works on its own.
 
+## Link bots across your own places
+
+Use the same HTTPS Home address for pairing and for the link's traffic.
+Open Home first if it is asleep. On the pinned OpenMausBot 0.1.227 personal
+Home, the signed-in browser or paired desktop can issue a link through
+the stock `POST /api/bot-link/pair`. The desktop can also obtain a one-time
+invite for a server of its own. Its marked, anonymous environment probe
+returns the awake Home's environment ID and bot-link capabilities.
+
+| Credential | Requests admitted by the Worker |
+| --- | --- |
+| Owner browser or registered desktop cookie | `POST /api/bot-link/pair` to issue a link or invite, and `DELETE /api/bot-link/pair` to unlink a peer or all peers. Home checks ownership. |
+| Server invite bearer | One `POST /api/bot-link/pair` for the named server, within the upstream invite window of up to ten minutes. |
+| Link bearer | `POST /api/bot-link/sync` and `GET` or `PUT /api/bot-link/file`, including the stock file presence probe. |
+
+The Durable Object keeps up to 32 keyed fingerprints for links and invites
+together. Each is bound to the exact public origin used for pairing and
+to the active Home binding. The oldest entry is evicted when the registry
+fills. A link has a 30-day edge term that active exchanges can renew up
+to 180 days from issuance. Home enforces its own session expiration on
+every request. Pair again after expiry, eviction or a binding change.
+Re-pairing replaces that peer's prior link. Unlinking, a successful goodbye,
+signing out the issuing cookie, or an upstream 401 or 403 on a link request
+withdraws the corresponding edge grant.
+
+The Worker marks every admitted sync and file request as background.
+These requests leave the visit count unchanged and only reach a confirmed
+awake Home. If the stock dialer sends unmarked sync to wake Home for work,
+open Home in the foreground to wake it. Standing sync requests are
+cancelled when the controller begins a sleep drain or receives a maintenance
+pause. A file transfer already admitted may finish before sleep or pause.
+Files stream in both directions with a 100 MiB cap. Oversized declared
+lengths and uploads receive 413. A download that crosses the limit after
+headers have been sent ends with a stream error.
+
 ## Background Home reads
 
 The Worker relays selected stock `GET` polls with `x-omb-background: 1`

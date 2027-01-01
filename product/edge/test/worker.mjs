@@ -99,8 +99,15 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
                 return new Response(null,{status:204})
               }
               this.pollAbort=new AbortController()
-              return super.fetch(new Request(${JSON.stringify(bookmark+"/api/inbox")},{
-                headers:req.headers,signal:this.pollAbort.signal,
+              const link=new URL(req.url).pathname==="/bot-link"
+              const headers=link ? {
+                authorization:req.headers.get("x-test-link-auth"),
+                origin:${JSON.stringify(origin)},
+                "content-type":"application/json","x-omb-background":"1",
+              } : req.headers
+              return super.fetch(new Request(link ? ${JSON.stringify(origin+"/api/bot-link/sync")}
+                  : ${JSON.stringify(bookmark+"/api/inbox")},{
+                method:req.method,body:req.body,headers,signal:this.pollAbort.signal,
               }))
             }
             if (${probeAlarm} && origin==="https://test-alarm.invalid") {
@@ -110,6 +117,18 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
                 await this.storage.setAlarm(Date.now()+100)
               }
               return Response.json(await this.storage.getAlarm())
+            }
+            if (origin==="https://test-link.invalid") {
+              if (new URL(req.url).pathname==="/oversized") {
+                return super.fetch(new Request(${JSON.stringify(origin+"/api/bot-link/file")},{
+                  method:"PUT",headers:{
+                    authorization:req.headers.get("x-test-link-auth"),
+                    origin:${JSON.stringify(origin)},
+                    "content-type":"application/octet-stream","content-length":String(100*1024*1024+1),
+                  },
+                }))
+              }
+              return Response.json(JSON.parse(this.read("bot-link/v1") ?? "null"))
             }
             if (origin==="https://test-wake.invalid") {
               return Response.json({requests:this.wakeRequests,writes:this.wakeWrites})
@@ -195,6 +214,10 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
         await lab.armGate()
         return new Response(null,{status:204})
       }
+      if (url.pathname==="/api/bot-link/file" && lab.onLinkFile) {
+        calls.push({path:url.pathname,search:url.search,method:req.method,headers:req.headers})
+        return lab.onLinkFile(req,url)
+      }
       const body = await req.text()
       calls.push({path:url.pathname, search:url.search, method:req.method, headers:req.headers, body})
       if (url.origin === "https://boat.dev") {
@@ -269,6 +292,8 @@ async function fixture(t,{metrics=false,probeAlarm=false,bookmarkOrigin}={}) {
           return Response.json({purpose:"browser",credential:pair,expiresAt:Date.now()+offset+120000})
         }
         if(url.pathname==="/api/cloud/power/sleep"){
+          const conflict=lab.onSleep?.()
+          if (conflict) return conflict
           if(lab.refuse)return Response.json({ok:false,busy:["work"]},{status:409})
           return Response.json({ok:true,nextDueAt:lab.due??null})
         }
@@ -3730,4 +3755,589 @@ test("phone session can wake once and logout removes later wake permission",asyn
   const after=lab.calls.length
   assert.equal((await read()).status,403)
   assert.equal(lab.calls.length,after)
+})
+
+const linkPairPath="/api/bot-link/pair"
+const linkSyncPath="/api/bot-link/sync"
+const linkFilePath="/api/bot-link/file?id=task&way=sent&index=0&name=hello+there.txt"
+const fileLimit=100*1024*1024
+const linkPlace={id:"home-workspace",name:"Home"}
+const linkPeer={id:"linked-computer",name:"Desktop"}
+const linkServer={id:"linked-server",name:"Server"}
+const linkBody={computer:linkPeer,name:"Home",kind:"computer"}
+const serverBody={computer:linkServer,name:"Home",kind:"server"}
+const linkBackground={"x-omb-background":"1"}
+const linkLevel={"x-omb-bot-link":"3"}
+const linkAuth=(token,site=origin)=>({authorization:"Bearer "+token,origin:site})
+const linkSync=(token,{site=origin,payload={ack:0,frames:[],wait:25000},headers={}}={})=>
+  jsonPost(payload,{...linkAuth(token,site),...linkBackground,...linkLevel,...headers})
+const linkUpload=(token,body,headers={})=>({method:"PUT",body,duplex:"half",headers:{
+  ...linkAuth(token),"content-type":"application/octet-stream",...headers,
+}})
+
+function installBotLink(lab) {
+  lab.linkCalls=()=>lab.calls.filter(c=>c.path.startsWith("/api/bot-link/"))
+  lab.onHome=async(req,url)=>{
+    const call=lab.calls.at(-1)
+    if (url.pathname===discovery && call.headers.get("x-omb-background")==="1") {
+      assert.equal(req.method,"GET")
+      assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+      assert.equal(req.headers.has("authorization"),false)
+      return Response.json({environmentId:linkPlace.id,label:"private label",platform:"linux",version:"0.1.227",
+        capabilities:{cloudHome:true,botLink:3,botLinkInvite:1,...lab.linkCapabilities}})
+    }
+    if (!url.pathname.startsWith("/api/bot-link/")) return
+    const override=await lab.onLink?.(call)
+    if (override) return override
+    if (url.pathname===linkPairPath) {
+      if (req.method==="DELETE") return Response.json({ok:true})
+      assert.equal(req.method,"POST")
+      const parsed=JSON.parse(call.body)
+      assert.equal(typeof parsed.computer?.id,"string")
+      assert.ok(parsed.computer.id.length>0)
+      assert.equal(typeof parsed.computer?.name,"string")
+      assert.equal(typeof parsed.name,"string")
+      if (parsed.invite) assert.equal(parsed.kind,"server")
+      const token="omb_sess_"+randomBytes(32).toString("base64url")
+      return Response.json(parsed.invite
+        ? {invite:token,place:linkPlace,expiresInMs:600000}
+        : {token,place:linkPlace})
+    }
+    if (url.pathname===linkSyncPath) return Response.json({session:"one",frames:[]},{headers:linkLevel})
+    return Response.json({ok:true})
+  }
+}
+
+async function linkFixture(t) {
+  const lab=await fixture(t,{metrics:true,bookmarkOrigin:bookmark})
+  installBotLink(lab)
+  lab.machine.state="idle"
+  const owner=await lab.login()
+  await (await owner("/app")).text()
+  lab.owner=owner
+  lab.pair=async(input=linkBody,headers=linkBackground)=>{
+    const response=await owner(linkPairPath,jsonPost(input,{cookie:owner.cookie+"; "+lab.session,origin,...headers}))
+    assert.equal(response.status,200,await response.clone().text())
+    return response.json()
+  }
+  lab.unlink=(peer=linkPeer.id)=>owner(linkPairPath+"?"+new URLSearchParams({computer:peer}),{
+    method:"DELETE",headers:{cookie:owner.cookie+"; "+lab.session,origin,...linkBackground},
+  })
+  lab.registry=async()=>(await lab.controller("https://test-link.invalid/")).json()
+  return lab
+}
+
+test("bot-link captures only successful stock owner pairing and keeps its digest across an object restart",async t=>{
+  const lab=await linkFixture(t)
+  const before=await lab.status()
+  const paired=await lab.pair()
+  assert.deepEqual(paired.place,linkPlace)
+  const pair=lab.linkCalls()[0]
+  assert.equal(pair.headers.get("cookie"),lab.session+"; _port_auth=synthetic-port")
+  assert.equal(pair.headers.get("origin"),boat)
+  assert.equal(pair.headers.get("x-omb-background"),"1")
+  assert.equal((await lab.status()).visits,before.visits)
+  const persisted=await lab.registry()
+  assert.equal(persisted.grants.length,1)
+  assert.equal(persisted.grants[0].site,origin)
+  assert.equal(persisted.grants[0].peer,linkPeer.id)
+  assert.ok(!JSON.stringify(persisted).includes(paired.token))
+  assert.ok(!JSON.stringify(persisted).includes(lab.session))
+  await lab.restart()
+  const exchange=await lab.send(linkSyncPath,linkSync(paired.token,{headers:{
+    "x-omb-runtime":"forged","x-openmausbot-companion":"forged",
+  }}))
+  assert.equal(exchange.status,200,await exchange.clone().text())
+  assert.equal(exchange.headers.get("x-omb-bot-link"),"3")
+  assert.deepEqual(await exchange.json(),{session:"one",frames:[]})
+  const sent=lab.linkCalls().at(-1)
+  assert.equal(sent.headers.get("authorization"),"Bearer "+paired.token)
+  assert.equal(sent.headers.get("cookie"),"_port_auth=synthetic-port")
+  assert.equal(sent.headers.get("x-omb-bot-link"),"3")
+  assert.equal(sent.headers.get("x-omb-background"),"1")
+  assert.equal(sent.headers.get("x-openmausbot-companion"),null)
+  assert.equal(sent.headers.get("x-omb-runtime"),bindings.RUNTIME_TOKEN)
+  assert.equal((await lab.status()).visits,before.visits)
+
+  const leaked="omb_sess_"+randomBytes(32).toString("base64url")
+  const leakedInvite="omb_sess_"+randomBytes(32).toString("base64url")
+  for (const [status,answer,expected] of [
+    [403,{error:"owner refused",token:leaked},403],
+    [200,{token:"invalid",place:linkPlace},502],
+    [200,{invite:leakedInvite,place:linkPlace,expiresInMs:600000},502],
+  ]) {
+    lab.onLink=()=>Response.json(answer,{status})
+    const reply=await lab.owner(linkPairPath,jsonPost(linkBody,{cookie:lab.owner.cookie+"; "+lab.session,origin}))
+    assert.equal(reply.status,expected)
+    await reply.text()
+  }
+  lab.onLink=null
+  assert.equal((await lab.registry()).grants.length,1)
+  assert.equal((await lab.send(linkSyncPath,linkSync(leaked))).status,403)
+  assert.equal((await lab.send(linkPairPath,jsonPost(serverBody,linkAuth(leakedInvite)))).status,403)
+})
+
+test("paired desktop can issue a bot-link token at the bookmark without an edge owner cookie",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  await lab.open()
+  lab.expectedPair=windows
+  const desktop=await lab.mobile("/api/auth/pair",desktopPost(windows))
+  assert.equal(desktop.status,200)
+  await desktop.text()
+  installBotLink(lab)
+  const before=(await lab.status()).visits
+  const response=await lab.mobile(linkPairPath,jsonPost({computer:linkPeer,name:"Home"},{
+    cookie:desktopCookie,origin:bookmark,...linkBackground,
+  }))
+  assert.equal(response.status,200,await response.clone().text())
+  const {token}=await response.json()
+  assert.equal((await lab.send(linkSyncPath,linkSync(token))).status,403)
+  const sync=await lab.mobile(linkSyncPath,linkSync(token,{site:bookmark}))
+  assert.equal(sync.status,200,await sync.clone().text())
+  await sync.text()
+  assert.equal((await lab.status()).visits,before)
+})
+
+test("bot-link rejects unrecorded, mixed, cross-origin and cross-route bearer requests before Boat",async t=>{
+  const lab=await linkFixture(t)
+  const {token}=await lab.pair()
+  const auth=linkAuth(token)
+  const before=lab.calls.length
+  const wrong="omb_sess_"+randomBytes(32).toString("base64url")
+  for (const [path,opts,site] of [
+    [linkSyncPath,linkSync(wrong)],
+    [linkSyncPath,linkSync(token,{site:bookmark}),bookmark],
+    [linkSyncPath,linkSync(token,{headers:{origin:bookmark}})],
+    [linkSyncPath,linkSync(token,{headers:{cookie:lab.owner.cookie+"; "+lab.session}})],
+    [linkSyncPath,linkSync(token,{headers:{"x-omb-background":"1, 1"}})],
+    [linkSyncPath,linkSync(token,{headers:{"content-encoding":"gzip"}})],
+    [linkSyncPath+"?x=1",linkSync(token)],
+    [linkSyncPath+"?",linkSync(token)],
+    [linkSyncPath.replace("/sync","/%73ync"),linkSync(token)],
+    [linkSyncPath+"/",linkSync(token)],
+    ["/api/bot-link/Sync",linkSync(token)],
+    [linkSyncPath,{headers:auth}],
+    [linkFilePath,{method:"HEAD",headers:auth}],
+    [linkPairPath,jsonPost(linkBody,auth)],
+    [linkPairPath,{method:"DELETE",headers:auth}],
+    ["/api/bot-link/commands",{headers:auth}],
+    ["/api/auth/session",{headers:{...auth,cookie:lab.owner.cookie+"; "+lab.session}}],
+    ["/api/inbox",{headers:{...auth,origin:bookmark}},bookmark],
+    ["/api/bot-link/commands",{headers:linkAuth(phoneToken,bookmark)},bookmark],
+  ]) {
+    const response=await lab.send(path,opts,site)
+    assert.equal(response.status,403,path)
+    await response.body?.cancel()
+  }
+  assert.equal(lab.calls.length,before)
+  const foreground=linkSync(token)
+  delete foreground.headers["x-omb-background"]
+  const scoped=await lab.send(linkSyncPath,foreground)
+  assert.equal(scoped.status,200)
+  await scoped.text()
+  assert.equal(lab.linkCalls().at(-1).headers.get("x-omb-background"),"1")
+  const normal=await lab.owner("/api/bots",{headers:linkLevel})
+  assert.equal(normal.status,200)
+  assert.equal(lab.calls.at(-1).headers.has("x-omb-bot-link"),false)
+})
+
+test("stock invite discovery is quiet and a server invite is single-use and bound to its named server",async t=>{
+  const lab=await linkFixture(t)
+  const before=await lab.status()
+  const inspect=()=>lab.send(discovery,{headers:linkBackground})
+  const descriptor=await inspect()
+  assert.deepEqual(await descriptor.json(),{environmentId:linkPlace.id,capabilities:{botLink:3,botLinkInvite:1}})
+  lab.linkCapabilities={cloudTeam:true}
+  assert.equal((await inspect()).status,404)
+  const {invite,expiresInMs}=await lab.pair({...serverBody,invite:true})
+  assert.equal(expiresInMs,600000)
+  const beforeInvite=lab.linkCalls().length
+  assert.equal((await lab.send(linkSyncPath,linkSync(invite))).status,403)
+  assert.equal((await lab.send(linkFilePath,{headers:linkAuth(invite)})).status,403)
+  assert.equal(lab.linkCalls().length,beforeInvite)
+
+  const wrong=await lab.send(linkPairPath,jsonPost({...serverBody,computer:linkPeer},linkAuth(invite)))
+  assert.equal(wrong.status,403)
+  await wrong.text()
+  assert.equal(lab.linkCalls().length,beforeInvite)
+  const replay=()=>lab.send(linkPairPath,jsonPost(serverBody,linkAuth(invite)))
+  assert.equal((await replay()).status,403)
+  const next=await lab.pair({...serverBody,invite:true})
+  const admitted=()=>lab.send(linkPairPath,jsonPost(serverBody,{...linkAuth(next.invite),...linkLevel}))
+  const replies=await Promise.all([admitted(),admitted()])
+  assert.deepEqual(replies.map(r=>r.status).sort(),[200,403])
+  const {token}=await replies.find(r=>r.ok).json()
+  const stock=lab.linkCalls().at(-1)
+  assert.equal(stock.headers.get("x-omb-bot-link"),"3")
+  assert.equal(stock.headers.get("x-omb-background"),"1")
+  assert.equal(stock.headers.get("cookie"),"_port_auth=synthetic-port")
+  assert.equal((await lab.send(linkSyncPath,linkSync(token))).status,200)
+  assert.equal((await lab.status()).visits,before.visits)
+})
+
+test("bot-link grants fail closed on peer replacement, unlink, goodbye, logout and Home auth refusal",async t=>{
+  const lab=await linkFixture(t)
+  const sync=token=>lab.send(linkSyncPath,linkSync(token))
+  const {token:replaced}=await lab.pair()
+  const {token:unlinked}=await lab.pair()
+  assert.equal((await sync(replaced)).status,403)
+  const otherBody={...linkBody,computer:{...linkPeer,id:"other-peer"}}
+  const {token:other}=await lab.pair(otherBody)
+  // A malformed targeted unlink leaves unrelated peers intact.
+  const malformedUnlink=await lab.owner(linkPairPath+"?"+new URLSearchParams({computer:"x".repeat(201)}),{
+    method:"DELETE",headers:{cookie:lab.owner.cookie+"; "+lab.session,origin,...linkBackground},
+  })
+  assert.equal(malformedUnlink.status,200)
+  await malformedUnlink.text()
+  assert.equal((await sync(unlinked)).status,200)
+  assert.equal((await sync(other)).status,200)
+  await (await lab.unlink()).text()
+  assert.equal((await sync(unlinked)).status,403)
+  assert.equal((await sync(other)).status,200)
+  // Unlink-all (no computer query parameter) revokes every active grant.
+  const {token:another}=await lab.pair()
+  const unlinkAll=await lab.owner(linkPairPath,{
+    method:"DELETE",headers:{cookie:lab.owner.cookie+"; "+lab.session,origin,...linkBackground},
+  })
+  assert.equal(unlinkAll.status,200)
+  await unlinkAll.text()
+  assert.equal((await lab.registry()).grants.length,0)
+  assert.equal((await sync(another)).status,403)
+  assert.equal((await sync(other)).status,403)
+  const {token:byePeer}=await lab.pair(otherBody)
+  const bye=await lab.send(linkSyncPath,linkSync(byePeer,{payload:{ack:0,frames:[{t:"bye"}],wait:0}}))
+  assert.equal(bye.status,200)
+  await bye.text()
+  assert.equal((await sync(byePeer)).status,403)
+
+  for (const status of [401,403]) {
+    const {token}=await lab.pair()
+    lab.onLink=call=>call.path===linkSyncPath ? Response.json({error:"session ended"},{status}) : undefined
+    const refused=await sync(token)
+    assert.equal(refused.status,status)
+    await refused.text()
+    const before=lab.calls.length
+    assert.equal((await sync(token)).status,403)
+    assert.equal(lab.calls.length,before)
+  }
+  lab.onLink=null
+  const {token}=await lab.pair()
+  await lab.pair({...serverBody,invite:true})
+  const logout=await lab.owner("/api/auth/logout",{method:"POST",headers:{cookie:lab.owner.cookie+"; "+lab.session,origin}})
+  assert.equal(logout.status,200)
+  await logout.text()
+  assert.equal((await lab.registry()).grants.length,0)
+  assert.equal((await sync(token)).status,403)
+})
+
+test("logout fences a delayed pairing response and unlink aborts a pending exchange", {timeout:8000},async t=>{
+  const lab=await linkFixture(t)
+  let started, release
+  let pending=new Promise(resolve=>{started=resolve})
+  let gate=new Promise(resolve=>{release=resolve})
+  lab.onLink=async call=>{
+    if (call.path===linkPairPath && call.method==="POST") { started(); await gate }
+  }
+  const pair=lab.owner(linkPairPath,jsonPost(linkBody,{cookie:lab.owner.cookie+"; "+lab.session,origin,...linkBackground}))
+  try {
+    await pending
+    await (await lab.owner("/api/auth/logout",{method:"POST",headers:{cookie:lab.owner.cookie+"; "+lab.session,origin}})).text()
+  } finally { release() }
+  assert.equal((await pair).status,502)
+  assert.equal((await lab.registry()).grants.length,0)
+  lab.onLink=null
+
+  const {token}=await lab.pair()
+  pending=new Promise(resolve=>{started=resolve})
+  gate=new Promise(resolve=>{release=resolve})
+  lab.onLink=async call=>{
+    if (call.path===linkSyncPath) { started(); await gate }
+  }
+  const exchange=lab.send(linkSyncPath,linkSync(token))
+  try {
+    await pending
+    await (await lab.unlink()).text()
+    assert.equal((await exchange).status,403)
+  } finally { release() }
+})
+
+test("bot-link evicts the oldest grant, expires invites and links, and requires the current machine binding",async t=>{
+  const lab=await linkFixture(t)
+  const first=(await lab.pair()).token
+  let newest
+  for (let n=0;n<32;n++) {
+    newest=(await lab.pair({...linkBody,computer:{...linkPeer,id:"peer-"+n}})).token
+  }
+  const before=lab.calls.length
+  assert.equal((await lab.registry()).grants.length,32)
+  assert.equal((await lab.send(linkSyncPath,linkSync(first))).status,403)
+  assert.equal(lab.calls.length,before)
+  assert.equal((await lab.send(linkSyncPath,linkSync(newest))).status,200)
+
+  const {invite}=await lab.pair({...serverBody,invite:true})
+  await lab.restart(600001)
+  const expired=lab.calls.length
+  assert.equal((await lab.send(linkPairPath,jsonPost(serverBody,linkAuth(invite)))).status,403)
+  assert.equal(lab.calls.length,expired)
+  const previous=lab.machine.id
+  lab.machine.id="bx_00000000"
+  await lab.restart()
+  assert.equal((await lab.send(linkSyncPath,linkSync(newest))).status,403)
+  assert.equal(lab.calls.length,expired)
+
+  // Restoring the previous binding must not revive cleared grants.
+  lab.machine.id=previous
+  await lab.restart()
+  assert.equal((await lab.send(linkSyncPath,linkSync(newest))).status,403)
+  assert.equal(lab.calls.length,expired)
+
+  const {token:expiring}=await lab.pair()
+  await lab.restart(30*86400000+1)
+  const expiredLink=lab.calls.length
+  assert.equal((await lab.send(linkSyncPath,linkSync(expiring))).status,403)
+  assert.equal(lab.calls.length,expiredLink)
+})
+
+test("bot-link sync never starts a stopped, unready, sleeping or paused Home",async t=>{
+  const lab=await linkFixture(t)
+  const {token}=await lab.pair()
+  const before=await lab.status()
+  const exchange=()=>lab.send(linkSyncPath,linkSync(token))
+  for (const [state,power] of [["archived",{}],["starting",{}],["idle",{sleeping:true}]]) {
+    lab.machine.state=state
+    lab.power=power
+    const response=await exchange()
+    assert.equal(response.status,503)
+    await response.text()
+  }
+  lab.machine.state="idle"
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal((await lab.status()).stopRequests,1)
+  const noCalls=lab.calls.length
+  assert.equal((await exchange()).headers.get("x-omb-cloud-power"),"asleep")
+  assert.equal((await lab.admin("pause",{})).status,200)
+  assert.equal((await exchange()).headers.get("x-omb-cloud-power"),"asleep")
+  assert.equal(lab.calls.length,noCalls)
+  assert.equal((await lab.status()).visits,before.visits)
+  assert.equal((await lab.status()).resumeRequests,before.resumeRequests)
+  assert.equal(lab.linkCalls().length,1)
+})
+
+for (const mode of ["sleep","pause"]) test("a held bot-link exchange yields immediately to "+mode,{timeout:8000},async t=>{
+  const lab=await linkFixture(t)
+  const {token}=await lab.pair()
+  let started,release
+  const pending=new Promise(resolve=>{started=resolve})
+  const hold=new Promise(resolve=>{release=resolve})
+  lab.onLink=async call=>{
+    if (call.path===linkSyncPath) { started(); await hold }
+  }
+  const exchange=()=>lab.send(linkSyncPath,linkSync(token))
+  const poll=exchange()
+  try {
+    await pending
+    if (mode==="sleep") {
+      let negotiations=0
+      lab.onSleep=()=>++negotiations===1 ? new Response(null,{status:409}) : null
+      lab.power={idle:true,busy:[]}
+      await lab.tick()
+      assert.equal(negotiations,2)
+      assert.equal((await lab.status()).stopRequests,1)
+    } else {
+      assert.equal((await lab.admin("pause",{})).status,200)
+    }
+    assert.equal((await poll).headers.get("x-omb-cloud-power"),"asleep")
+    assert.equal((await exchange()).headers.get("x-omb-cloud-power"),"asleep")
+    assert.equal(lab.linkCalls().filter(c=>c.path===linkSyncPath).length,1)
+  } finally { release() }
+})
+
+function fileChunks(size) {
+  const data=new Uint8Array(1024*1024).fill(41)
+  let remaining=size
+  return new ReadableStream({
+    pull(controller) {
+      const length=Math.min(remaining,data.length)
+      if (!length) return controller.close()
+      controller.enqueue(data.subarray(0,length))
+      remaining-=length
+    },
+  })
+}
+
+test("bot-link streams its file probes and binary transfers with the upstream 100 MiB limit", {timeout:30000},async t=>{
+  const lab=await linkFixture(t)
+  const {token}=await lab.pair()
+  const visits=(await lab.status()).visits
+  const read=(suffix="")=>lab.send(linkFilePath+suffix,{headers:linkAuth(token)})
+  const write=body=>lab.send(linkFilePath,linkUpload(token,body))
+  let received=0
+  let interrupted=false
+  lab.onLinkFile=async(req,url)=>{
+    assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+    assert.equal(req.headers.get("authorization"),"Bearer "+token)
+    assert.equal(req.headers.get("x-omb-background"),"1")
+    assert.equal(url.searchParams.get("name"),"hello there.txt")
+    if (req.method==="PUT") {
+      received=0
+      try { for await (const chunk of req.body) received+=chunk.length }
+      catch { interrupted=true; return new Response(null,{status:400}) }
+      return Response.json({ok:true})
+    }
+    if (url.searchParams.has("probe")) return Response.json({have:true})
+    if (url.searchParams.has("too-big")) return new Response("large",{
+      headers:{"content-length":String(fileLimit+1),"content-type":"application/octet-stream"},
+    })
+    if (url.searchParams.has("medium")) return new Response(fileChunks(2*1024*1024),{
+      headers:{"content-type":"application/octet-stream"},
+    })
+    if (url.searchParams.has("stream")) return new Response(fileChunks(fileLimit+1),{
+      headers:{"content-type":"application/octet-stream"},
+    })
+    return new Response(new Uint8Array([0,1,2,255]),{headers:{
+      "content-type":"application/octet-stream","set-cookie":"must-not-leak=1",
+    }})
+  }
+  assert.deepEqual(await (await read("&probe=1&bytes=4")).json(),{have:true})
+  const file=await read()
+  assert.equal(file.headers.get("set-cookie"),null)
+  assert.deepEqual(new Uint8Array(await file.arrayBuffer()),new Uint8Array([0,1,2,255]))
+  const medium=await read("&medium=1")
+  assert.equal(medium.status,200)
+  const mediumBytes=new Uint8Array(await medium.arrayBuffer())
+  assert.equal(mediumBytes.length,2*1024*1024)
+  assert.equal(mediumBytes[0],41)
+  assert.equal(mediumBytes.at(-1),41)
+  assert.equal((await read("&too-big=1")).status,413)
+  const large=await read("&stream=1")
+  let readCount=0
+  await assert.rejects(async()=>{for await (const chunk of large.body) readCount+=chunk.length})
+  assert.ok(readCount<=fileLimit)
+
+  assert.deepEqual(await (await write(fileChunks(fileLimit))).json(),{ok:true})
+  assert.equal(received,fileLimit)
+  const upload=await write(fileChunks(fileLimit+1))
+  assert.equal(upload.status,413,await upload.clone().text())
+  assert.ok(received<=fileLimit)
+  assert.ok(interrupted || received<fileLimit)
+  const before=lab.linkCalls().length
+  const declared=await lab.controller("https://test-link.invalid/oversized",{headers:{
+    "x-test-link-auth":linkAuth(token).authorization,
+  }})
+  assert.equal(declared.status,413,await declared.clone().text())
+  await declared.text()
+  assert.equal(lab.linkCalls().length,before)
+  assert.equal((await lab.status()).visits,visits)
+})
+
+for (const mode of ["sleep","pause"]) test("a bot-link file already in progress drains before "+mode,{timeout:8000},async t=>{
+  const lab=await linkFixture(t)
+  const {token}=await lab.pair()
+  let started,finish
+  const pending=new Promise(resolve=>{started=resolve})
+  lab.onLinkFile=()=>new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1]))
+      finish=()=>controller.close()
+      started()
+    },
+  }))
+  const read=()=>lab.send(linkFilePath,{headers:linkAuth(token)})
+  const file=read()
+  let tick
+  try {
+    await pending
+    if (mode==="pause") {
+      assert.equal((await lab.admin("pause",{})).status,409)
+    } else {
+      const checked=new Promise(resolve=>{lab.onPower=resolve})
+      lab.power={idle:true,busy:[]}
+      tick=lab.tick()
+      await checked
+      assert.equal(lab.calls.some(c=>c.path==="/api/cloud/power/sleep"),false)
+    }
+    const before=lab.linkCalls().length
+    assert.equal((await read()).status,503)
+    assert.equal((await lab.send(linkSyncPath,linkSync(token))).status,503)
+    assert.equal(lab.linkCalls().length,before)
+  } finally { finish() }
+  assert.deepEqual(new Uint8Array(await (await file).arrayBuffer()),new Uint8Array([1]))
+  if (mode==="pause") {
+    assert.equal((await lab.admin("pause",{})).status,200)
+  } else {
+    await tick
+    assert.equal((await lab.status()).stopRequests,1)
+  }
+})
+
+test("bot-link preserves a stock sleep reply and rejects redirects without losing the live grant",async t=>{
+  const lab=await linkFixture(t)
+  const {token}=await lab.pair()
+  const exchange=()=>lab.send(linkSyncPath,linkSync(token))
+  lab.onLink=()=>Response.json({error:"asleep"},{status:503,headers:{"x-omb-cloud-power":"asleep"}})
+  const asleep=await exchange()
+  assert.equal(asleep.status,503)
+  assert.equal(asleep.headers.get("x-omb-cloud-power"),"asleep")
+  assert.deepEqual(await asleep.json(),{error:"asleep"})
+
+  lab.onLink=()=>new Response(null,{status:307,headers:{location:origin+"/api/auth/session"}})
+  const redirect=await exchange()
+  assert.equal(redirect.status,502)
+  assert.equal(redirect.headers.get("location"),null)
+  lab.onLink=null
+  const ready=await exchange()
+  assert.equal(ready.status,200)
+  await ready.text()
+})
+
+test("bot-link cancellation releases the held request without withdrawing its grant",{timeout:8000},async t=>{
+  const lab=await linkFixture(t)
+  const {token}=await lab.pair()
+  let started,release
+  const pending=new Promise(resolve=>{started=resolve})
+  const hold=new Promise(resolve=>{release=resolve})
+  lab.onLink=async call=>{
+    if (call.path===linkSyncPath) { started(); await hold }
+  }
+  const interrupted=lab.controller("https://test-abort.invalid/bot-link",
+    jsonPost({ack:0,frames:[],wait:25000},{"x-test-link-auth":linkAuth(token).authorization}))
+  try {
+    await Promise.race([pending,interrupted.then(async reply=>assert.fail(await reply.text()))])
+    assert.equal((await lab.signalPoll({method:"DELETE"})).status,204)
+    assert.equal((await interrupted).status,503)
+  } finally { release() }
+  lab.onLink=null
+  const retry=await lab.send(linkSyncPath,linkSync(token))
+  assert.equal(retry.status,200)
+  await retry.text()
+})
+
+test("bot-link serializes pairing for the same peer across origins and accepts a retry",{timeout:8000},async t=>{
+  const lab=await linkFixture(t)
+  const alias=await lab.login(bookmark)
+  let started,release
+  const pending=new Promise(resolve=>{started=resolve})
+  const hold=new Promise(resolve=>{release=resolve})
+  lab.onLink=async call=>{
+    if (call.path===linkPairPath) { started(); await hold }
+  }
+  const first=lab.pair()
+  const pairedAtAlias=()=>alias(linkPairPath,jsonPost(linkBody,{cookie:alias.cookie+"; "+lab.session,origin:bookmark,...linkBackground}))
+  try {
+    await pending
+    const overlap=await pairedAtAlias()
+    assert.equal(overlap.status,409)
+    await overlap.text()
+    assert.equal(lab.linkCalls().length,1)
+  } finally { release() }
+  const {token:old}=await first
+  lab.onLink=null
+  const retry=await pairedAtAlias()
+  assert.equal(retry.status,200)
+  const {token}=await retry.json()
+  assert.equal((await lab.send(linkSyncPath,linkSync(old))).status,403)
+  const exchange=await lab.send(linkSyncPath,linkSync(token,{site:bookmark}),bookmark)
+  assert.equal(exchange.status,200)
+  await exchange.text()
 })

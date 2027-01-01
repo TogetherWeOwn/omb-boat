@@ -2,7 +2,9 @@ import { initSync, export_head, export_archive, session, Controller, Route, ingr
   android_page, android_style_hash, desktop_session, pair_page, pair_script_hash, devices_script, phone_geometry,
   page_cookie, page_redirect, page_sandbox, page_set_cookie,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
-  quiet_credential, quiet_owner_can_defer, browser_reload_hint, revoke_browser, wake_receipt } from "./pkg/omb_edge.js"
+  quiet_credential, quiet_owner_can_defer, browser_reload_hint, revoke_browser, wake_receipt,
+  link_capture, link_discovery, link_file_limit, link_finish, link_goodbye, link_level, link_live,
+  link_owner, link_pair_peer, link_revision, link_revoke_owner, link_spend, link_unlink } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
 
 initSync({ module: wasm })
@@ -153,7 +155,7 @@ async function android(req,env,site) {
 
 const pageOriginHeader="x-omb-page-origin"
 
-async function proxy(req, env, {native=false,signal,background=false,computerSecret,pageRead=false}={}) {
+async function proxy(req, env, {native=false,signal,background=false,computerSecret,pageRead=false,botLink=false}={}) {
   const url = new URL(req.url)
   const headers = new Headers(req.headers)
   for (const key of [...headers.keys()]) {
@@ -163,6 +165,8 @@ async function proxy(req, env, {native=false,signal,background=false,computerSec
   headers.set("cookie", [...cookies, "_port_auth="+env.BOAT_PORT_AUTH].join("; "))
   headers.set("x-omb-runtime", env.RUNTIME_TOKEN)
   if (background) headers.set("x-omb-background","1")
+  const level=req.headers.get("x-omb-bot-link")
+  if (botLink && level && link_level(level)) headers.set("x-omb-bot-link",level)
   if (computerSecret) headers.set("x-omb-computer-secret",computerSecret)
   if (pageRead) headers.set(pageOriginHeader,url.origin)
   if (headers.has("origin") && !(pageRead && headers.get("origin")==="null")) {
@@ -179,6 +183,10 @@ async function proxy(req, env, {native=false,signal,background=false,computerSec
   })
   const out = new Headers(response.headers)
   const location = out.get("location")
+  if (botLink && (location || (response.status>=300 && response.status<400))) {
+    response.body?.cancel().catch(()=>{})
+    return wakeReply(502)
+  }
   if (location) {
     if (/[\u0000-\u0020\u007f\\]/.test(location)) return denied()
     const target = URL.parse(location, req.url)
@@ -329,6 +337,7 @@ function boundedWarning(event,stage) {
 }
 const quietWarning=stage=>boundedWarning("quiet_read_failed",stage)
 const pageWarning=stage=>boundedWarning("page_read_failed",stage)
+const linkWarning=stage=>boundedWarning("bot_link_failed",stage)
 
 async function quietRead(io,req,url) {
   const {origin,pathname}=url
@@ -427,6 +436,202 @@ async function desktopBackground(io,req,route) {
   } finally { io.controller.end_background() }
 }
 
+const linkFileLimit=link_file_limit()
+const linkReply=(status,error="Link request refused.")=>Response.json({error},
+  {status,headers:{"cache-control":"no-store"}})
+const fileTooLarge=()=>linkReply(413,"a file may be at most 100 MB")
+
+function overLimit(headers, limit) {
+  const size=headers.get("content-length")
+  return size!==null && (!/^\d+$/.test(size) || Number(size)>limit)
+}
+
+function capped(limit, onOverflow=()=>{}) {
+  let total=0
+  return new TransformStream({
+    transform(chunk, controller) {
+      total+=chunk.byteLength
+      if (total>limit) {
+        onOverflow()
+        throw new RangeError("Link body too large")
+      }
+      controller.enqueue(chunk)
+    },
+  })
+}
+
+async function botLink(io,req,url,route) {
+  const owner=route===Route.LinkOwner
+  const invite=route===Route.LinkInvite
+  const sync=route===Route.LinkSync
+  const file=route===Route.LinkFile
+  const discovery=route===Route.LinkDiscovery
+  const sending=req.method==="POST"
+  const upload=file && req.method==="PUT"
+  const unlink=owner && req.method==="DELETE"
+  const auth=req.headers.get("authorization") || ""
+  const cookies=req.headers.get("cookie") || ""
+  const cookie=()=>link_owner(io,url.origin,cookies)
+  const live=()=>link_live(io,url.origin,auth,invite)
+  if (owner ? !cookie() : !discovery && live()===undefined) return linkReply(403)
+  if (upload && overLimit(req.headers,linkFileLimit)) return fileTooLarge()
+
+  // Stock marks automatic owner pairing and unlink requests as background too.
+  const background=!owner || req.headers.get("x-omb-background")==="1"
+  let ready
+  try {
+    ready=background
+      ? await (sync ? io.controller.begin_link_sync(io,url.pathname)
+        : io.controller.begin_background(io,url.pathname,true))
+      : await io.controller.cycle(io,true) && io.controller.begin_page_read(io)
+  } catch (stage) {
+    if (!req.signal.aborted) {
+      linkWarning(stage==="provider" || stage==="power" ? stage : "provider")
+    }
+    return powerUnavailable("unconfirmed")
+  }
+  if (!ready) return powerUnavailable()
+
+  const abort=new AbortController()
+  const signal=AbortSignal.any([req.signal,abort.signal])
+  const active={sync, abort, live:auth && !invite ? live : null}
+  let streaming=false
+  let tooLarge=false
+  let pairingPeer
+  let timer
+  let stage="storage"
+  const release=()=>{
+    clearTimeout(timer)
+    io.linkRequests.delete(active)
+    if (pairingPeer) io.linkPairings.delete(pairingPeer)
+    if (!sync) io.controller.end_background()
+  }
+  try {
+    if (!io.controller.link_available(io)) return powerUnavailable()
+    const lifetime=auth ? live() : Infinity
+    const approvedCookie=owner ? cookie() : ""
+    if (lifetime===undefined || (owner && !approvedCookie)) return linkReply(403)
+    io.linkRequests.add(active)
+    const timeout=file ? 600_000 : sync ? 40_000 : 30_000
+    timer=setTimeout(()=>abort.abort(lifetime<=timeout ? "expired" : "timeout"),Math.min(lifetime,timeout))
+    const revision=sending && !sync ? link_revision(io) : undefined
+    const spent=invite ? link_spend(io,url.origin,auth) : undefined
+    if (invite && spent===undefined) return linkReply(403)
+    const headers=new Headers({"accept-encoding":file ? "identity" : "gzip"})
+    for (const name of ["accept","content-type","origin","x-omb-bot-link"]) {
+      if (req.headers.has(name)) headers.set(name,req.headers.get(name))
+    }
+    if (owner) headers.set("cookie",approvedCookie)
+    if (auth) headers.set("authorization",auth)
+    let body
+    if (sending) {
+      stage="body"
+      const limit=sync ? 4*1024*1024 : 16*1024
+      if (overLimit(req.headers,limit)) return linkReply(413)
+      try { body=await bounded(req.body?.pipeThrough(capped(limit,()=>{tooLarge=true}),{signal}),limit) }
+      catch (error) {
+        if (tooLarge) return linkReply(413)
+        if (!signal.aborted) return linkReply(400)
+        throw error
+      }
+    } else if (upload) {
+      stage="body"
+      body=req.body?.pipeThrough(capped(linkFileLimit,()=>{
+        tooLarge=true
+        abort.abort("too large")
+      }),{signal})
+    }
+    signal.throwIfAborted()
+    stage="storage"
+    if (owner ? !cookie() : auth && !invite && live()===undefined) return linkReply(403)
+    if (!io.controller.link_available(io)) return powerUnavailable()
+    let pairingBody
+    if (sending && !sync) {
+      if (!revision || link_revision(io)!==revision) return linkReply(403)
+      pairingBody=utf8(body)
+      const peer=link_pair_peer(pairingBody,spent)
+      if (!peer) return linkReply(invite ? 403 : 400)
+      // Home retains one session per peer. Keep concurrent pair replies
+      // from overwriting the current grant in the order they arrive.
+      if (io.linkPairings.has(peer)) return linkReply(409)
+      io.linkPairings.add(peer)
+      pairingPeer=peer
+    }
+    stage="home"
+    const request=new Request(req.url,{method:req.method,headers,body})
+    const response=await proxy(request,io.env,{native:!owner,signal,background,botLink:true})
+    stage="response"
+    const discard=reply=>{
+      response.body?.cancel().catch(()=>{})
+      return reply
+    }
+    if (tooLarge) return discard(fileTooLarge())
+    if (signal.aborted) return discard(auth && !invite && live()===undefined ? linkReply(403) : powerUnavailable())
+    if (auth && !invite) {
+      if (live()===undefined) return discard(linkReply(403))
+      if (authRefused(response.status) || response.ok) {
+        const revoke=authRefused(response.status) || (sync && link_goodbye(body))
+        if (!link_finish(io,url.origin,auth,revoke)) return discard(linkReply(403))
+        if (revoke) {
+          active.live=null
+          io.abort_revoked_links()
+        }
+      }
+    }
+
+    if (sending && !sync && response.ok) {
+      if (response.status!==200 || response.headers.get("content-type")?.split(";")[0]!=="application/json") {
+        return discard(linkReply(502))
+      }
+      const reply=await jsonReply(response,16*1024)
+      signal.throwIfAborted()
+      if ((owner && !cookie()) ||
+          !link_capture(io,url.origin,approvedCookie,pairingBody,utf8(reply.bytes),revision,spent)) {
+        return linkReply(502)
+      }
+      io.abort_revoked_links()
+      return reply.response
+    }
+    if (unlink && response.ok) {
+      stage="storage"
+      const peer=url.searchParams.get("computer")
+      link_unlink(io,peer ? peer : undefined)
+      io.abort_revoked_links()
+    }
+    if (discovery) {
+      if (response.status!==200) return discard(powerUnavailable())
+      const descriptor=link_discovery(utf8(await jsonBytes(response,16384)))
+      if (!io.controller.link_available(io)) return powerUnavailable()
+      return descriptor ? new Response(descriptor,{headers:{
+        "content-type":"application/json","cache-control":"no-store",
+      }}) : linkReply(404)
+    }
+    if (!response.body) return response
+    if (file && !upload && response.ok && overLimit(response.headers,linkFileLimit)) {
+      return discard(fileTooLarge())
+    }
+    // A held sync is cancellable even after headers. File transfers hold
+    // admission through upload, download, and downstream backpressure.
+    const {readable,writable}=file && !upload && response.ok ? capped(linkFileLimit) : new TransformStream()
+    const reply=new Response(readable,{status:response.status,headers:response.headers})
+    response.body.pipeTo(writable,{signal}).then(release,release)
+    streaming=true
+    return reply
+  } catch {
+    if (tooLarge) return upload ? fileTooLarge() : linkReply(413)
+    if (abort.signal.reason==="revoked" || abort.signal.reason==="expired") return linkReply(403)
+    if (abort.signal.reason!=="asleep" && !req.signal.aborted) {
+      linkWarning(abort.signal.reason==="timeout" ? "timeout" : stage)
+    }
+    return powerUnavailable(abort.signal.reason==="asleep" ? "asleep" : "unconfirmed")
+  } finally {
+    if (!streaming) {
+      abort.abort()
+      release()
+    }
+  }
+}
+
 async function devicesShell(response) {
   const headers=new Headers(response.headers)
   let body=response.body
@@ -460,6 +665,9 @@ async function visit(io, req) {
     return response
   }
   if (route===Route.QuietRead) return quietRead(io,req,url)
+  if ([Route.LinkOwner,Route.LinkInvite,Route.LinkSync,Route.LinkFile,Route.LinkDiscovery].includes(route)) {
+    return botLink(io,req,url,route)
+  }
   if (route===Route.PageFile || route===Route.PageGrant) return pageRead(io,req,url,route===Route.PageFile)
   const redeem = route === Route.DesktopPair
   const desktop = route === Route.Desktop
@@ -510,6 +718,12 @@ async function visit(io, req) {
   if (req.method==="DELETE" && (response.ok || response.status===404) && /^\/api\/auth\/(pairing|sessions)\/[\w-]+$/.test(path)) {
     phone_revoke(io,path,"")
   }
+  if ((desktop || route===Route.Visit) && !auth &&
+      ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
+       (path===sessionPath && authRefused(response.status)))) {
+    link_revoke_owner(io,req.headers.get("cookie") || "")
+    io.abort_revoked_links()
+  }
   if (device && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
       (path==="/api/auth/session" && response.status===401))) phone_revoke(io,path,auth)
   if ((desktop || bookmarkCookieVisit) && ((req.method==="POST" && path==="/api/auth/logout" && response.ok) ||
@@ -552,6 +766,25 @@ export class Home {
     this.storage = ctx.storage
     this.env = env
     this.controller = new Controller()
+    this.linkRequests = new Set()
+    this.linkPairings = new Set()
+  }
+
+  abort_link_sync() {
+    let cancelled=false
+    for (const request of this.linkRequests) {
+      if (request.sync && !request.abort.signal.aborted) {
+        request.abort.abort("asleep")
+        cancelled=true
+      }
+    }
+    return cancelled
+  }
+
+  abort_revoked_links() {
+    for (const {live,abort} of this.linkRequests) {
+      if (live && live()===undefined) abort.abort("revoked")
+    }
   }
 
   nonce() { return crypto.randomUUID().replaceAll("-","") }

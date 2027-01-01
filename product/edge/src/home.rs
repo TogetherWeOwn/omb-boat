@@ -97,10 +97,15 @@ impl Io {
         ))
     }
 
-    pub async fn sleep(&self, until: i64) -> Result<home::SleepDecision> {
+    pub async fn sleep(&self, until: i64) -> Result<Option<home::SleepDecision>> {
         let req = self.signed(|signer, s| signer.sleep(None, s))?;
         let r = self.app(req, until).await?;
-        valid(home::parse_sleep(r.status, &r.body))
+        // The runtime's proxy can refuse before Home sees the signed
+        // request. Stock Home's own conflict carries a JSON busy report.
+        if r.status == 409 && r.body.is_empty() {
+            return Ok(None);
+        }
+        valid(home::parse_sleep(r.status, &r.body)).map(Some)
     }
 
     pub async fn power(&self, until: i64) -> Result<PowerReport> {
