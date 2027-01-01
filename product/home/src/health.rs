@@ -23,27 +23,33 @@ impl Signer<'_> {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Disk {
-    total_bytes: u64,
-    free_bytes: u64,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Clock {
-    error_ms: Option<i64>,
+    pub error_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
 pub struct Health {
-    disk: Option<Disk>,
-    clock: Option<Clock>,
+    pub disk: Option<Disk>,
+    pub clock: Option<Clock>,
     #[serde(skip)]
     booted_at: u64,
 }
 
+impl Health {
+    pub fn from_same_boot(&self, other: &Health) -> bool {
+        self.booted_at == other.booted_at
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum BoxKind {
+pub enum BoxKind {
     Bwrap,
     Gvisor,
     User,
@@ -53,7 +59,7 @@ enum BoxKind {
 // Project only upstream's fixed detection codes. Never echo arbitrary report text.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum BoxReason {
+pub enum BoxReason {
     SwitchedOff,
     NotLinux,
     NoBwrap,
@@ -67,23 +73,23 @@ enum BoxReason {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Seccomp {
+pub enum Seccomp {
     On,
     Off,
     Unsupported,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Hardening {
-    seccomp: Seccomp,
-    hidepid: bool,
+pub struct Hardening {
+    pub seccomp: Seccomp,
+    pub hidepid: bool,
 }
 
 #[derive(Serialize)]
-struct Checks {
-    passed: u32,
-    total: u32,
-    warnings: Option<usize>,
+pub struct Checks {
+    pub passed: u32,
+    pub total: u32,
+    pub warnings: Option<usize>,
 }
 
 // OpenMausBot 0.1.227, shared/bot-sandbox.ts. A truncated, inconsistent or
@@ -114,19 +120,19 @@ fn warning_count(failed: &[String], expected: u32) -> Option<usize> {
 #[derive(Serialize)]
 pub struct Isolation {
     #[serde(rename = "box")]
-    kind: BoxKind,
+    pub kind: BoxKind,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<BoxReason>,
-    checks: Option<Checks>,
-    hardening: Hardening,
+    pub reason: Option<BoxReason>,
+    pub checks: Option<Checks>,
+    pub hardening: Hardening,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Walk {
-    entries: u64,
-    too_deep: u64,
-    unreadable: u64,
+pub struct Walk {
+    pub entries: u64,
+    pub too_deep: u64,
+    pub unreadable: u64,
 }
 
 #[derive(Serialize)]
@@ -135,10 +141,10 @@ pub struct Diagnose {
     #[serde(skip)]
     booted_at: u64,
     pub incomplete: bool,
-    reused: bool,
-    took_ms: u64,
-    available_memory_bytes: u64,
-    walk: Option<Walk>,
+    pub reused: bool,
+    pub took_ms: u64,
+    pub available_memory_bytes: u64,
+    pub walk: Option<Walk>,
 }
 
 impl Diagnose {

@@ -1,7 +1,7 @@
 use std::fs::TryLockError;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use omb_home::health::{self, Diagnose, Health, Isolation};
@@ -84,7 +84,10 @@ impl Reports {
             || self.diagnose.as_ref().and_then(Reading::report).is_some()
         {
             Status::Partial
-        } else if matches!(self.health, Reading::Busy) || matches!(self.isolation, Reading::Busy) {
+        } else if matches!(self.health, Reading::Busy)
+            || matches!(self.isolation, Reading::Busy)
+            || matches!(self.diagnose, Some(Reading::Busy))
+        {
             Status::Busy
         } else {
             Status::Unavailable
@@ -127,7 +130,9 @@ fn inspect(dir: PathBuf, boat: Option<PathBuf>, diagnose: bool) -> Inspection<Re
     let operator = Operator {
         state,
         dir,
-        boat: Boat::open(boat).map_err(unavailable)?,
+        boat: Boat::open(boat)
+            .map_err(unavailable)?
+            .with_timeout(Duration::from_secs(15)),
     };
     let target = Target::new(&operator)?;
     target.check_current(true)?;
@@ -138,14 +143,34 @@ fn inspect(dir: PathBuf, boat: Option<PathBuf>, diagnose: bool) -> Inspection<Re
         target.check_current(false)?;
         let report = target.read(20, Signer::diagnose, health::parse_diagnose)?;
         Some(match (health.report(), report.report()) {
-            (Some(health), Some(diagnose)) if !diagnose.from_same_boot(health) => Reading::Changed,
+            (Some(health), Some(diagnose)) if !diagnose.from_same_boot(health) => {
+                if isolation.report().is_some() {
+                    return Err(Status::Changed);
+                }
+                Reading::Changed
+            }
             _ => report,
         })
     } else {
         None
     };
-    // A reply in flight can outlast an external pause, stop or replacement.
-    target.check_current(false)?;
+    // A reply in flight can outlast an external pause, stop, inbound change or replacement.
+    target.check_current(true)?;
+    // Confirm health and isolation came from the same Home boot when diagnose did not prove it.
+    if let (Some(initial), Some(_)) = (health.report(), isolation.report())
+        && diagnose
+            .as_ref()
+            .and_then(Reading::report)
+            .is_none_or(|report| !report.from_same_boot(initial))
+    {
+        let after = target.read(10, Signer::health, health::parse_health)?;
+        target.check_current(true)?;
+        match after.report() {
+            Some(after) if after.from_same_boot(initial) => (),
+            Some(_) => return Err(Status::Changed),
+            None => return Err(Status::Unavailable),
+        }
+    }
     Ok(Reports {
         health,
         isolation,

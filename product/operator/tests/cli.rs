@@ -139,6 +139,7 @@ impl Lab {
             .current_dir(self.root.path())
             .env("HOME", self.root.path())
             .env("OMB_OPERATOR_FIXTURE", self.root.path())
+            .env("SSLKEYLOGFILE", self.root.path().join("sslkeylog"))
             .env("PATH", std::env::join_paths(path).unwrap())
             .output()
             .unwrap()
@@ -559,6 +560,21 @@ fn health_rejects_malformed_and_interrupted_reports_without_exposing_them() {
             "isolation": {"status": "refused"},
         })
     );
+
+    lab.provider_change(|p| {
+        p["signedReports"]["health"] = json!({"status": 500, "body": {"error": "down"}});
+        p["signedReports"]["box"] = json!({"status": 500, "body": {"error": "down"}});
+        p["signedReports"]["diagnose"] = json!({"status": 503, "body": {"error": "busy"}});
+    });
+    assert_eq!(
+        health_json(lab.cli(&["health", "--diagnose"])),
+        json!({
+            "v": 1, "status": "busy",
+            "health": {"status": "unavailable"},
+            "isolation": {"status": "unavailable"},
+            "diagnose": {"status": "busy"},
+        })
+    );
 }
 
 #[test]
@@ -615,7 +631,11 @@ fn health_skips_an_offline_paused_retired_or_mismatched_runtime() {
 
 #[test]
 fn health_discards_delayed_reports_if_the_home_is_replaced_or_paused_in_flight() {
-    for (kind, status) in [("health", "changed"), ("diagnose", "paused")] {
+    for (kind, status) in [
+        ("health", "changed"),
+        ("diagnose", "paused"),
+        ("box", "unavailable"),
+    ] {
         let lab = signed_home();
         lab.provider_change(|p| p["signedReports"][kind]["wait"] = json!(true));
         std::thread::scope(|scope| {
@@ -632,8 +652,10 @@ fn health_discards_delayed_reports_if_the_home_is_replaced_or_paused_in_flight()
             lab.provider_change(|p| {
                 if status == "changed" {
                     p["boundMachine"] = json!("bx_other");
-                } else {
+                } else if status == "paused" {
                     p["paused"] = json!(true);
+                } else {
+                    p["machines"][0]["inboundAllow"] = json!(["192.0.2.1/32"]);
                 }
             });
             fs::write(lab.root.path().join("release-report"), []).unwrap();
@@ -642,11 +664,36 @@ fn health_discards_delayed_reports_if_the_home_is_replaced_or_paused_in_flight()
                 json!({"v": 1, "status": status})
             );
         });
-        let later_reports = usize::from(kind == "diagnose");
         assert_eq!(lab.count("https:/api/cloud/health"), 1);
-        assert_eq!(lab.count("https:/api/cloud/box"), later_reports);
-        assert_eq!(lab.count("https:/api/cloud/diagnose"), later_reports);
+        assert_eq!(
+            lab.count("https:/api/cloud/box"),
+            usize::from(kind != "health")
+        );
+        assert_eq!(
+            lab.count("https:/api/cloud/diagnose"),
+            usize::from(kind != "health")
+        );
     }
+
+    // A Home restart between health and isolation discards the mixed snapshot.
+    let lab = signed_home();
+    lab.provider_change(|p| p["signedReports"]["box"]["wait"] = json!(true));
+    std::thread::scope(|scope| {
+        let check = scope.spawn(|| lab.cli(&["health"]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while lab.count("signed:waiting:box") == 0 {
+            assert!(std::time::Instant::now() < deadline, "box did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        lab.provider_change(|p| {
+            p["signedReports"]["health"]["body"]["bootedAt"] = json!(1798751209999_u64);
+        });
+        fs::write(lab.root.path().join("release-report"), []).unwrap();
+        assert_eq!(
+            health_json(check.join().unwrap()),
+            json!({"v": 1, "status": "changed"})
+        );
+    });
 }
 
 #[test]

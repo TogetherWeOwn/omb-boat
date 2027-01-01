@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -25,6 +26,7 @@ pub const ACTIONS: &str =
 pub struct Boat {
     program: PathBuf,
     keep: PathBuf,
+    timeout: Option<Duration>,
 }
 
 pub struct StartQuote(Instant);
@@ -308,7 +310,13 @@ impl Boat {
         Ok(Self {
             program: program.unwrap_or_else(|| PathBuf::from("boat")),
             keep: home.join(".local/state/boat-clean/keep"),
+            timeout: None,
         })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     fn output<I, S>(&self, args: I) -> Result<Output>
@@ -316,15 +324,57 @@ impl Boat {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .args(["--org", "personal", "--no-update"])
             .args(args)
             .env_remove("BOAT_API_URL")
             .env_remove("BOAT_API_KEY")
             .env_remove("BOAT_ORG")
-            .stdin(Stdio::null())
-            .output()
-            .context("launch Boat CLI")
+            .stdin(Stdio::null());
+        let Some(timeout) = self.timeout else {
+            return command.output().context("launch Boat CLI");
+        };
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("launch Boat CLI")?;
+        let mut child_stdout = child.stdout.take().context("capture Boat stdout")?;
+        let mut child_stderr = child.stderr.take().context("capture Boat stderr")?;
+        let out_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            child_stdout.read_to_end(&mut buf).map(|_| buf)
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            child_stderr.read_to_end(&mut buf).map(|_| buf)
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().context("wait for Boat CLI")? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!("Boat CLI timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stdout = out_reader
+            .join()
+            .map_err(|_| anyhow!("read Boat stdout"))?
+            .context("read Boat stdout")?;
+        let stderr = err_reader
+            .join()
+            .map_err(|_| anyhow!("read Boat stderr"))?
+            .context("read Boat stderr")?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     fn json(&self, args: &[&str], operation: &str) -> Result<Value> {
@@ -1025,4 +1075,27 @@ fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {
         "Boat key does not have the requested single-machine scope"
     );
     Ok(key_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Boat;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn bounded_output_times_out_a_stalled_boat_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow-boat");
+        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let boat = Boat::open(Some(script))
+            .unwrap()
+            .with_timeout(Duration::from_millis(150));
+        let start = Instant::now();
+        let error = boat.output(["list"]).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
 }

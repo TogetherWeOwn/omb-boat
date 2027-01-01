@@ -326,3 +326,59 @@ fn sleep_consent_needs_a_200_and_an_explicit_ready_answer() {
     );
     assert_eq!(parse_sleep(401, refusal), Err(Error::UnexpectedStatus(401)));
 }
+
+#[test]
+fn exposes_projected_health_isolation_and_diagnose_fields() {
+    use omb_home::health::{BoxKind, BoxReason, Seccomp, parse_box, parse_diagnose, parse_health};
+
+    let health = parse_health(
+        200,
+        &json_bytes(json!({
+            "v": 1, "version": "0.1.227", "at": NOW, "bootedAt": NOW - 5_000,
+            "system": {"disk": {"totalBytes": 1000, "freeBytes": 400}},
+            "clock": {"v": 1, "errorMs": -120, "measuredAt": NOW - 1_000},
+        })),
+    )
+    .unwrap();
+    let disk = health.disk.as_ref().unwrap();
+    assert_eq!(disk.total_bytes, 1000);
+    assert_eq!(disk.free_bytes, 400);
+    assert_eq!(health.clock.as_ref().unwrap().error_ms, Some(-120));
+    assert_eq!(
+        serde_json::to_value(&health).unwrap()["clock"]["errorMs"],
+        -120
+    );
+
+    let isolation = parse_box(
+        200,
+        &json_bytes(json!({
+            "v": 1, "at": NOW, "box": "off", "reason": "userns-refused",
+            "checks": null, "failed": [],
+            "hardening": {"seccomp": "off", "hidepid": false},
+        })),
+    )
+    .unwrap();
+    assert!(matches!(isolation.kind, BoxKind::Off));
+    assert!(matches!(isolation.reason, Some(BoxReason::UsernsRefused)));
+    assert!(isolation.checks.is_none());
+    assert!(matches!(isolation.hardening.seccomp, Seccomp::Off));
+    assert!(!isolation.hardening.hidepid);
+
+    let diagnose = parse_diagnose(
+        200,
+        &json_bytes(json!({
+            "v": 1, "version": "0.1.227", "at": NOW, "bootedAt": NOW - 5_000,
+            "incomplete": false, "reused": true, "tookMs": 42,
+            "disk": {"detail": {"entries": 10, "tooDeep": 1, "unreadable": 0}},
+            "memory": {"availableBytes": 512, "totalBytes": 1024},
+        })),
+    )
+    .unwrap();
+    assert!(diagnose.from_same_boot(&health));
+    assert!(!diagnose.incomplete);
+    assert!(diagnose.reused);
+    assert_eq!(diagnose.took_ms, 42);
+    assert_eq!(diagnose.available_memory_bytes, 512);
+    let walk = diagnose.walk.as_ref().unwrap();
+    assert_eq!((walk.entries, walk.too_deep, walk.unreadable), (10, 1, 0));
+}
