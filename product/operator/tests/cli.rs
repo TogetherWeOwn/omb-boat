@@ -3318,3 +3318,73 @@ fn check_fails_closed_before_home_reads_and_when_verification_inputs_are_missing
     summary(lab.cli(&["check"]), false);
     assert!(!lab.operator.join("operator.lock").exists());
 }
+
+#[test]
+fn confirm_runtime_records_simultaneous_vault_upgrade_and_replays_cleanly() {
+    let lab = Lab::new();
+    let next_runtime = lab.pause_for_runtime_switch();
+    let next_dir = lab.root.path().join("next-vault");
+    fs::create_dir(&next_dir).unwrap();
+    let next_vault = next_dir.join("vault");
+    let mut vault_bytes = fs::read(&lab.vault).unwrap();
+    vault_bytes.extend_from_slice(b"\n# upgraded vault\n");
+    fs::write(&next_vault, &vault_bytes).unwrap();
+    fs::set_permissions(&next_vault, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let live = lab.live_installation();
+    fs::copy(&next_runtime, live.join("bin/omb-runtime")).unwrap();
+    fs::copy(&next_vault, live.join("bin/omb-vault")).unwrap();
+    fs::write(
+        live.join("binaries.sha256"),
+        format!(
+            "{:x}  /home/user/omb/bin/omb-runtime\n{:x}  /home/user/omb/bin/omb-vault\n",
+            Sha256::digest(fs::read(&next_runtime).unwrap()),
+            Sha256::digest(fs::read(&next_vault).unwrap())
+        ),
+    )
+    .unwrap();
+
+    // Without --previous-vault, a changed Vault binary is still rejected.
+    lab.fails(
+        &[
+            "confirm-runtime",
+            "--previous",
+            lab.runtime(),
+            "--runtime",
+            next_runtime.to_str().unwrap(),
+            "--vault",
+            next_vault.to_str().unwrap(),
+            "--confirm-switch",
+        ],
+        "Vault does not match the recorded executable",
+    );
+
+    // With --previous-vault, both old and new Vault verify the pin and the upgrade is recorded.
+    let args = [
+        "confirm-runtime",
+        "--previous",
+        lab.runtime(),
+        "--runtime",
+        next_runtime.to_str().unwrap(),
+        "--previous-vault",
+        lab.vault(),
+        "--vault",
+        next_vault.to_str().unwrap(),
+        "--confirm-switch",
+    ];
+    lab.ok(&args);
+    // Exact replay is idempotent.
+    lab.ok(&args);
+
+    let state: Value =
+        serde_json::from_slice(&fs::read(lab.operator.join("state.json")).unwrap()).unwrap();
+    let recorded = &state["machine"]["binaries"];
+    assert_eq!(
+        recorded["runtime_sha256"],
+        format!("{:x}", Sha256::digest(fs::read(&next_runtime).unwrap()))
+    );
+    assert_eq!(
+        recorded["vault_sha256"],
+        format!("{:x}", Sha256::digest(fs::read(&next_vault).unwrap()))
+    );
+}

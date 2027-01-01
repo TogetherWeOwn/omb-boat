@@ -85,7 +85,10 @@ enum Action {
         /// Trusted copy of the replacement runtime executable.
         #[arg(long)]
         runtime: PathBuf,
-        /// Trusted copy of the unchanged Vault executable.
+        /// Trusted copy of the previously recorded Vault executable when also upgrading Vault.
+        #[arg(long)]
+        previous_vault: Option<PathBuf>,
+        /// Trusted copy of the active or replacement Vault executable.
         #[arg(long)]
         vault: PathBuf,
         /// Confirm the separately approved manual switch.
@@ -1637,11 +1640,12 @@ fn run(cli: Cli) -> Result<()> {
         Action::ConfirmRuntime {
             previous,
             runtime,
+            previous_vault,
             vault,
             confirm_switch,
         } => {
             ensure!(confirm_switch, "runtime switch requires --confirm-switch");
-            operator.confirm_runtime(&previous, &runtime, &vault)?;
+            operator.confirm_runtime(&previous, &runtime, previous_vault.as_deref(), &vault)?;
             "Runtime switch verified and recorded for the paused Home."
         }
         Action::Start => {

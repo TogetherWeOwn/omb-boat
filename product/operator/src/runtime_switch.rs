@@ -17,6 +17,10 @@ pub struct RuntimeSwitch {
     pin: Pin,
     previous_sha256: String,
     runtime_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_vault_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_sha256: Option<String>,
 }
 
 pub(crate) fn executable_digest(path: &Path) -> Result<String> {
@@ -37,7 +41,13 @@ impl Operator {
         Ok(())
     }
 
-    pub fn confirm_runtime(&mut self, previous: &Path, runtime: &Path, vault: &Path) -> Result<()> {
+    pub fn confirm_runtime(
+        &mut self,
+        previous: &Path,
+        runtime: &Path,
+        previous_vault: Option<&Path>,
+        vault: &Path,
+    ) -> Result<()> {
         let machine = self.machine();
         ensure!(
             machine.phase == Phase::Ready,
@@ -72,10 +82,24 @@ impl Operator {
 
         let vault_path = binary(vault)?;
         let vault_sha256 = executable_digest(&vault_path)?;
-        ensure!(
-            vault_sha256 == recorded.vault_sha256,
-            "Vault does not match the recorded executable"
-        );
+        let previous_vault_info = match previous_vault {
+            Some(path) => {
+                let prev_path = binary(path)?;
+                let prev_sha = executable_digest(&prev_path)?;
+                ensure!(
+                    prev_sha != vault_sha256,
+                    "Vault binaries must differ when --previous-vault is provided"
+                );
+                Some((prev_path, prev_sha))
+            }
+            None => {
+                ensure!(
+                    vault_sha256 == recorded.vault_sha256,
+                    "Vault does not match the recorded executable"
+                );
+                None
+            }
+        };
         let local = self.vault(&vault_path);
         let pin = local
             .pin()?
@@ -86,16 +110,30 @@ impl Operator {
             pin,
             previous_sha256,
             runtime_sha256,
+            previous_vault_sha256: previous_vault_info.as_ref().map(|(_, sha)| sha.clone()),
+            vault_sha256: previous_vault_info.as_ref().map(|_| vault_sha256.clone()),
         };
         let replay = recorded.runtime_sha256 == receipt.runtime_sha256
+            && recorded.vault_sha256 == vault_sha256
             && machine.runtime_switch.as_ref() == Some(&receipt);
         ensure!(
             replay || recorded.runtime_sha256 == receipt.previous_sha256,
             "previous runtime does not match the journal or an exact switch receipt"
         );
+        ensure!(
+            replay
+                || previous_vault_info
+                    .as_ref()
+                    .map_or(&vault_sha256, |(_, sha)| sha)
+                    == &recorded.vault_sha256,
+            "previous Vault does not match the journal or an exact switch receipt"
+        );
 
         let edge = self.edge();
         edge.require_paused_head(id, pause_id, &receipt.pin)?;
+        if let Some((prev_path, _)) = &previous_vault_info {
+            self.vault(prev_path).verify(&receipt.pin)?;
+        }
         local.verify(&receipt.pin)?;
         self.check_fences()?;
         let sandbox = self.observed()?;
