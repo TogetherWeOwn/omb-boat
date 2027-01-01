@@ -3,7 +3,9 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import base64
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -440,6 +442,59 @@ def boat():
         die()
 
 
+def signed_report(url, headers, config, state):
+    kind = url.path.removeprefix("/api/cloud/")
+    assert kind in ("health", "box", "diagnose")
+    assert "request" not in config and "data-binary" not in config
+    assert int(config["max-time"]) == (20 if kind == "diagnose" else 10)
+    assert int(config["max-filesize"]) == 128 * 1024
+    assert "--proto" in sys.argv and "=https" in sys.argv
+    assert "SSLKEYLOGFILE" not in os.environ
+    machine = state.get("boundMachine", state["workerMachine"])
+    assert url.hostname == f'{machine.removeprefix("bx_")}-8787.on.boat.dev'
+    assert headers["Cookie"] == "_port_auth=synthetic-cookie:gen17"
+    assert headers["X-Omb-Runtime"] == sandbox_path(machine, "/home/user/omb/runtime.token").read_text()
+    assert headers["accept"] == "application/json"
+    env = dict(line.split("=", 1) for line in sandbox_path(
+        machine, "/home/user/omb/home.env"
+    ).read_text().splitlines())
+    secret = env["OMB_CLOUD_BOOTSTRAP_SECRET"]
+    timestamp = headers["x-omb-cloud-timestamp"]
+    nonce = headers["x-omb-cloud-nonce"]
+    assert abs(int(timestamp) - time.time()) < 30 and len(nonce) == 43
+
+    def base64url(value):
+        return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
+
+    digest = base64url(hashlib.sha256(b"").digest())
+    canonical = f"v1\n{timestamp}\n{nonce}\nGET\n{url.path}\n{digest}".encode()
+    signature = base64url(hmac.digest(secret.encode(), canonical, "sha256"))
+    assert headers["x-omb-cloud-signature"] == f"v1={signature}"
+    nonce_file = ROOT / "report-nonces"
+    seen = nonce_file.read_text().splitlines() if nonce_file.exists() else []
+    assert nonce not in seen
+    with nonce_file.open("a") as out:
+        print(nonce, file=out)
+
+    response = state["signedReports"][kind]
+    if response.get("wait"):
+        log("signed:waiting:" + kind)
+        deadline = time.monotonic() + 5
+        while not (ROOT / "release-report").exists():
+            if time.monotonic() >= deadline:
+                die()
+            time.sleep(0.01)
+    if "raw" in response:
+        print(response["raw"], flush=True)
+    else:
+        reply(response["body"])
+        sys.stdout.flush()
+    if response.get("interrupted"):
+        print("synthetic transport detail must stay private", file=sys.stderr)
+        die()
+    return response.get("status", 200)
+
+
 def curl():
     assert "--disable" in sys.argv and "--noproxy" in sys.argv and "--location" not in sys.argv
     config = [line.split(" = ", 1) for line in sys.stdin.read().splitlines()]
@@ -461,6 +516,8 @@ def curl():
         )
         header_file.write_bytes(b"HTTP/2 302\r\n" + cookie + b"location: /\r\n\r\n")
         status = 302
+    elif url.path.startswith("/api/cloud/"):
+        status = signed_report(url, headers, dict(config), state)
     elif url.path == "/api/health":
         machine = "bx_" + url.hostname.removesuffix("-8787.on.boat.dev")
         assert headers["Cookie"] == "_port_auth=synthetic-cookie:gen17"

@@ -139,6 +139,7 @@ impl Lab {
             .current_dir(self.root.path())
             .env("HOME", self.root.path())
             .env("OMB_OPERATOR_FIXTURE", self.root.path())
+            .env("SSLKEYLOGFILE", self.root.path().join("sslkeylog"))
             .env("PATH", std::env::join_paths(path).unwrap())
             .output()
             .unwrap()
@@ -358,6 +359,341 @@ impl Lab {
         private_json(&path, &key);
         (path, key)
     }
+}
+
+fn signed_home() -> Lab {
+    let lab = Lab::with_app_origin();
+    lab.ok(&lab.install_args("install"));
+    lab.ok(&["start"]);
+    lab.issue();
+    lab.provider_change(|p| {
+        p["signedReports"] = json!({
+            "health": {"body": {
+                "v": 1, "version": "0.1.227", "at": 1798751234567_u64,
+                "bootedAt": 1798751200000_u64,
+                "system": {"disk": {"totalBytes": 1000, "freeBytes": 600}, "eventLogWritable": true},
+                "clock": {"v": 1, "errorMs": -2300, "measuredAt": 1798751234000_u64},
+                "cursor": "private-cursor", "truncated": false,
+                "incidents": [{"botId": "private-bot", "threadId": "private-thread"}],
+            }},
+            "box": {"body": {
+                "v": 1, "at": 1798751234568_u64, "box": "bwrap", "reason": null,
+                "checks": "4/5", "failed": ["private-check"], "boxed": 2,
+                "refused": {"egress": 0, "harness": 0},
+                "broker": {"on": true, "unbrokered": ["private-key-name"]},
+                "hardening": {"seccomp": "on", "hidepid": true, "denied": 1, "flyApiPrivate": true},
+            }},
+            "diagnose": {"body": {
+                "v": 1, "version": "0.1.227", "at": 1798751234570_u64,
+                "bootedAt": 1798751200000_u64, "incomplete": true, "reused": true, "tookMs": 8000,
+                "disk": {"detail": {
+                    "entries": 500, "tooDeep": 2, "unreadable": 1,
+                    "incomplete": true, "stoppedBy": "time", "tookMs": 8000,
+                    "buckets": [{"name": "private-bucket", "path": "/private/path"}],
+                }, "bots": {"shown": [{"id": "private-bot", "name": "private-name"}]}},
+                "memory": {"availableBytes": 2048, "totalBytes": 4096},
+                "failures": [{"code": "private-code"}],
+            }},
+        });
+    });
+    lab
+}
+
+fn health_json(output: Output) -> Value {
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn health_explains_isolation_without_echoing_report_text() {
+    let lab = signed_home();
+    for (reason, expected) in [
+        ("userns-refused", "userns-refused"),
+        ("private-off-reason", "unknown"),
+    ] {
+        lab.provider_change(|p| {
+            let report = &mut p["signedReports"]["box"]["body"];
+            report["box"] = json!("off");
+            report["reason"] = json!(reason);
+            report["checks"] = Value::Null;
+            report["failed"] = json!([]);
+        });
+        let report = health_json(lab.cli(&["health"]));
+        assert_eq!(report["isolation"]["reason"], expected);
+        assert!(report["isolation"]["checks"].is_null());
+        assert!(!report.to_string().contains("private-"));
+    }
+
+    for (failed, warnings) in [
+        (json!(["nested-userns-blocked"]), json!(1)),
+        (json!(["private-check"]), json!(0)),
+        (json!([]), Value::Null),
+        (json!(["hostname-private", "hostname-private"]), Value::Null),
+    ] {
+        lab.provider_change(|p| {
+            let report = &mut p["signedReports"]["box"]["body"];
+            report["box"] = json!("bwrap");
+            report["reason"] = Value::Null;
+            report["checks"] = json!("33/34");
+            report["failed"] = failed;
+        });
+        let report = health_json(lab.cli(&["health"]));
+        assert_eq!(report["isolation"]["checks"]["warnings"], warnings);
+        assert!(report["isolation"].get("reason").is_none());
+        let text = report.to_string();
+        assert!(!text.contains("private-") && !text.contains("nested-userns-blocked"));
+    }
+}
+
+#[test]
+fn health_reads_signed_stock_reports_without_writing_or_diagnosing_by_default() {
+    let lab = signed_home();
+    let calls_path = lab.root.path().join("calls");
+    let initial_calls = fs::read(&calls_path).unwrap().len();
+    let state_path = lab.operator.join("state.json");
+    let state = fs::read(&state_path).unwrap();
+    let mtime = fs::metadata(&state_path).unwrap().modified().unwrap();
+    let provider = lab.provider();
+    let expected = json!({
+        "v": 1, "status": "ok",
+        "health": {
+            "status": "ok", "disk": {"totalBytes": 1000, "freeBytes": 600}, "clock": {"errorMs": -2300},
+        },
+        "isolation": {
+            "status": "ok", "box": "bwrap", "checks": {"passed": 4, "total": 5, "warnings": 0},
+            "hardening": {"seccomp": "on", "hidepid": true},
+        },
+    });
+    assert_eq!(health_json(lab.cli(&["health"])), expected);
+    assert_eq!(health_json(lab.cli(&["health"])), expected);
+    assert_eq!(lab.count("https:/api/cloud/diagnose"), 0);
+
+    let diagnosed = health_json(lab.cli(&["health", "--diagnose"]));
+    assert_eq!(diagnosed["status"], "partial");
+    assert_eq!(diagnosed["health"], expected["health"]);
+    assert_eq!(diagnosed["isolation"], expected["isolation"]);
+    assert_eq!(
+        diagnosed["diagnose"],
+        json!({
+            "status": "ok", "incomplete": true, "reused": true, "tookMs": 8000,
+            "availableMemoryBytes": 2048, "walk": {"entries": 500, "tooDeep": 2, "unreadable": 1},
+        })
+    );
+    assert_eq!(lab.count("https:/api/cloud/diagnose"), 1);
+    assert_eq!(lab.provider(), provider);
+    assert_eq!(fs::read(&state_path).unwrap(), state);
+    assert_eq!(
+        fs::metadata(&state_path).unwrap().modified().unwrap(),
+        mtime
+    );
+    let calls = fs::read_to_string(calls_path).unwrap();
+    assert!(calls[initial_calls..].lines().all(|call| matches!(
+        call,
+        "boat:list"
+            | "boat:network"
+            | "https:/_omb/status"
+            | "https:/api/cloud/health"
+            | "https:/api/cloud/box"
+            | "https:/api/cloud/diagnose"
+    )));
+}
+
+#[test]
+fn health_rejects_malformed_and_interrupted_reports_without_exposing_them() {
+    let lab = signed_home();
+    let stock = lab.provider()["signedReports"].clone();
+    lab.provider_change(|p| {
+        p["signedReports"]["health"]["body"]["v"] = json!(2);
+        p["signedReports"]["box"]["body"]["box"] = json!("private-marker");
+        p["signedReports"]["diagnose"]["raw"] = json!("private oversized reply".repeat(9000));
+    });
+    assert_eq!(
+        health_json(lab.cli(&["health", "--diagnose"])),
+        json!({
+            "v": 1, "status": "unavailable", "health": {"status": "invalid_response"},
+            "isolation": {"status": "invalid_response"}, "diagnose": {"status": "unavailable"},
+        })
+    );
+
+    lab.provider_change(|p| {
+        p["signedReports"] = stock.clone();
+        p["signedReports"]["health"]["interrupted"] = json!(true);
+        p["signedReports"]["box"]["status"] = json!(302);
+        p["signedReports"]["box"]["raw"] = json!("https://private-redirect.example.test/");
+    });
+    assert_eq!(
+        health_json(lab.cli(&["health"])),
+        json!({
+            "v": 1, "status": "unavailable", "health": {"status": "unavailable"},
+            "isolation": {"status": "invalid_response"},
+        })
+    );
+
+    lab.provider_change(|p| {
+        p["signedReports"] = stock;
+        p["signedReports"]["health"]["body"]["clock"] = Value::Null;
+        p["signedReports"]["health"]["body"]["system"]["disk"] = Value::Null;
+        p["signedReports"]["box"] =
+            json!({"status": 503, "body": {"error": "busy", "text": "private"}});
+        p["signedReports"]["diagnose"]["body"]["bootedAt"] = json!(1798751200001_u64);
+    });
+    assert_eq!(
+        health_json(lab.cli(&["health", "--diagnose"])),
+        json!({
+            "v": 1, "status": "partial",
+            "health": {"status": "ok", "clock": null, "disk": null},
+            "isolation": {"status": "busy"}, "diagnose": {"status": "changed"},
+        })
+    );
+
+    lab.provider_change(|p| {
+        p["signedReports"]["health"] = json!({
+            "status": 401, "body": {"error": "stale_request", "clockErrorMs": -31000, "text": "private"},
+        });
+        p["signedReports"]["box"] = json!({"status": 401, "body": {"error": "private"}});
+    });
+    assert_eq!(
+        health_json(lab.cli(&["health"])),
+        json!({
+            "v": 1, "status": "unavailable", "health": {"status": "clock_skew", "errorMs": -31000},
+            "isolation": {"status": "refused"},
+        })
+    );
+
+    lab.provider_change(|p| {
+        p["signedReports"]["health"] = json!({"status": 500, "body": {"error": "down"}});
+        p["signedReports"]["box"] = json!({"status": 500, "body": {"error": "down"}});
+        p["signedReports"]["diagnose"] = json!({"status": 503, "body": {"error": "busy"}});
+    });
+    assert_eq!(
+        health_json(lab.cli(&["health", "--diagnose"])),
+        json!({
+            "v": 1, "status": "busy",
+            "health": {"status": "unavailable"},
+            "isolation": {"status": "unavailable"},
+            "diagnose": {"status": "busy"},
+        })
+    );
+}
+
+#[test]
+fn health_skips_an_offline_paused_retired_or_mismatched_runtime() {
+    let lab = signed_home();
+    let state_path = lab.operator.join("state.json");
+    let state = lab.settings();
+    let provider = lab.provider();
+    let cases = [
+        ("offline", "stopped"),
+        ("busy", "stopping"),
+        ("paused", "worker_paused"),
+        ("changed", "worker_replaced"),
+        ("changed", "boat_replaced"),
+        ("changed", "wrong_origin"),
+        ("changed", "fenced_locally"),
+        ("paused", "paused_locally"),
+        ("unavailable", "pending_activation"),
+        ("unavailable", "inbound_exception"),
+    ];
+    for (status, scenario) in cases {
+        let mut p = provider.clone();
+        let mut s = state.clone();
+        match scenario {
+            "stopped" | "stopping" => p["machines"][0]["state"] = json!(scenario),
+            "worker_paused" => p["paused"] = json!(true),
+            "worker_replaced" => p["boundMachine"] = json!("bx_other"),
+            "boat_replaced" => p["machines"][0]["id"] = json!("bx_other"),
+            "wrong_origin" => p["machines"][0]["subdomain"] = json!("other"),
+            "fenced_locally" => s["machine"]["phase"] = json!("fenced"),
+            "paused_locally" => s["maintenance"] = json!({"state": "requesting"}),
+            "pending_activation" => s["machine"]["activation"] = json!("pending"),
+            "inbound_exception" => p["machines"][0]["inboundAllow"] = json!(["192.0.2.1/32"]),
+            _ => unreachable!(),
+        }
+        lab.set_provider(&p);
+        private_json(&state_path, &s);
+        assert_eq!(
+            health_json(lab.cli(&["health", "--diagnose"])),
+            json!({"v": 1, "status": status}),
+            "{scenario}"
+        );
+    }
+    for path in ["health", "box", "diagnose"] {
+        assert_eq!(lab.count(&format!("https:/api/cloud/{path}")), 0);
+    }
+    let empty = Lab::uninitialized();
+    assert_eq!(
+        health_json(empty.cli(&["health"])),
+        json!({"v": 1, "status": "unavailable"})
+    );
+    assert_eq!(fs::read_dir(&empty.operator).unwrap().count(), 0);
+}
+
+#[test]
+fn health_discards_delayed_reports_if_the_home_is_replaced_or_paused_in_flight() {
+    for (kind, status) in [
+        ("health", "changed"),
+        ("diagnose", "paused"),
+        ("box", "unavailable"),
+    ] {
+        let lab = signed_home();
+        lab.provider_change(|p| p["signedReports"][kind]["wait"] = json!(true));
+        std::thread::scope(|scope| {
+            let check = scope.spawn(|| lab.cli(&["health", "--diagnose"]));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while lab.count(&format!("signed:waiting:{kind}")) == 0 {
+                assert!(std::time::Instant::now() < deadline, "report did not start");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(
+                health_json(lab.cli(&["health"])),
+                json!({"v": 1, "status": "busy"})
+            );
+            lab.provider_change(|p| {
+                if status == "changed" {
+                    p["boundMachine"] = json!("bx_other");
+                } else if status == "paused" {
+                    p["paused"] = json!(true);
+                } else {
+                    p["machines"][0]["inboundAllow"] = json!(["192.0.2.1/32"]);
+                }
+            });
+            fs::write(lab.root.path().join("release-report"), []).unwrap();
+            assert_eq!(
+                health_json(check.join().unwrap()),
+                json!({"v": 1, "status": status})
+            );
+        });
+        assert_eq!(lab.count("https:/api/cloud/health"), 1);
+        assert_eq!(
+            lab.count("https:/api/cloud/box"),
+            usize::from(kind != "health")
+        );
+        assert_eq!(
+            lab.count("https:/api/cloud/diagnose"),
+            usize::from(kind != "health")
+        );
+    }
+
+    // A Home restart between health and isolation discards the mixed snapshot.
+    let lab = signed_home();
+    lab.provider_change(|p| p["signedReports"]["box"]["wait"] = json!(true));
+    std::thread::scope(|scope| {
+        let check = scope.spawn(|| lab.cli(&["health"]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while lab.count("signed:waiting:box") == 0 {
+            assert!(std::time::Instant::now() < deadline, "box did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        lab.provider_change(|p| {
+            p["signedReports"]["health"]["body"]["bootedAt"] = json!(1798751209999_u64);
+        });
+        fs::write(lab.root.path().join("release-report"), []).unwrap();
+        assert_eq!(
+            health_json(check.join().unwrap()),
+            json!({"v": 1, "status": "changed"})
+        );
+    });
 }
 
 #[test]

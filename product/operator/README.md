@@ -107,6 +107,87 @@ Allow the Worker to manage normal wake, stop, and alarms once its key has
 been issued.
 [Stock health response](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/server/index.ts#L12412-L12415)
 
+## Check the active Home
+
+After deploying the current Home's private bindings, run `op health` from
+the owner's control host. It checks the existing operator journal, the
+running owner-labeled Boat, and the active Worker binding. It then uses
+the saved private-port cookie and runtime credential to send separate
+signed GETs for stock Home's health and isolation reports. The command
+checks the binding again between reports and before displaying results.
+
+```sh
+op health
+op health --diagnose
+```
+
+The second command also asks stock Home for a bounded diagnostic scan.
+Use it when the basic report calls for a closer look. Each basic report
+has a 10-second HTTPS budget, and the diagnostic report has 20 seconds.
+Each body is capped at 128 KiB. Binding and Boat checks take additional
+time. Each report request is attempted once against its original origin.
+
+The command prints one JSON object with summary version `v: 1`. Use its
+`status` field for automation. Exit zero means the summary was printed,
+including when Home is offline.
+
+```json
+{
+  "v": 1,
+  "status": "ok",
+  "health": {
+    "status": "ok",
+    "clock": {"errorMs": 12},
+    "disk": {"totalBytes": 10737418240, "freeBytes": 6442450944}
+  },
+  "isolation": {
+    "status": "ok",
+    "box": "bwrap",
+    "checks": {"passed": 5, "total": 5, "warnings": 0},
+    "hardening": {"seccomp": "on", "hidepid": true}
+  }
+}
+```
+
+`ok` means the requested reports were read. Check the fields themselves
+for skew, low disk space, isolation set to `off`, or failed self-checks.
+A positive clock error means Home is behind. A null clock, disk or
+self-check count means the corresponding reading is unavailable. A clock
+with a null `errorMs` has no trusted measurement. With `--diagnose`, a
+successful response also includes available memory and aggregate disk-walk
+counts, plus whether stock marked the scan incomplete or reused a recent
+result. `partial` means some requested data was unavailable or stock
+marked the diagnostic scan incomplete.
+
+When isolation is off, check `isolation.reason`. For example,
+`userns-refused` means the stock Home could not start its sandbox with
+unprivileged user namespaces. A new or unrecognized reason becomes
+`unknown`. The output never includes free-form provider or process messages.
+
+`checks.warnings` counts failures that the
+[pinned upstream policy](https://github.com/milind-soni/OpenMausBot/blob/4e0eaa556301a05f2711eba6f79ff804c23f114c/shared/bot-sandbox.ts#L30-L40)
+treats as warnings. A null count means Home supplied too little or
+inconsistent information to classify every failure. Compare `passed` and
+`total` even if the request succeeded. Investigate every failed check
+before changing process isolation or routing work to Home.
+
+The command opens the existing operator lock read-only and buffers replies
+in memory. Home report traffic goes directly to the private runtime. The
+Worker receives only its existing protected binding status read. Stock
+Home 0.1.227 can write its local storage-history cache while answering
+health or diagnose, and a skewed signed request can trigger its clock
+check.
+
+The summary contains only fixed statuses, measurement fields and counts.
+Disallowed fields such as identifiers, URLs, paths, credentials, names,
+and event records stay out of both success and error output. The binding
+checks can detect a change during a read and discard its result. An
+external lifecycle operation can still begin while a request is in
+flight.
+
+See the [operations troubleshooting table](../../docs/operations.md#troubleshoot-a-failed-step)
+for unavailable or partial results.
+
 ## Export Worker bindings privately
 
 ```sh

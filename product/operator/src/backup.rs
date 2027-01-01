@@ -97,7 +97,7 @@ impl Edge<'_> {
         Ok(PauseReply::Paused(PauseId::try_from(pause_id.to_owned())?))
     }
 
-    fn status<T: DeserializeOwned>(&self) -> Result<T> {
+    pub(crate) fn status<T: DeserializeOwned>(&self) -> Result<T> {
         let auth = format!("Bearer {}", self.export_key);
         Request {
             origin: self.origin,

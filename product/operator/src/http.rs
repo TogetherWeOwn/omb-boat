@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::de::DeserializeOwned;
@@ -66,7 +66,7 @@ pub fn credential(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
 }
 
-fn cookie_value(value: &str) -> bool {
+pub fn cookie_value(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 4096
         && value.bytes().all(|byte| {
@@ -84,13 +84,14 @@ pub struct Request<'a> {
 }
 
 impl Request<'_> {
-    fn send(
+    fn transfer<T>(
         &self,
-        file: &File,
+        output: Stdio,
         max_bytes: u64,
         timeout_seconds: u32,
         headers: Option<&Path>,
-    ) -> Result<u16> {
+        read: impl FnOnce(&mut Child) -> Result<T>,
+    ) -> Result<(u16, T)> {
         let quoted = |value: &str| serde_json::to_string(value).expect("serialize string");
         let mut config = format!(
             "url = {}\nmax-filesize = {max_bytes}\nmax-time = {timeout_seconds}\n",
@@ -129,8 +130,9 @@ impl Request<'_> {
                 "--write-out",
                 "%{stderr}%{http_code}",
             ])
+            .env_remove("SSLKEYLOGFILE")
             .stdin(Stdio::piped())
-            .stdout(Stdio::from(file.try_clone()?))
+            .stdout(output)
             .stderr(Stdio::piped())
             .spawn()
             .context("launch HTTPS transport")?;
@@ -140,6 +142,7 @@ impl Request<'_> {
             .take()
             .context("open HTTPS input")?
             .write_all(config.as_bytes());
+        let body = read(&mut child);
         let reply = child
             .wait_with_output()
             .context("wait for HTTPS transport")?;
@@ -147,10 +150,42 @@ impl Request<'_> {
             written.is_ok() && reply.status.success(),
             "private HTTPS request failed"
         );
-        std::str::from_utf8(&reply.stderr)
+        let status = std::str::from_utf8(&reply.stderr)
             .ok()
             .and_then(|code| code.parse().ok())
-            .context("HTTPS transport did not return a status")
+            .context("HTTPS transport did not return a status")?;
+        Ok((status, body?))
+    }
+
+    fn send(
+        &self,
+        file: &File,
+        max_bytes: u64,
+        timeout_seconds: u32,
+        headers: Option<&Path>,
+    ) -> Result<u16> {
+        let (status, ()) = self.transfer(
+            Stdio::from(file.try_clone()?),
+            max_bytes,
+            timeout_seconds,
+            headers,
+            |_| Ok(()),
+        )?;
+        Ok(status)
+    }
+
+    pub fn response_bytes(&self, max_bytes: u64, timeout_seconds: u32) -> Result<(u16, Vec<u8>)> {
+        self.transfer(Stdio::piped(), max_bytes, timeout_seconds, None, |child| {
+            let mut body = Vec::new();
+            child
+                .stdout
+                .take()
+                .context("open HTTPS output")?
+                .take(max_bytes + 1)
+                .read_to_end(&mut body)?;
+            ensure!(body.len() as u64 <= max_bytes, "private response too large");
+            Ok(body)
+        })
     }
 
     pub fn response<T: DeserializeOwned>(&self) -> Result<(u16, T)> {
@@ -158,15 +193,9 @@ impl Request<'_> {
     }
 
     fn response_with_timeout<T: DeserializeOwned>(&self, timeout_seconds: u32) -> Result<(u16, T)> {
-        let mut file = tempfile::tempfile()?;
-        let status = self.send(&file, 128 * 1024, timeout_seconds, None)?;
-        ensure!(
-            file.metadata()?.len() <= 128 * 1024,
-            "private response too large"
-        );
-        file.rewind()?;
+        let (status, body) = self.response_bytes(128 * 1024, timeout_seconds)?;
         let value =
-            serde_json::from_reader(file).map_err(|_| anyhow!("invalid private HTTP response"))?;
+            serde_json::from_slice(&body).map_err(|_| anyhow!("invalid private HTTP response"))?;
         Ok((status, value))
     }
 

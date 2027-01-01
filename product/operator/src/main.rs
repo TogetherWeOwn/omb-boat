@@ -1,5 +1,6 @@
 mod backup;
 mod boat;
+mod health_check;
 mod http;
 mod private;
 mod renewal;
@@ -90,6 +91,12 @@ enum Action {
     },
     /// Cold start the installed Home and verify app health through the private origin.
     Start,
+    /// Read signed health and isolation reports from the active Home.
+    Health {
+        /// Include stock Home's bounded diagnostic scan.
+        #[arg(long)]
+        diagnose: bool,
+    },
     /// Save a scoped Boat key and the Worker bindings to a private file.
     Bindings {
         #[arg(long)]
@@ -1456,16 +1463,9 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
-    ensure!(
-        cli.state_dir.is_absolute(),
-        "operator directory must be absolute"
-    );
-    private::directory(&cli.state_dir)?;
-    let _lock = private::lock(&cli.state_dir)?;
-    let path = cli.state_dir.join("state.json");
-    let mut state = if path.try_exists()? {
-        let state: State = private::read(&path)?;
+fn load_state(path: &Path) -> Result<Option<State>> {
+    if path.try_exists()? {
+        let state: State = private::read(path)?;
         ensure!(
             matches!(state.version, 1 | 2),
             "unsupported operator journal version"
@@ -1485,10 +1485,24 @@ fn run(cli: Cli) -> Result<()> {
                     && state.machine.fence_keys == Some(FenceKeys::Retired)),
             "inconsistent Worker stop journal"
         );
-        Some(state)
+        Ok(Some(state))
     } else {
-        None
-    };
+        Ok(None)
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if let Action::Health { diagnose } = cli.action {
+        return health_check::run(cli.state_dir, cli.boat, diagnose);
+    }
+    ensure!(
+        cli.state_dir.is_absolute(),
+        "operator directory must be absolute"
+    );
+    private::directory(&cli.state_dir)?;
+    let _lock = private::lock(&cli.state_dir)?;
+    let path = cli.state_dir.join("state.json");
+    let mut state = load_state(&path)?;
     if let Action::Init { config, vault } = &cli.action {
         let settings: Settings = private::read(config)?;
         settings.validate()?;
@@ -1565,6 +1579,7 @@ fn run(cli: Cli) -> Result<()> {
             operator.start()?;
             "Private Home readiness verified."
         }
+        Action::Health { .. } => unreachable!(),
         Action::Bindings {
             approved_private_deployment,
             key_file,

@@ -183,6 +183,12 @@ supervisor start receipt alone does not establish app readiness. The app
 must answer `GET /api/health` through the authenticated private hop with
 `{"app":"openmausbot"}`.
 
+After private bindings are deployed, the owner can run `op health` for a
+minimal signed check of the active Home's clock, volume and isolation.
+`op health --diagnose` also asks Home for its bounded diagnostic scan.
+See the [operator health check](../product/operator/README.md#check-the-active-home)
+for output, privacy, and the stock app's local cache behavior.
+
 The first `bindings` command writes `key-request.json`. Read the name,
 sandbox ID, actions and 30-day expiry privately. Use an owner-authorized
 personal Boat session to issue exactly that key. Set the example variables
@@ -673,6 +679,8 @@ before reopening access.
 | `inbound_closed` on file upload | For an approved retry of the same `install` or `recover`, use `--transfer-source-ipv4` with the single IPv4 address Boat sees for the control host. This temporary SCP exception requires fully enforced Boat-only inbound with an empty direct allowlist first. After interruption, rerun with the same journal and binaries. Confirm the exception is closed before restore or startup. If unrelated entries appear, retain them and reconcile the policy before proceeding. |
 | SSH reports a ControlPath too long | Use a shorter private path to the same dedicated CLI home and hold file, preserving permissions and credentials. Retry the same install on the same recorded sandbox. A dedicated CLI home whose SSH socket path exceeded the 108-byte Unix socket limit caused a transfer failure that was resolved this way. |
 | Boat is ready but the bookmark is waiting | Allow the cold Docker budget. Inspect the protected `/home/user/omb/runtime-state/runtime.log`, the pinned image pull and authenticated health privately. The bookmark refreshes HTML every three seconds while starting and shares a seven-minute readiness window. Check Boat and scoped-key validity before issuing any new operation. |
+| `op health` says `offline`, `busy`, `paused`, or `changed` | `offline` means Boat reported a stopped or archived sandbox. For `busy`, let the operator command, Boat transition, or stock read limit clear before retrying. For `paused` or `changed`, reconcile the recorded maintenance or replacement privately before using the check again. |
+| `op health` says `partial` or `unavailable` | If no report fields are present, verify the private journal, current binding, Boat-only inbound policy and running Home. For `refused`, check the saved private-port and runtime credentials and the current bootstrap configuration privately. For `clock_skew`, compare the control host and Home clocks. `unsupported` means an endpoint refused the method or was absent. `invalid_response` means an unexpected HTTP status or an invalid report. A generic timeout or 503 leaves availability unknown. |
 | App returns 503 during capture, or never thaws | Check the freeze lease and Boat state. The runtime watchdog thaws on expiry. A supervisor restart reconciles its on-disk lease. The Worker thaws the matching lease on cancellation or wake. Before sending traffic, verify that the runtime and stock power are ready. Never force a stop or manually unpause during an in-flight backup decision. |
 | No alarm, missed wake or rejected stop | Compare the alarm and UTC clock with the final consent deadline, the Worker's stored state and provider wake and stop receipts. A null deadline has no scheduled workload wake. Check account limits and any paused state, then let the control loop reconcile. Keep the release hold if the unattended workload has no persisted receipt. |
 | Archive too large, interrupted transfer, or restore reply lost | Keep earlier pins, ciphertext, private staging and the journal. Retry an export in the same operator directory. Retry a lost restore or publication reply with the same journal and binaries. The operator can reconcile a completed tree against the recorded staging identity and final device and inode. Keep the target offline until that readback succeeds. |

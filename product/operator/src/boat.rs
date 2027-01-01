@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -25,6 +26,7 @@ pub const ACTIONS: &str =
 pub struct Boat {
     program: PathBuf,
     keep: PathBuf,
+    timeout: Option<Duration>,
 }
 
 pub struct StartQuote(Instant);
@@ -83,6 +85,16 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
+    pub fn matches_runtime_origin(&self, origin: &str) -> bool {
+        !self.subdomain.is_empty()
+            && self.subdomain.len() <= 58
+            && self
+                .subdomain
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && origin == format!("https://{}-8787.on.boat.dev", self.subdomain)
+    }
+
     pub fn running(&self) -> bool {
         matches!(self.state.as_str(), "ready" | "running" | "idle")
             && self.stop.as_ref().is_none_or(|stop| {
@@ -298,7 +310,13 @@ impl Boat {
         Ok(Self {
             program: program.unwrap_or_else(|| PathBuf::from("boat")),
             keep: home.join(".local/state/boat-clean/keep"),
+            timeout: None,
         })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     fn output<I, S>(&self, args: I) -> Result<Output>
@@ -306,15 +324,67 @@ impl Boat {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .args(["--org", "personal", "--no-update"])
             .args(args)
             .env_remove("BOAT_API_URL")
             .env_remove("BOAT_API_KEY")
             .env_remove("BOAT_ORG")
-            .stdin(Stdio::null())
-            .output()
-            .context("launch Boat CLI")
+            .stdin(Stdio::null());
+        let Some(timeout) = self.timeout else {
+            return command.output().context("launch Boat CLI");
+        };
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("launch Boat CLI")?;
+        let mut child_stdout = child.stdout.take().context("capture Boat stdout")?;
+        let mut child_stderr = child.stderr.take().context("capture Boat stderr")?;
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out_tx.send(child_stdout.read_to_end(&mut buf).map(|_| buf));
+        });
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_tx.send(child_stderr.read_to_end(&mut buf).map(|_| buf));
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().context("wait for Boat CLI")? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!("Boat CLI timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let collect = |rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+                       stream: &str|
+         -> Result<Vec<u8>> {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(result) => result.with_context(|| format!("read Boat {stream}")),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(anyhow!("Boat CLI timed out"))
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(anyhow!("read Boat {stream}"))
+                }
+            }
+        };
+        let stdout = collect(out_rx, "stdout")?;
+        let stderr = collect(err_rx, "stderr")?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     fn json(&self, args: &[&str], operation: &str) -> Result<Value> {
@@ -712,7 +782,7 @@ impl Boat {
         let origin = url.origin().ascii_serialization();
         https_origin(&origin)?;
         ensure!(
-            origin == format!("https://{}-8787.on.boat.dev", sandbox.subdomain)
+            sandbox.matches_runtime_origin(&origin)
                 && url.path() == "/"
                 && url.fragment().is_none()
                 && url.username().is_empty()
@@ -1015,4 +1085,32 @@ fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {
         "Boat key does not have the requested single-machine scope"
     );
     Ok(key_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Boat;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn bounded_output_times_out_stalled_children_and_open_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("slow-boat", "#!/bin/sh\nexec sleep 30\n"),
+            ("leaky-boat", "#!/bin/sh\n(sleep 2) &\nexit 0\n"),
+        ] {
+            let script = dir.path().join(name);
+            fs::write(&script, body).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let boat = Boat::open(Some(script))
+                .unwrap()
+                .with_timeout(Duration::from_millis(150));
+            let start = Instant::now();
+            let error = boat.output(["list"]).unwrap_err();
+            assert!(error.to_string().contains("timed out"), "{name}: {error}");
+            assert!(start.elapsed() < Duration::from_secs(1), "{name}");
+        }
+    }
 }

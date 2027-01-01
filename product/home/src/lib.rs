@@ -1,4 +1,5 @@
 mod browser;
+pub mod health;
 mod power;
 
 pub use browser::{
@@ -179,7 +180,11 @@ fn read_ok<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Error> {
 }
 
 fn read_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
-    if body.len() > 64 * 1024
+    read_bounded_object(body, 64 * 1024)
+}
+
+fn read_bounded_object<T: DeserializeOwned>(body: &[u8], max_bytes: usize) -> Result<T, Error> {
+    if body.len() > max_bytes
         || body
             .iter()
             .find(|byte| !byte.is_ascii_whitespace())
