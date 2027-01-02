@@ -1,0 +1,633 @@
+#!/usr/bin/env node
+import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { createHash, randomBytes } from "node:crypto"
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import http from "node:http"
+import { homedir, tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import tls from "node:tls"
+import { fileURLToPath } from "node:url"
+import {
+  captureAriaSnapshot,
+  captureScreenshot,
+  clickElement,
+  createTab,
+  fillElement,
+  gotoPage,
+  readInputValue,
+  readPageState,
+  reloadPage,
+  resolveTabTargetId,
+  selectOption,
+  waitCondition,
+} from "./lib/cdp.mjs"
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
+const REPO_DIR = resolve(SCRIPT_DIR, "../../../..")
+const EDGE_DIR = join(REPO_DIR, "product/edge")
+const VAULT_MANIFEST = join(REPO_DIR, "product/vault/Cargo.toml")
+
+function fail(message) {
+  console.error(`control-omb-boat: ${message}`)
+  process.exit(1)
+}
+
+function sha256File(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex")
+}
+
+function parseFlags(argv) {
+  const positionals = []
+  const flags = {}
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1))
+      break
+    }
+    if (!token.startsWith("--")) {
+      positionals.push(token)
+      continue
+    }
+    const key = token.slice(2)
+    const next = argv[i + 1]
+    if (next === undefined || next.startsWith("--")) {
+      flags[key] = true
+    } else if (key === "header") {
+      flags.header = flags.header || []
+      flags.header.push(next)
+      i++
+    } else {
+      flags[key] = next
+      i++
+    }
+  }
+  return { positionals, flags }
+}
+
+function resolveRunDir(flags) {
+  const dir = flags["run-dir"] || process.env.OMB_VERIFY_RUN_DIR
+  if (!dir) fail("Set OMB_VERIFY_RUN_DIR or pass --run-dir <path>")
+  return resolve(dir)
+}
+
+function loadState(runDir) {
+  const path = join(runDir, "state.json")
+  if (!existsSync(path)) fail(`No verification instance at ${runDir}. Run launch first.`)
+  return JSON.parse(readFileSync(path, "utf8"))
+}
+
+function findChrome() {
+  if (process.env.OMB_VERIFY_CHROME && existsSync(process.env.OMB_VERIFY_CHROME)) {
+    return process.env.OMB_VERIFY_CHROME
+  }
+  const pwCache = join(homedir(), ".cache/ms-playwright")
+  if (existsSync(pwCache)) {
+    const entries = readdirSync(pwCache).sort().reverse()
+    for (const entry of entries) {
+      for (const rel of [
+        join(entry, "chrome-linux64/chrome"),
+        join(entry, "chrome-headless-shell-linux64/chrome-headless-shell"),
+      ]) {
+        const candidate = join(pwCache, rel)
+        if (existsSync(candidate)) return candidate
+      }
+    }
+  }
+  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
+    const which = spawnSync("which", [name], { encoding: "utf8" })
+    if (which.status === 0 && which.stdout.trim()) return which.stdout.trim()
+  }
+  fail("No Chromium binary found. Set OMB_VERIFY_CHROME or install Playwright Chromium.")
+}
+
+function newestMtime(dir) {
+  let latest = 0
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) latest = Math.max(latest, newestMtime(full))
+    else latest = Math.max(latest, statSync(full).mtimeMs)
+  }
+  return latest
+}
+
+function ensureEdgeBuilt(rebuild) {
+  if (!existsSync(join(EDGE_DIR, "node_modules/miniflare/dist/src/index.js"))) {
+    execFileSync("npm", ["ci", "--ignore-scripts"], { cwd: EDGE_DIR, stdio: "inherit" })
+  }
+  const wasmPath = join(EDGE_DIR, "pkg/omb_edge_bg.wasm")
+  const homeDir = join(REPO_DIR, "product/home")
+  const latestSource = Math.max(
+    newestMtime(join(EDGE_DIR, "src")),
+    statSync(join(EDGE_DIR, "Cargo.toml")).mtimeMs,
+    newestMtime(join(homeDir, "src")),
+    statSync(join(homeDir, "Cargo.toml")).mtimeMs
+  )
+  const stale = rebuild || !existsSync(wasmPath) || latestSource > statSync(wasmPath).mtimeMs
+  if (stale) {
+    execFileSync(join(EDGE_DIR, "build.sh"), [], {
+      cwd: EDGE_DIR,
+      env: { ...process.env, CARGO_TARGET_DIR: join(EDGE_DIR, "target") },
+      stdio: "inherit",
+    })
+  }
+}
+
+function resolveVaultBinary(rebuild) {
+  const meta = JSON.parse(
+    execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps", "--manifest-path", VAULT_MANIFEST], {
+      encoding: "utf8",
+    })
+  )
+  const targetDir = meta.target_directory
+  const releaseBin = join(targetDir, "release/omb-vault")
+  const debugBin = join(targetDir, "debug/omb-vault")
+  const vaultSrcLatest = Math.max(
+    newestMtime(join(REPO_DIR, "product/vault/src")),
+    statSync(VAULT_MANIFEST).mtimeMs
+  )
+  if (!rebuild && existsSync(releaseBin) && statSync(releaseBin).mtimeMs >= vaultSrcLatest) {
+    return releaseBin
+  }
+  if (rebuild || !existsSync(debugBin) || vaultSrcLatest > statSync(debugBin).mtimeMs) {
+    execFileSync("cargo", ["build", "--locked", "--manifest-path", VAULT_MANIFEST], { stdio: "inherit" })
+  }
+  if (!existsSync(debugBin)) fail(`omb-vault binary missing at ${debugBin}`)
+  return debugBin
+}
+
+async function controlRequest(state, method, path, body) {
+  const res = await fetch(`http://127.0.0.1:${state.controlPort}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${state.controlToken}`,
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  if (!res.ok) throw new Error(`Control ${method} ${path} failed with ${res.status}`)
+  return res.json()
+}
+
+function proxyHttpsRequest(state, { method = "GET", url, headers = {}, body }) {
+  const parsed = new URL(url)
+  const host = parsed.hostname
+  const pathWithQuery = parsed.pathname + parsed.search
+  return new Promise((resolvePromise, reject) => {
+    const connectReq = http.request({
+      host: "127.0.0.1",
+      port: state.proxyPort,
+      method: "CONNECT",
+      path: `${host}:443`,
+    })
+    connectReq.on("error", reject)
+    connectReq.on("connect", (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy()
+        return reject(new Error(`CONNECT ${host}:443 rejected with ${res.statusCode}`))
+      }
+      const tlsSocket = tls.connect({
+        socket,
+        servername: host,
+        ca: readFileSync(state.certPath),
+      })
+      tlsSocket.on("error", reject)
+      tlsSocket.on("secureConnect", () => {
+        const bodyBuf = body === undefined ? null : Buffer.from(body, "utf8")
+        const reqHeaders = { Host: host, Connection: "close", ...headers }
+        if (bodyBuf && !Object.keys(reqHeaders).some(k => k.toLowerCase() === "content-length")) {
+          reqHeaders["Content-Length"] = String(bodyBuf.length)
+        }
+        let raw = `${method} ${pathWithQuery} HTTP/1.1\r\n`
+        for (const [k, v] of Object.entries(reqHeaders)) raw += `${k}: ${v}\r\n`
+        raw += "\r\n"
+        tlsSocket.write(raw)
+        if (bodyBuf) tlsSocket.write(bodyBuf)
+      })
+      const chunks = []
+      tlsSocket.on("data", c => chunks.push(c))
+      tlsSocket.on("end", () => {
+        const full = Buffer.concat(chunks)
+        const sep = full.indexOf("\r\n\r\n")
+        if (sep === -1) return reject(new Error("Malformed HTTP response"))
+        const head = full.subarray(0, sep).toString("latin1").split("\r\n")
+        const status = Number(head[0].split(" ")[1])
+        const resHeaders = {}
+        for (const line of head.slice(1)) {
+          const idx = line.indexOf(":")
+          if (idx === -1) continue
+          const key = line.slice(0, idx).trim().toLowerCase()
+          const val = line.slice(idx + 1).trim()
+          if (resHeaders[key] === undefined) resHeaders[key] = val
+          else if (Array.isArray(resHeaders[key])) resHeaders[key].push(val)
+          else resHeaders[key] = [resHeaders[key], val]
+        }
+        let payload = full.subarray(sep + 4)
+        if (resHeaders["transfer-encoding"] === "chunked") {
+          const decoded = []
+          let pos = 0
+          while (pos < payload.length) {
+            const nl = payload.indexOf("\r\n", pos)
+            if (nl === -1) break
+            const len = parseInt(payload.subarray(pos, nl).toString("ascii").split(";")[0], 16)
+            if (!len) break
+            decoded.push(payload.subarray(nl + 2, nl + 2 + len))
+            pos = nl + 2 + len + 2
+          }
+          payload = Buffer.concat(decoded)
+        }
+        resolvePromise({ status, headers: resHeaders, body: payload.toString("utf8") })
+      })
+    })
+    connectReq.end()
+  })
+}
+
+function processMatchesRun(pid, runDir) {
+  try {
+    const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ")
+    return cmdline.includes(runDir)
+  } catch {
+    return false
+  }
+}
+
+async function cmdLaunch(flags) {
+  const runId = randomBytes(4).toString("hex")
+  const runDir = resolve(flags["run-dir"] || process.env.OMB_VERIFY_RUN_DIR || join(tmpdir(), `omb-boat-verify-${runId}`))
+  const evidenceDir = resolve(
+    flags["evidence-dir"] || process.env.OMB_VERIFY_EVIDENCE_DIR || join(tmpdir(), `omb-boat-evidence-${runId}`)
+  )
+  if (evidenceDir === runDir || evidenceDir.startsWith(runDir + "/")) {
+    fail("Evidence directory must sit outside the disposable run directory so cleanup never deletes proof.")
+  }
+  if (existsSync(join(runDir, "state.json"))) {
+    fail(`Run directory already has an active state.json at ${runDir}. Run cleanup first or use a fresh --run-dir.`)
+  }
+  const chromeBin = findChrome()
+  ensureEdgeBuilt(Boolean(flags.rebuild))
+  const vaultBin = resolveVaultBinary(Boolean(flags.rebuild))
+
+  mkdirSync(runDir, { recursive: true, mode: 0o700 })
+  mkdirSync(evidenceDir, { recursive: true, mode: 0o755 })
+  const logPath = join(runDir, "server.log")
+  const logFd = openSync(logPath, "a", 0o600)
+
+  const child = spawn(process.execPath, [
+    join(SCRIPT_DIR, "lib/server.mjs"),
+    "--run-dir", runDir,
+    "--evidence-dir", evidenceDir,
+    "--repo", REPO_DIR,
+    "--chrome", chromeBin,
+    "--vault", vaultBin,
+  ], {
+    cwd: runDir,
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+  })
+  child.unref()
+
+  const statePath = join(runDir, "state.json")
+  const deadline = Date.now() + 25_000
+  while (!existsSync(statePath) && Date.now() < deadline) {
+    try { process.kill(child.pid, 0) } catch {
+      const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : ""
+      fail(`Verification server exited before becoming ready:\n${log}`)
+    }
+    await new Promise(r => setTimeout(r, 150))
+  }
+  if (!existsSync(statePath)) {
+    try { process.kill(child.pid, "SIGTERM") } catch {}
+    const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : ""
+    fail(`Verification server timed out waiting for state.json:\n${log}`)
+  }
+
+  const state = loadState(runDir)
+  const check = await runDoctor(state)
+  if (!check.ok) fail(`Doctor failed right after launch: ${JSON.stringify(check)}`)
+  console.log(JSON.stringify({
+    ok: true,
+    runDir: state.runDir,
+    evidenceDir: state.evidenceDir,
+    primaryOrigin: state.primaryOrigin,
+    bookmarkOrigin: state.bookmarkOrigin,
+    boatMachineId: state.boatMachineId,
+    proxyPort: state.proxyPort,
+    serverPid: state.serverPid,
+    chromePid: state.chromePid,
+    vaultBin: state.vaultBin,
+    build: state.build,
+  }, null, 2))
+}
+
+async function runDoctor(state) {
+  const issues = []
+  if (!processMatchesRun(state.serverPid, state.runDir)) {
+    issues.push(`server PID ${state.serverPid} is not running for ${state.runDir}`)
+  }
+  if (!processMatchesRun(state.chromePid, state.runDir)) {
+    issues.push(`Chrome PID ${state.chromePid} is not running for ${state.runDir}`)
+  }
+  const currentHead = execFileSync("git", ["-C", state.repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()
+  const currentWasm = sha256File(join(state.repoDir, "product/edge/pkg/omb_edge_bg.wasm"))
+  const currentWorker = sha256File(join(state.repoDir, "product/edge/worker.mjs"))
+  if (currentHead !== state.build.gitHead) issues.push(`git HEAD changed (${state.build.gitHead} -> ${currentHead})`)
+  if (currentWasm !== state.build.wasmSha256) issues.push("omb_edge_bg.wasm changed since launch")
+  if (currentWorker !== state.build.workerSha256) issues.push("worker.mjs changed since launch")
+
+  let health = null
+  try {
+    health = await controlRequest(state, "GET", "/health")
+    if (!health.ok || health.serverPid !== state.serverPid || !health.chromeAlive) {
+      issues.push("control health reported unhealthy process")
+    }
+  } catch (err) {
+    issues.push(`control health failed: ${err.message}`)
+  }
+
+  let callsBefore = 0
+  let callsAfter = 0
+  let statusBody = null
+  try {
+    callsBefore = (await controlRequest(state, "GET", "/calls?target=boat")).calls.length
+    const res = await proxyHttpsRequest(state, {
+      method: "GET",
+      url: `${state.primaryOrigin}/_omb/status`,
+      headers: { authorization: `Bearer ${state.exportKey}` },
+    })
+    callsAfter = (await controlRequest(state, "GET", "/calls?target=boat")).calls.length
+    if (res.status !== 200) issues.push(`/_omb/status returned ${res.status}`)
+    else {
+      statusBody = JSON.parse(res.body)
+      if (statusBody.boatMachineId !== state.boatMachineId) {
+        issues.push(`unexpected boatMachineId ${statusBody.boatMachineId}`)
+      }
+    }
+    if (callsAfter !== callsBefore) {
+      issues.push(`read-only doctor caused ${callsAfter - callsBefore} outbound Boat call(s)`)
+    }
+  } catch (err) {
+    issues.push(`/_omb/status check failed: ${err.message}`)
+  }
+
+  const vaultCheck = spawnSync(state.vaultBin, ["--version"], { encoding: "utf8" })
+  if (vaultCheck.status !== 0) issues.push(`omb-vault --version failed (${vaultCheck.status})`)
+
+  return {
+    ok: issues.length === 0,
+    runDir: state.runDir,
+    evidenceDir: state.evidenceDir,
+    primaryOrigin: state.primaryOrigin,
+    bookmarkOrigin: state.bookmarkOrigin,
+    proxyPort: state.proxyPort,
+    serverPid: state.serverPid,
+    chromePid: state.chromePid,
+    build: state.build,
+    status: statusBody,
+    boatCallsDelta: callsAfter - callsBefore,
+    vaultVersion: vaultCheck.stdout.trim(),
+    issues,
+  }
+}
+
+async function cmdDoctor(flags) {
+  const state = loadState(resolveRunDir(flags))
+  const report = await runDoctor(state)
+  console.log(JSON.stringify(report, null, 2))
+  if (!report.ok) process.exit(1)
+}
+
+async function cmdBrowser(positionals, flags) {
+  const state = loadState(resolveRunDir(flags))
+  const tab = flags.tab || "default"
+  const action = positionals[0]
+  if (!action) fail("browser requires an action: goto|reload|click|fill|select|wait|value|snapshot|screenshot|passkey|tab|state")
+
+  let result
+  if (action === "goto") {
+    const url = positionals[1]
+    if (!url) fail("browser goto requires a URL")
+    result = await gotoPage(state, tab, url)
+  } else if (action === "reload") {
+    result = await reloadPage(state, tab)
+  } else if (action === "click") {
+    result = await clickElement(
+      state,
+      tab,
+      { role: flags.role, name: flags.name, label: flags.label },
+      { acceptDialog: Boolean(flags["accept-dialog"]) }
+    )
+  } else if (action === "fill") {
+    const value = flags["owner-key"] ? state.ownerKey : flags.value
+    if (value === undefined) fail("browser fill requires --value <text> or --owner-key")
+    result = await fillElement(state, tab, { role: flags.role, name: flags.name, label: flags.label }, String(value))
+  } else if (action === "select") {
+    if (flags.value === undefined) fail("browser select requires --value <option>")
+    result = await selectOption(state, tab, { role: flags.role, name: flags.name, label: flags.label }, String(flags.value))
+  } else if (action === "wait") {
+    result = await waitCondition(state, tab, {
+      text: flags.text,
+      role: flags.role,
+      name: flags.name,
+      label: flags.label,
+      urlContains: flags.url,
+      timeoutMs: flags.timeout ? Number(flags.timeout) : 10_000,
+    })
+  } else if (action === "value") {
+    result = await readInputValue(state, tab, { role: flags.role, name: flags.name, label: flags.label })
+  } else if (action === "snapshot") {
+    const snap = await captureAriaSnapshot(state, tab, flags.out)
+    console.log(snap.snapshot)
+    return
+  } else if (action === "screenshot") {
+    result = await captureScreenshot(state, tab, flags.out)
+  } else if (action === "passkey") {
+    if (positionals[1] !== "enable") fail("browser passkey supports: enable")
+    const targetId = await resolveTabTargetId(state, tab)
+    result = await controlRequest(state, "POST", "/passkey", { targetId })
+  } else if (action === "tab") {
+    if (positionals[1] !== "new" || !positionals[2]) fail("browser tab supports: new <name> [--isolated] [--desktop-bridge]")
+    result = await createTab(state, positionals[2], {
+      isolated: Boolean(flags.isolated),
+      desktopBridge: Boolean(flags["desktop-bridge"]),
+    })
+  } else if (action === "state") {
+    result = await readPageState(state, tab)
+  } else {
+    fail(`Unknown browser action: ${action}`)
+  }
+  console.log(JSON.stringify(result, null, 2))
+}
+
+async function cmdHttp(positionals, flags) {
+  const state = loadState(resolveRunDir(flags))
+  const [method, url] = positionals
+  if (!method || !url) fail("http requires <METHOD> <URL>")
+  const headers = {}
+  for (const h of flags.header || []) {
+    const idx = h.indexOf(":")
+    if (idx === -1) fail(`Invalid --header value: ${h}`)
+    headers[h.slice(0, idx).trim()] = h.slice(idx + 1).trim()
+  }
+  if (flags.auth === "export") headers.Authorization = `Bearer ${state.exportKey}`
+  if (flags["login-cookie"]) {
+    const site = new URL(url).origin
+    const loginRes = await proxyHttpsRequest(state, {
+      method: "POST",
+      url: `${site}/_omb/login`,
+      headers: {
+        Origin: site,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: `key=${encodeURIComponent(state.ownerKey)}`,
+    })
+    const cookie = Array.isArray(loginRes.headers["set-cookie"])
+      ? loginRes.headers["set-cookie"][0]
+      : loginRes.headers["set-cookie"]
+    if (!cookie) fail(`Owner login failed with status ${loginRes.status}`)
+    headers.Cookie = cookie.split(";")[0]
+  }
+  const reply = await proxyHttpsRequest(state, { method: method.toUpperCase(), url, headers, body: flags.body })
+  const sensitiveReq = new Set(["authorization", "cookie", "x-omb-runtime", "x-omb-computer-secret"])
+  const redactedHeaders = Object.fromEntries(
+    Object.entries(headers).map(([k, v]) => [k, sensitiveReq.has(k.toLowerCase()) ? "[REDACTED]" : v])
+  )
+  const redactedResHeaders = Object.fromEntries(
+    Object.entries(reply.headers).map(([k, v]) => [k, k.toLowerCase() === "set-cookie" ? "[REDACTED]" : v])
+  )
+  const record = {
+    request: { method: method.toUpperCase(), url, headers: redactedHeaders },
+    response: { ...reply, headers: redactedResHeaders },
+  }
+  if (flags.out) {
+    mkdirSync(dirname(flags.out), { recursive: true })
+    writeFileSync(flags.out, JSON.stringify(record, null, 2) + "\n", "utf8")
+  }
+  console.log(JSON.stringify(record, null, 2))
+}
+
+async function cmdBoundary(positionals, flags) {
+  const state = loadState(resolveRunDir(flags))
+  const action = positionals[0]
+  if (action === "calls") {
+    const q = new URLSearchParams()
+    if (flags.target) q.set("target", flags.target)
+    if (flags.since) q.set("since", flags.since)
+    const data = await controlRequest(state, "GET", `/calls?${q.toString()}`)
+    if (flags.out) {
+      mkdirSync(dirname(flags.out), { recursive: true })
+      writeFileSync(flags.out, JSON.stringify(data, null, 2) + "\n", "utf8")
+    }
+    console.log(JSON.stringify(data, null, 2))
+    return
+  }
+  if (action === "scenario") {
+    const patch = {}
+    if (flags["home-ready"] !== undefined) patch.homeReady = flags["home-ready"] === "true"
+    if (flags.idle !== undefined) patch.idle = flags.idle === "true"
+    if (flags.busy !== undefined) patch.busy = String(flags.busy).split(",").map(s => s.trim()).filter(Boolean)
+    if (flags["machine-state"]) patch.machineState = flags["machine-state"]
+    if (flags["reset-calls"]) patch.resetCalls = true
+    const data = Object.keys(patch).length
+      ? await controlRequest(state, "POST", "/scenario", patch)
+      : await controlRequest(state, "GET", "/scenario")
+    console.log(JSON.stringify(data, null, 2))
+    return
+  }
+  fail("boundary supports: calls|scenario")
+}
+
+async function cmdVault(rawArgs) {
+  let runDir = process.env.OMB_VERIFY_RUN_DIR
+  let proofOut = null
+  const passThrough = []
+  for (let i = 0; i < rawArgs.length; i++) {
+    if (rawArgs[i] === "--run-dir" && rawArgs[i + 1]) {
+      runDir = rawArgs[++i]
+    } else if (rawArgs[i] === "--proof-out" && rawArgs[i + 1]) {
+      proofOut = rawArgs[++i]
+    } else if (rawArgs[i] === "--") {
+      passThrough.push(...rawArgs.slice(i + 1))
+      break
+    } else {
+      passThrough.push(rawArgs[i])
+    }
+  }
+  const vaultBin = runDir && existsSync(join(resolve(runDir), "state.json"))
+    ? loadState(resolve(runDir)).vaultBin
+    : resolveVaultBinary(false)
+  const proc = spawnSync(vaultBin, passThrough, { encoding: "utf8" })
+  const record = {
+    command: [vaultBin, ...passThrough],
+    exitCode: proc.status,
+    stdout: proc.stdout,
+    stderr: proc.stderr,
+  }
+  if (proofOut) {
+    mkdirSync(dirname(proofOut), { recursive: true })
+    writeFileSync(proofOut, JSON.stringify(record, null, 2) + "\n", "utf8")
+  }
+  if (proc.stdout) process.stdout.write(proc.stdout)
+  if (proc.stderr) process.stderr.write(proc.stderr)
+  process.exit(proc.status ?? 1)
+}
+
+async function cmdCleanup(flags) {
+  const runDir = resolveRunDir(flags)
+  if (!existsSync(runDir)) {
+    console.log(JSON.stringify({ ok: true, runDir, alreadyClean: true }, null, 2))
+    return
+  }
+  const statePath = join(runDir, "state.json")
+  const killed = []
+  let evidenceDir = null
+  if (existsSync(statePath)) {
+    const state = JSON.parse(readFileSync(statePath, "utf8"))
+    evidenceDir = state.evidenceDir || null
+    try {
+      await controlRequest(state, "POST", "/shutdown")
+      await new Promise(r => setTimeout(r, 300))
+    } catch {}
+    for (const [label, pid] of [["chrome", state.chromePid], ["server", state.serverPid]]) {
+      if (pid && processMatchesRun(pid, runDir)) {
+        try { process.kill(pid, "SIGTERM") } catch {}
+        const deadline = Date.now() + 3000
+        while (Date.now() < deadline && processMatchesRun(pid, runDir)) {
+          await new Promise(r => setTimeout(r, 100))
+        }
+        if (processMatchesRun(pid, runDir)) {
+          try { process.kill(pid, "SIGKILL") } catch {}
+        }
+        killed.push({ label, pid })
+      }
+    }
+  }
+  rmSync(runDir, { recursive: true, force: true })
+  console.log(JSON.stringify({
+    ok: true,
+    runDir,
+    removed: !existsSync(runDir),
+    killed,
+    evidencePreserved: evidenceDir ? existsSync(evidenceDir) : null,
+    evidenceDir,
+  }, null, 2))
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2)
+  if (!cmd || cmd === "--help" || cmd === "-h") {
+    console.log(`Usage: control-omb-boat <launch|doctor|browser|http|boundary|vault|cleanup> [options]`)
+    process.exit(0)
+  }
+  if (cmd === "vault") return cmdVault(rest)
+  const { positionals, flags } = parseFlags(rest)
+  if (cmd === "launch") return cmdLaunch(flags)
+  if (cmd === "doctor") return cmdDoctor(flags)
+  if (cmd === "browser") return cmdBrowser(positionals, flags)
+  if (cmd === "http") return cmdHttp(positionals, flags)
+  if (cmd === "boundary") return cmdBoundary(positionals, flags)
+  if (cmd === "cleanup") return cmdCleanup(flags)
+  fail(`Unknown subcommand: ${cmd}`)
+}
+
+main().catch(err => fail(err.message || String(err)))
