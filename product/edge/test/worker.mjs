@@ -3226,7 +3226,7 @@ async function asleepStream(reply) {
 }
 
 for (const desktop of [false,true]) {
-  test((desktop ? "desktop" : "browser")+" passive streams preserve sleep while a foreground session wakes Home",async t=>{
+  test((desktop ? "desktop" : "browser")+" passive streams preserve sleep while a foreground request wakes Home",async t=>{
     const lab=await lendingFixture(t,{ownerProfile:true})
     const read=path=>lab.mobile(path,desktop ? desktopRead : {headers:{cookie:lab.owner.cookie+"; "+lab.session}})
     const before=await lab.status()
@@ -3241,9 +3241,13 @@ for (const desktop of [false,true]) {
     for (const path of ["/api/events",previewPath,"/api/events",previewPath+"?quality=low"]) {
       await asleepStream(await read(path))
     }
+    if (desktop) {
+      await asleepStream(await read(sessionPath))
+      assert.equal((await lab.status()).resumeRequests,0)
+    }
     assert.equal(lab.calls.length,n)
     assert.equal((await lab.status()).visits,before.visits)
-    assert.equal((await read(sessionPath)).status,503)
+    assert.equal((await read(desktop ? "/api/bots" : sessionPath)).status,503)
     assert.equal((await lab.status()).resumeRequests,1)
     const starting=lab.calls.length
     await asleepStream(await read("/api/events"))
@@ -3344,7 +3348,7 @@ test("stay awake and foreground activity protect previews and reset the idle clo
   assert.equal((await lab.save({stayAwakeMinutes:0})).status,204)
   await lab.tick()
   assert.equal(await lab.advance(290000),1)
-  assert.equal((await lab.mobile(sessionPath,desktopRead)).status,200)
+  assert.equal((await lab.mobile("/api/bots",desktopRead)).status,200)
   await lab.advance(11000)
   await lab.tick()
   assert.equal(await lab.advance(),1)
