@@ -50,7 +50,7 @@ pub fn run(dir: PathBuf, boat: Option<PathBuf>, a: CheckArgs) -> Value {
     let (mut errors, mut warnings) = (Vec::new(), Vec::new());
     let mut home = json!({"status":"unavailable"});
     let status = op.edge().status().ok();
-    let worker = status.filter(|s| s.boat_machine_id.is_some());
+    let worker = status.filter(|s| s.has_monitor_fields());
     let (bound, w_json) = match &worker {
         Some(s) => {
             let ok = m.id.as_deref().is_some_and(|id| s.matches_machine(id));
@@ -118,7 +118,7 @@ pub fn run(dir: PathBuf, boat: Option<PathBuf>, a: CheckArgs) -> Value {
             op.vault(&p).audit(&op.edge())
         });
         match audit {
-            Ok((pin, cur)) if worker.is_some_and(|w| w.generation == pin.generation) => {
+            Ok((pin, cur)) if worker.is_some_and(|w| w.generation == Some(pin.generation)) => {
                 flag(&mut warnings, !cur, "pin_behind");
                 let local = if cur { "current" } else { "behind" };
                 json!({"status":"verified","generation":pin.generation,"localPin":local})

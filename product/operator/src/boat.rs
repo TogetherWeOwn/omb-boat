@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use omb_home::parse_rfc3339_ms as rfc3339;
+use omb_home::parse_rfc3339_ns as rfc3339;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -21,16 +21,17 @@ const TTL_SECONDS: u32 = 1800;
 const HEADROOM: u32 = TTL_SECONDS + 300;
 const MIN_STARTS: u64 = 3;
 const MAX_QUOTE_TIME: Duration = Duration::from_secs(10);
-const DAY_MS: i64 = 86_400_000;
+const SEC_NS: i128 = 1_000_000_000;
+const DAY_NS: i128 = 86_400 * SEC_NS;
 pub const ACTIONS: &str =
     "sandbox.read,sandbox.resume,sandbox.update,sandbox.stop,exec,account.read";
 
-fn now_ms() -> Result<i64> {
+fn now_ns() -> Result<i128> {
     let d = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    Ok(d.as_millis().try_into()?)
+    Ok(d.as_nanos().try_into()?)
 }
 
-fn ts_ms(v: &Value) -> Option<i64> {
+fn ts_ns(v: &Value) -> Option<i128> {
     rfc3339(v.as_str()?)
 }
 
@@ -332,8 +333,8 @@ impl Boat {
         let hrs = f(plan, "vmHoursRemaining").zip(f(plan, "vmHours"));
         let hrs = hrs.is_some_and(|(h, t)| h >= head / 3600.0 && h <= t);
         let sub = u(&l, "subscriptionRemainingSeconds").is_some_and(|s| s >= u64::from(HEADROOM));
-        let cutoff = now_ms().unwrap_or(i64::MAX) + i64::from(HEADROOM) * 1000;
-        let end = ts_ms(&plan["periodEnd"]).is_some_and(|e| e > cutoff);
+        let cutoff = now_ns().unwrap_or(i128::MAX) + i128::from(HEADROOM) * SEC_NS;
+        let end = ts_ns(&plan["periodEnd"]).is_some_and(|e| e > cutoff);
         let win_ok = |w: &Value| {
             let lim = (u(w, "limit"), u(w, "used"), u(w, "remaining"));
             matches!(lim, (Some(l), Some(u), Some(r)) if r >= MIN_STARTS && l.checked_sub(u) == Some(r))
@@ -567,17 +568,16 @@ impl Boat {
         let inv = self.key_inventory(id)?;
         let rec = inv.require(id, name, &key.id, "missing Worker key")?;
         key.verify_record(rec)?;
-        let rem = key_expiry(rec)? - now_ms()?;
-        let pos = i64::from(rem > 0);
-        let d = (rem - pos) / DAY_MS + pos;
+        let rem = key_expiry(rec)? - now_ns()?;
+        let d = (rem / DAY_NS) as i64 + i64::from(rem > 0 && rem % DAY_NS != 0);
         Ok(if rec["expired"] == true { 0 } else { d })
     }
 
     pub fn check_renewal(&self, inv: &KeyInventory, id: &str, n: &str, k: &Key) -> Result<()> {
         let rec = inv.require(id, n, &k.id, "Boat did not list renewal key")?;
-        let created = ts_ms(&rec["createdAt"]).context("renewal createdAt missing")?;
+        let created = ts_ns(&rec["createdAt"]).context("renewal createdAt missing")?;
         let expires = key_expiry(rec)?;
-        let ok = expires > now_ms()? && expires > created && expires - created <= 30 * DAY_MS;
+        let ok = expires > now_ns()? && expires > created && expires - created <= 30 * DAY_NS;
         ok.or_bail("renewal key must be active and at most 30 days")?;
         self.verify_key(id, k, rec)
     }
@@ -677,10 +677,10 @@ fn valid_key_id(id: &str) -> bool {
     scoped_key_id(id) || (id.starts_with("sak_") && credential(id))
 }
 
-fn key_expiry(rec: &Value) -> Result<i64> {
-    let exp = ts_ms(&rec["expiresAt"]).context("renewal key must have finite expiry")?;
+fn key_expiry(rec: &Value) -> Result<i128> {
+    let exp = ts_ns(&rec["expiresAt"]).context("renewal key must have finite expiry")?;
     let sc = rec["scope"].get("expiresAt");
-    (sc.is_none_or(|v| ts_ms(v) == Some(exp)))
+    (sc.is_none_or(|v| ts_ns(v) == Some(exp)))
         .or_bail("renewal key must be active and at most 30 days")?;
     Ok(exp)
 }

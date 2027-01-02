@@ -528,7 +528,7 @@ fn scp_exception_and_scoped_key_import() {
 fn app_origin_validation_and_immutability() {
     let lab = Lab::uninitialized();
     let lbl = "a".repeat(63);
-    let bad = "|http://home.example.com|https://Home.example.com|https://home.example.com/|https://home.example.com/app|https://home.example.com:443|https://home.example.com?key=value|https://home.example.com#app|https://home.example.com.|https://home.example.com\n|https://home.example.com,https://other.example.com|https://user@home.example.com|https://*.example.com|https://127.0.0.1|https://[::1]|https://home|https://home.internal|https://home.invalid|https://home.test|https://home.boat.dev|https://home.workers.dev|https://home..example.com|https://-home.example.com|https://home-.example.com|https://home_alias.example.com|https://%68ome.example.com";
+    let bad = "|http://home.example.com|https://Home.example.com|https://home.example.com/|https://home.example.com/app|https://home.example.com:443|https://home.example.com?key=value|https://home.example.com#app|https://home.example.com.|https://home.example.com\n|https://home.example.com,https://other.example.com|https://user@home.example.com|https://*.example.com|https://127.0.0.1|https://[::1]|https://home|https://home.internal|https://home.invalid|https://home.test|https://home.boat.dev|https://home.workers.dev|https://home..example.com|https://-home.example.com|https://home-.example.com|https://home_alias.example.com|https://%68ome.example.com|https://xn--a.example.com";
     let l64 = format!("https://{lbl}a.example.com");
     let l254 = format!("https://{lbl}.{lbl}.{lbl}.{}", "b".repeat(62));
     let l253 = format!("https://{lbl}.{lbl}.{lbl}.{}", "b".repeat(61));
@@ -883,6 +883,49 @@ fn renewal_inventory_scope_expiry_and_rollback() {
         let (p, msg) = row.split_once('|').unwrap();
         lab.flow_r(&format!("p: {p} | err: @stg => {msg}"));
     }
+    let created = utc_plus_hours(0);
+    let exp_base = utc_plus_hours(30 * 24);
+    let exp_plus_1us = exp_base.replace('Z', ".000001Z");
+    let exp_plus_2us = exp_base.replace('Z', ".000002Z");
+    for (e, se) in [(&exp_plus_1us, &exp_plus_1us), (&exp_base, &exp_plus_2us)] {
+        lab.flow_r(&format!(
+            "p: /keys/2/metadata/createdAt={created} /keys/2/metadata/expiresAt={e} /keys/2/metadata/scope/expiresAt={se} | err: @stg => at most 30 days"
+        ));
+    }
+    let pub_lab = Lab::ready();
+    let public = pub_lab.pr("/keys/0/metadata");
+    let mut extra = public.clone();
+    extra["secret"] = json!("synthetic private fixture field");
+    extra["scope"]["secret"] = json!("synthetic private fixture field");
+    extra["resources"]["secret"] = json!("synthetic private fixture field");
+    pub_lab.pset(json!({"/keys/0/metadata": extra}));
+    let boat_cmd = |args: &[&str]| {
+        Command::new(pub_lab.rp("bin/boat"))
+            .args(["--org", "personal", "--no-update"])
+            .args(args)
+            .env("OMB_OPERATOR_FIXTURE", pub_lab.0.path())
+            .output()
+            .unwrap()
+    };
+    let out = boat_cmd(&["api-key", "list", "--json"]);
+    assert!(
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout).unwrap()
+                == json!({"apiKeys": [public]})
+    );
+    pub_lab.pset(json!({"keyInventoryScenario": {"apiKeys": [public]}}));
+    let out = boat_cmd(&["api-key", "list", "--json"]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let out = boat_cmd(&[
+        "api-key",
+        "revoke",
+        public["id"].as_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout).unwrap() == json!({"ok": true})
+    );
     let ab = format!(
         "ok: @stg | p: /keys/2/metadata/expired=true | err: {cm} => does not match the live Boat key record | err: renew-key abort => restore the previous bindings | cnt: key:revoke=0 | p: denyKeyRevoke=true | err: @ab_c => through the Boat owner | err: {cm} => finish aborting | p: denyKeyRevoke=false | ok2: renew-key abort | pr: /keys/2/revoked=true /keys/0/revoked=null"
     );
@@ -1284,7 +1327,7 @@ fn check_monitoring_expiry_chain_audit_and_fail_closed() {
     assert!(!lab.op("archives/2.ombv").exists() && !lab.op("pins/2.json").exists());
 
     let lab = Lab::signed();
-    lab.flow(r#"p: paused=true | chk: err check => /warnings=["worker_paused"] | p: paused=false statusBoatMachineId=bx_wrong | chk: err @audit => /worker/machineMatches=false | cnt: https:/api/cloud/health=0 https:/_omb/export/head=0 | p: @stop0 !statusBoatMachineId"#);
+    lab.flow(r#"p: omitStatusCounters=true | chk: err check => /worker/reachable=false /errors=["worker_unavailable"] | p: omitStatusCounters=false paused=true | chk: err check => /warnings=["worker_paused"] | p: paused=false statusBoatMachineId=bx_wrong | chk: err @audit => /worker/machineMatches=false | cnt: https:/api/cloud/health=0 https:/_omb/export/head=0 | p: @stop0 !statusBoatMachineId"#);
     lab.snapshot(1, None, "initial");
     lab.flow("chk: err @audit => /backup/status=failed");
     assert!(!lab.op("head.json").exists());

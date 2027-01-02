@@ -18,7 +18,11 @@ pub fn https_origin(input: &str) -> Result<()> {
     let (_, tld) = host.rsplit_once('.').context(MSG)?;
     let ch = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     let lbl = |l: &str| {
-        (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(ch)
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && !l.starts_with("xn--")
+            && l.bytes().all(ch)
     };
     let ok = host.len() <= 253 && tld.starts_with(|c: char| c.is_ascii_lowercase());
     (ok && host.split('.').all(lbl)).or_bail(MSG)

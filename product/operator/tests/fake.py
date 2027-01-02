@@ -257,7 +257,8 @@ def boat_api_key(args, state):
         assert opt(args, "--ttl") == "30d"
         serial = len(state["keys"]) + 1
         kid = f"sak_fixture{serial}" if state.get("legacyKeyIds") else f"00000000-0000-4000-8000-{serial:012x}"
-        now, exp = datetime.now(timezone.utc), (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+        now = datetime.now(timezone.utc)
+        exp = (now + timedelta(days=30)).isoformat()
         meta = {
             "id": kid, "name": args[2], "keyPrefix": "boat_live", "keyLastFour": f"{serial:04}", "expired": False,
             "createdAt": now.isoformat(), "expiresAt": exp, "credentialLane": "scoped-v1", "teamId": None, "sandboxId": None,
@@ -499,7 +500,9 @@ def curl():
             paused, receipt = bool(state.get("paused")), state.get("acceptedActivation")
             if paused or not receipt or receipt["boatMachineId"] != state.get("workerMachine") or receipt["boatMachineId"] != state.get("boundMachine"):
                 receipt = None
-            res = {"paused": paused, "resumeRequests": 3, "resumeAccepted": 2, "stopRequests": 1, "lastHomeWake": {"wokeAt": 123, "receivedAt": 456, "private": "private-marker"}, "lastExternalWake": 789, "generation": state.get("statusGeneration", state.get("head", {}).get("generation", 0))}
+            res = {"paused": paused, "lastHomeWake": {"wokeAt": 123, "receivedAt": 456, "private": "private-marker"}, "lastExternalWake": 789}
+            if not state.get("omitStatusCounters"):
+                res.update(resumeRequests=3, resumeAccepted=2, stopRequests=1, generation=state.get("statusGeneration", state.get("head", {}).get("generation", 0)))
             if not state.get("omitStatusReceipt"):
                 res["lastActivation"] = state.get("statusReceipt", receipt)
             if not state.get("omitStatusBoatMachineId"):

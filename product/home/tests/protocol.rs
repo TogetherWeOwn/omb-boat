@@ -209,6 +209,12 @@ fn power_sleep_and_health_projections() {
         serde_json::to_value(&health).unwrap()["clock"]["errorMs"],
         -120
     );
+    let dup_h = format!(
+        r#"{{"v":1,"version":"0.1.227","at":{NOW},"bootedAt":{},"bootedAt":{},"system":{{"disk":null}}}}"#,
+        NOW - 5_000,
+        NOW - 4_000
+    );
+    err(parse_health(200, dup_h.as_bytes()), InvalidResponse);
 
     let bb = jb(json!({
         "v": 1, "at": NOW, "box": "off", "reason": "userns-refused",
@@ -230,4 +236,10 @@ fn power_sleep_and_health_projections() {
     assert!(diag.from_same_boot(&health) && !diag.incomplete && diag.reused);
     assert_eq!((diag.took_ms, diag.available_memory_bytes), (42, 512));
     assert_eq!((w.entries, w.too_deep, w.unreadable), (10, 1, 0));
+    let dup_d = format!(
+        r#"{{"v":1,"version":"0.1.227","at":{NOW},"bootedAt":{},"bootedAt":{},"incomplete":true,"reused":false,"tookMs":1,"disk":{{"detail":null}},"memory":{{"availableBytes":1,"totalBytes":2}}}}"#,
+        NOW - 5_000,
+        NOW - 4_000
+    );
+    err(parse_diagnose(200, dup_d.as_bytes()), InvalidResponse);
 }

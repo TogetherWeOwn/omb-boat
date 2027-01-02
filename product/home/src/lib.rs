@@ -42,7 +42,7 @@ pub fn bookmark_origin(value: &str) -> bool {
         })
 }
 
-pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+pub fn parse_rfc3339_ns(text: &str) -> Option<i128> {
     let b = text.as_bytes();
     if b.len() < 20 || [b[4], b[7], b[13], b[16]] != *b"--::" || !matches!(b[10], b'T' | b't') {
         return None;
@@ -84,7 +84,11 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
     let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
     let secs = i128::from(days) * 86_400 + i128::from(hour * 3600 + min * 60 + sec - offset_sec);
-    i64::try_from((secs * 1_000_000_000 + nanos) / 1_000_000).ok()
+    secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+    i64::try_from(parse_rfc3339_ns(text)?.div_euclid(1_000_000)).ok()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -75,15 +75,15 @@ pub struct EdgeStatus {
     #[serde(default, skip_serializing)]
     pub pause_id: Option<String>,
     #[serde(default)]
-    pub generation: u64,
+    pub generation: Option<u64>,
     #[serde(default, skip_serializing)]
     last_activation: Option<Value>,
     #[serde(default)]
-    pub resume_requests: u64,
+    pub resume_requests: Option<u64>,
     #[serde(default)]
-    pub resume_accepted: u64,
+    pub resume_accepted: Option<u64>,
     #[serde(default)]
-    pub stop_requests: u64,
+    pub stop_requests: Option<u64>,
     #[serde(default)]
     pub last_home_wake: Option<Wake>,
     #[serde(default)]
@@ -99,10 +99,18 @@ impl EdgeStatus {
         self.pause_id.as_deref() == Some(&pause.0)
     }
 
+    pub fn has_monitor_fields(&self) -> bool {
+        self.boat_machine_id.is_some()
+            && self.generation.is_some()
+            && self.resume_requests.is_some()
+            && self.resume_accepted.is_some()
+            && self.stop_requests.is_some()
+    }
+
     pub fn active_receipt(&self) -> Option<ActivationRequest> {
         let r: ActivationRequest = serde_json::from_value(self.last_activation.clone()?).ok()?;
         let ok = !self.paused && self.matches_machine(&r.boat_machine_id);
-        (ok && self.generation >= r.generation).then_some(r)
+        (ok && self.generation.is_some_and(|g| g >= r.generation)).then_some(r)
     }
 }
 
@@ -145,7 +153,8 @@ impl<'a> Edge<'a> {
         (s.paused && s.matches_machine(id)).or_bail("Worker did not confirm the recorded pause")?;
         (s.pause_id.is_some()).or_bail("Worker did not report current pause ID")?;
         (s.matches_pause(pause_id)).or_bail("Worker did not confirm the recorded pause ID")?;
-        (s.generation == pin.generation).or_bail("Worker did not confirm the backup generation")
+        (s.generation == Some(pin.generation))
+            .or_bail("Worker did not confirm the backup generation")
     }
 
     pub fn require_same_machine_rollback(&self, id: &str, pause_id: &PauseId) -> Result<()> {
