@@ -57,6 +57,8 @@ During sleep, `omb-runtime` pauses Docker, polls `omb-data-check --sync PID` unt
 Fence the former writer. Ordinary `omb-operator recover` expects a full Home tree and rejects metadata generations; decrypt the pinned metadata generation explicitly with `--juicefs` into an absent directory on a clean host with Docker and JuiceFS stopped, and guard against overwriting an existing metadata database:
 
 ```sh
+set -euo pipefail
+umask 077
 omb-vault verify --vault "$chain" --key "$key" --generation "$generation" --sha256 "$sha256"
 omb-vault restore --juicefs --vault "$chain" --key "$key" \
 	--generation "$generation" --sha256 "$sha256" --destination "$private/metadata"
