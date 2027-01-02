@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
+use url::Url;
 
 use crate::Ensure;
 
@@ -14,18 +15,12 @@ const CURL: &str = "--disable --config - --silent --proto =https \
 
 pub fn https_origin(input: &str) -> Result<()> {
     const MSG: &str = "expected an exact HTTPS origin without port/path/creds";
-    let host = input.strip_prefix("https://").context(MSG)?;
-    let (_, tld) = host.rsplit_once('.').context(MSG)?;
-    let ch = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-    let lbl = |l: &str| {
-        (1..=63).contains(&l.len())
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && !l.starts_with("xn--")
-            && l.bytes().all(ch)
-    };
-    let ok = host.len() <= 253 && tld.starts_with(|c: char| c.is_ascii_lowercase());
-    (ok && host.split('.').all(lbl)).or_bail(MSG)
+    let url = Url::parse(input).map_err(|_| anyhow!("invalid HTTPS origin"))?;
+    let ok = url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.port().is_none()
+        && url.origin().ascii_serialization() == input;
+    ok.or_bail(MSG)
 }
 
 pub fn credential(v: &str) -> bool {

@@ -540,6 +540,7 @@ fn app_origin_validation_and_immutability() {
     }
     assert!(!lab.op("state.json").exists() && lab.count("boat:new") == 0);
     lab.init(Some(json!(l253)), None);
+    Lab::uninitialized().init(Some(json!("https://xn--bcher-kva.example.com")), None);
 
     let legacy = Lab::new();
     let orig = legacy.state();
