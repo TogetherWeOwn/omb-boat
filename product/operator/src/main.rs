@@ -13,36 +13,40 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, ensure};
-use backup::{ActivationRequest, ActivationStatus, Edge, PauseId, PauseReply, Pin, Vault, binary};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use boat::{ACTIONS, Boat, Hosting, Key, Sandbox, StartReply};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, anyhow, bail};
+use backup::{ActivationRequest, Edge, PauseId, Pin, Vault, binary};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use boat::{ACTIONS, Boat, Hosting, Key, Sandbox};
+use check::CheckArgs;
+use clap::{Args, Parser, Subcommand};
 use renewal::{Renewal, RenewalAction, RenewalId, RenewalPhase};
-use runtime_switch::RuntimeSwitch;
+use runtime_switch::{ConfirmArgs, RuntimeSwitch};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
+use upgrade::UpgradeArgs;
 
 const TASK_LABEL: &str = "personal-home";
-const RESTORE_ROOT: &str = "/home/user/omb/restore-stage";
-const RESTORE_CHAIN: &str = "/home/user/omb/restore-stage/chain";
-const RESTORE_DATA: &str = "/home/user/omb/restore-stage/data";
-const RESTORE_KEY: &str = "/home/user/omb/restore-stage/vault.key";
-const RESTORE_VAULT: &str = "/home/user/omb/restore-stage/omb-vault";
 const ROOT: &str = "/home/user/omb";
 const DATA: &str = "/home/user/omb/data";
-const STATE: &str = "/home/user/omb/runtime-state";
-const CHAIN: &str = "/home/user/omb/runtime-state/chain";
 const VAULT: &str = "/home/user/omb/bin/omb-vault";
-const VAULT_KEY: &str = "/home/user/omb/vault.key";
 const RUNTIME: &str = "/home/user/omb/bin/omb-runtime";
 const BINARIES_MANIFEST: &str = "/home/user/omb/binaries.sha256";
-const RUNTIME_TOKEN: &str = "/home/user/omb/runtime.token";
-const HOME_ENV: &str = "/home/user/omb/home.env";
+const RESTORE_ROOT: &str = "/home/user/omb/restore-stage";
+const RESTORE_DATA: &str = "/home/user/omb/restore-stage/data";
+
+pub(crate) trait Ensure {
+    fn or_bail(self, msg: &str) -> Result<()>;
+}
+
+impl Ensure for bool {
+    fn or_bail(self, msg: &str) -> Result<()> {
+        self.then_some(()).ok_or_else(|| anyhow!("{msg}"))
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -58,125 +62,74 @@ struct Cli {
     action: Action,
 }
 
+#[derive(Args)]
+struct InstallArgs {
+    #[arg(long)]
+    runtime: PathBuf,
+    #[arg(long)]
+    vault: PathBuf,
+    #[arg(long)]
+    transfer_source_ipv4: Option<Ipv4Addr>,
+}
+
+#[derive(Args)]
+struct BindingsArgs {
+    #[arg(long)]
+    approved_private_deployment: bool,
+    #[arg(long, conflicts_with = "issue_key")]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    issue_key: bool,
+}
+
+#[derive(Args)]
+struct VaultArg {
+    #[arg(long)]
+    vault: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum Action {
-    /// Initialize private operator state and generate a new Home identity and Vault key.
     Init {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
         vault: PathBuf,
     },
-    /// Provision a dedicated machine, install the runtime and leave Home cold.
-    Install {
-        #[arg(long)]
-        runtime: PathBuf,
-        #[arg(long)]
-        vault: PathBuf,
-        /// Permit SCP from one explicit control-host IPv4 during installation.
-        #[arg(long)]
-        transfer_source_ipv4: Option<Ipv4Addr>,
-    },
-    /// Record a manually switched runtime after verifying the current Home pause.
-    ConfirmRuntime {
-        /// Trusted copy of the previously recorded runtime executable.
-        #[arg(long)]
-        previous: PathBuf,
-        /// Trusted copy of the replacement runtime executable.
-        #[arg(long)]
-        runtime: PathBuf,
-        /// Trusted copy of the previously recorded Vault executable when also upgrading Vault.
-        #[arg(long)]
-        previous_vault: Option<PathBuf>,
-        /// Trusted copy of the active or replacement Vault executable.
-        #[arg(long)]
-        vault: PathBuf,
-        /// Confirm the separately approved manual switch.
-        #[arg(long, required = true)]
-        confirm_switch: bool,
-    },
-    /// Cold start the installed Home and verify app health through the private origin.
+    Install(InstallArgs),
+    ConfirmRuntime(ConfirmArgs),
     Start,
-    /// Read signed health and isolation reports from the active Home.
     Health {
-        /// Include stock Home's bounded diagnostic scan.
         #[arg(long)]
         diagnose: bool,
     },
-    /// Monitor the Worker, Boat and awake Home without waking or changing anything.
-    Check {
-        #[arg(long, requires = "vault")]
-        verify_backup: bool,
-        #[arg(long, requires = "verify_backup")]
-        vault: Option<PathBuf>,
-        #[arg(long, default_value_t = 7)]
-        warn_key_days: u64,
-    },
-    /// Plan or perform a backed-up stock Home image change on the active Boat.
-    UpgradeImage {
-        #[arg(long, allow_hyphen_values = true)]
-        image: String,
-        #[arg(long)]
-        vault: PathBuf,
-        #[arg(long)]
-        confirm_upgrade: bool,
-    },
-    /// Save a scoped Boat key and the Worker bindings to a private file.
-    Bindings {
-        #[arg(long)]
-        approved_private_deployment: bool,
-        /// Import the owner-only JSON response from Boat API key creation.
-        #[arg(long, conflicts_with = "issue_key")]
-        key_file: Option<PathBuf>,
-        /// Ask the installed Boat CLI to issue the scoped key with the owner's sign-in.
-        #[arg(long)]
-        issue_key: bool,
-    },
-    /// Renew the Worker credential in place on the current Home.
+    Check(CheckArgs),
+    UpgradeImage(UpgradeArgs),
+    Bindings(BindingsArgs),
     RenewKey {
         #[command(subcommand)]
         action: RenewalAction,
     },
-    /// Pause Worker lifecycle operations or reconcile a same-machine rollback.
     Pause {
-        /// Deliberately begin a new pause instead of resuming the recorded request.
         #[arg(long)]
         refresh: bool,
-        /// Read back a rollback of the recorded pause to the same sandbox.
         #[arg(long, conflicts_with = "refresh")]
         reconcile: bool,
     },
-    /// Download and independently verify the Worker backup chain and advance the local pin.
-    Export {
-        #[arg(long)]
-        vault: PathBuf,
-    },
-    /// Verify the final pin, retire the old key and confirm the old writer is offline.
+    Export(VaultArg),
     Fence {
         #[arg(long)]
         loss_proof: Option<PathBuf>,
         #[arg(long)]
         vault: PathBuf,
     },
-    /// Verify the local pin, provision a clean replacement and restore before startup.
     Recover {
-        #[arg(long)]
-        runtime: PathBuf,
-        #[arg(long)]
-        vault: PathBuf,
-        /// Adopt one exact HTTPS bookmark origin when planning a fenced replacement.
+        #[command(flatten)]
+        install: InstallArgs,
         #[arg(long)]
         app_origin: Option<String>,
-        /// Permit SCP from one explicit control-host IPv4 during installation.
-        #[arg(long)]
-        transfer_source_ipv4: Option<Ipv4Addr>,
     },
-    /// Activate the restored Home after approved private deployment of its bindings.
-    Activate {
-        #[arg(long)]
-        vault: PathBuf,
-    },
-    /// Report the local phase without disclosing credentials or endpoints.
+    Activate(VaultArg),
     Status,
 }
 
@@ -186,7 +139,7 @@ struct Settings {
     public_origin: String,
     #[serde(
         default,
-        deserialize_with = "deserialize_app_origin",
+        deserialize_with = "de_str",
         skip_serializing_if = "Option::is_none"
     )]
     app_origin: Option<String>,
@@ -194,45 +147,27 @@ struct Settings {
     owner_email: String,
 }
 
-fn deserialize_app_origin<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
+fn de_str<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 impl Settings {
     fn validate(&self) -> Result<()> {
         http::https_origin(&self.public_origin)?;
         http::https_origin(&self.cloud_admin_url)?;
-        if let Some(app_origin) = &self.app_origin {
-            self.validate_app_origin(app_origin)?;
+        if let Some(o) = &self.app_origin {
+            self.validate_app_origin(o)?;
         }
-        let (user, host) = self
-            .owner_email
-            .split_once('@')
-            .context("invalid owner email")?;
-        ensure!(
-            !user.is_empty()
-                && host.contains('.')
-                && !host.contains('@')
-                && self.owner_email.len() <= 254
-                && self.owner_email.bytes().all(|b| b.is_ascii_graphic()),
-            "invalid owner email"
-        );
-        Ok(())
+        let e = &self.owner_email;
+        let (u, h) = e.split_once('@').context("invalid owner email")?;
+        let ok = !u.is_empty() && h.contains('.') && !h.contains('@') && e.len() <= 254;
+        (ok && e.bytes().all(|b| b.is_ascii_graphic())).or_bail("invalid owner email")
     }
 
     fn validate_app_origin(&self, origin: &str) -> Result<()> {
-        ensure!(
-            http::bookmark_origin(origin) && origin != self.public_origin,
-            "invalid appOrigin: expected a distinct exact HTTPS bookmark origin"
-        );
-        http::https_origin(origin).context("invalid appOrigin")?;
-        Ok(())
-    }
-
-    fn effective_app_origin(&self) -> &str {
-        self.app_origin.as_deref().unwrap_or(&self.public_origin)
+        let ok = omb_home::bookmark_origin(origin) && origin != self.public_origin;
+        ok.or_bail("invalid appOrigin: need distinct bookmark origin")?;
+        http::https_origin(origin).context("invalid appOrigin")
     }
 }
 
@@ -245,9 +180,9 @@ struct Home {
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).map_err(|_| anyhow!("secure random generation failed"))?;
-    Ok(bytes)
+    let mut b = [0; N];
+    getrandom::fill(&mut b).map_err(|_| anyhow!("secure random generation failed"))?;
+    Ok(b)
 }
 
 fn token() -> Result<String> {
@@ -255,18 +190,19 @@ fn token() -> Result<String> {
 }
 
 fn uuid() -> Result<String> {
-    let mut bytes = random_bytes::<16>()?;
-    bytes[6] = (bytes[6] & 15) | 0x40;
-    bytes[8] = (bytes[8] & 63) | 0x80;
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    let mut b = random_bytes::<16>()?;
+    b[6] = (b[6] & 15) | 0x40;
+    b[8] = (b[8] & 63) | 0x80;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = b;
     Ok(format!(
         "{a:02x}{b:02x}{c:02x}{d:02x}-{e:02x}{f:02x}-{g:02x}{h:02x}-{i:02x}{j:02x}-{k:02x}{l:02x}{m:02x}{n:02x}{o:02x}{p:02x}"
     ))
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Phase {
+    #[default]
     Planned,
     Creating,
     Created,
@@ -276,9 +212,10 @@ enum Phase {
     Fenced,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 enum WorkerKey {
+    #[default]
     Unissued,
     Issuing,
     Issued {
@@ -313,10 +250,8 @@ struct Binaries {
 
 impl Binaries {
     fn manifest(&self) -> String {
-        format!(
-            "{}  {RUNTIME}\n{}  {VAULT}\n",
-            self.runtime_sha256, self.vault_sha256
-        )
+        let (r, v) = (&self.runtime_sha256, &self.vault_sha256);
+        format!("{r}  {RUNTIME}\n{v}  {VAULT}\n")
     }
 }
 
@@ -342,7 +277,7 @@ enum FenceKeys {
     Retired,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct Machine {
     incarnation: String,
     runtime_token: String,
@@ -376,41 +311,46 @@ impl Machine {
         Ok(Self {
             incarnation: uuid()?,
             runtime_token: token()?,
-            phase: Phase::Planned,
-            id: None,
-            host: None,
-            binaries: None,
-            runtime_switch: None,
-            image: None,
             restore,
-            restore_parent: None,
-            restored_tree: None,
-            activation: Activation::Unrequested,
-            activation_request: None,
-            resume_pending: false,
-            transfer: None,
-            worker_key: WorkerKey::Unissued,
-            renewal: None,
-            fence_keys: None,
-            fence_stop: None,
+            ..Self::default()
         })
     }
 
     fn id(&self) -> Result<&str> {
-        self.id
-            .as_deref()
-            .context("machine has no reconciled Boat ID")
+        self.id.as_deref().context("machine has no Boat ID")
+    }
+
+    fn issued(&self) -> Result<(&Key, Option<&RenewalId>)> {
+        match &self.worker_key {
+            WorkerKey::Issued { key, renewal_id } => Ok((key, renewal_id.as_ref())),
+            _ => bail!("no issued Worker control key is recorded"),
+        }
+    }
+
+    fn issued_key(&self) -> Result<&Key> {
+        self.issued().map(|(k, _)| k)
     }
 
     fn key_name(&self) -> String {
-        if let WorkerKey::Issued {
-            renewal_id: Some(id),
-            ..
-        } = &self.worker_key
-        {
-            return id.key_name(&self.incarnation);
+        match &self.worker_key {
+            WorkerKey::Issued {
+                renewal_id: Some(id),
+                ..
+            } => id.key_name(&self.incarnation),
+            _ => key_name(&self.incarnation),
         }
-        key_name(&self.incarnation)
+    }
+
+    fn has_pending_ops(&self) -> bool {
+        let a = self.resume_pending || self.transfer.is_some() || self.renewal.is_some();
+        let b = self.fence_keys.is_some() || self.fence_stop.is_some();
+        a || b || self.activation == Activation::Pending
+    }
+
+    fn unactivated_restore(&self, maint: &Maintenance) -> bool {
+        let ok =
+            self.activation == Activation::Confirmed || matches!(maint, Maintenance::Resumed(_));
+        self.restore.is_some() && !ok
     }
 }
 
@@ -422,17 +362,6 @@ enum Maintenance {
     Requesting,
     Paused(PauseId),
     Resumed(PauseId),
-}
-
-impl Maintenance {
-    fn pause_id(&self) -> Result<&PauseId> {
-        match self {
-            Self::Paused(id) => Ok(id),
-            _ => Err(anyhow!(
-                "record a Worker pause with its acknowledged pause ID first"
-            )),
-        }
-    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -453,124 +382,161 @@ struct Operator {
 }
 
 impl Operator {
+    fn m(&self) -> &Machine {
+        &self.state.machine
+    }
+
+    fn bins(&self) -> Result<&Binaries> {
+        self.m().binaries.as_ref().context("missing binary receipt")
+    }
+
+    fn host(&self) -> Result<&Hosting> {
+        self.m()
+            .host
+            .as_ref()
+            .context("private runtime port is missing")
+    }
+
+    fn pause_id(&self) -> Result<&PauseId> {
+        match &self.state.maintenance {
+            Maintenance::Paused(id) => Ok(id),
+            _ => bail!("record a Worker pause with its pause ID first"),
+        }
+    }
+
     fn save(&self) -> Result<()> {
         private::write(&self.dir.join("state.json"), &self.state)
     }
 
-    fn machine(&self) -> &Machine {
-        &self.state.machine
+    fn commit(&mut self, update: impl FnOnce(&mut State)) -> Result<()> {
+        update(&mut self.state);
+        self.save()
+    }
+
+    fn set_worker_key(&mut self, key: Key, renewal_id: Option<RenewalId>) -> Result<()> {
+        self.commit(|s| s.machine.worker_key = WorkerKey::Issued { key, renewal_id })
+    }
+
+    fn valid_config(&self) -> bool {
+        self.state.settings.validate().is_ok() && http::credential(&self.state.home.export_key)
+    }
+
+    fn in_maintenance(&self) -> bool {
+        let (m, mt) = (self.m(), &self.state.maintenance);
+        let active = !matches!(mt, Maintenance::Unrequested | Maintenance::Resumed(_));
+        active || m.phase != Phase::Ready || m.has_pending_ops() || m.unactivated_restore(mt)
     }
 
     fn edge(&self) -> Edge<'_> {
-        Edge {
-            origin: &self.state.settings.public_origin,
-            export_key: &self.state.home.export_key,
-        }
+        let s = &self.state;
+        Edge(&s.settings.public_origin, &s.home.export_key)
     }
 
-    fn vault<'a>(&'a self, path: &'a Path) -> Vault<'a> {
-        Vault {
-            program: path,
-            root: &self.dir,
-        }
+    fn vault<'a>(&'a self, program: &'a Path) -> Vault<'a> {
+        Vault(program, &self.dir)
     }
 
-    fn lookup(&self, incarnation: &str, id: Option<&str>) -> Result<Option<Sandbox>> {
-        let sandbox = self.boat.lookup(TASK_LABEL, incarnation)?;
-        if let Some(sandbox) = &sandbox {
-            ensure!(
-                id.is_none_or(|id| id == sandbox.id),
-                "Boat changed the bound sandbox ID"
-            );
-        }
-        Ok(sandbox)
+    fn words(&self, id: &str, cmd: &str) -> Result<()> {
+        self.boat.exec(id, &cmd.split(' ').collect::<Vec<_>>())
+    }
+
+    fn sudo(&self, id: &str, cmd: &str) -> Result<()> {
+        self.words(id, &format!("sudo -n {cmd}"))
+    }
+
+    fn sudo_text(&self, id: &str, cmd: &str) -> Result<String> {
+        self.boat
+            .exec_text(id, &format!("sudo -n {cmd}").split(' ').collect::<Vec<_>>())
+    }
+
+    fn copy_root_file(&self, id: &str, src: &str, dst: &str, mode: &str) -> Result<()> {
+        self.sudo(id, &format!("install -m {mode} -o 0 -g 0 {src} {dst}"))
+    }
+
+    fn mkdir_private(&self, id: &str, dirs: &str) -> Result<()> {
+        self.words(id, &format!("mkdir -p -m 700 {dirs}"))?;
+        self.words(id, &format!("chmod 700 {dirs}"))
+    }
+
+    fn verify_pin(&self, vault: &Path, pin: &Pin, msg: &str) -> Result<()> {
+        let local = self.vault(vault);
+        (local.pin()?.as_ref() == Some(pin)).or_bail(msg)?;
+        local.verify(pin)
+    }
+
+    fn lookup(&self, inc: &str, id: Option<&str>) -> Result<Option<Sandbox>> {
+        let sb = self.boat.lookup(TASK_LABEL, inc)?;
+        let ok = sb.as_ref().is_none_or(|s| id.is_none_or(|id| id == s.id));
+        ok.or_bail("Boat changed the bound sandbox ID")?;
+        Ok(sb)
     }
 
     fn observed(&self) -> Result<Sandbox> {
-        self.lookup(&self.machine().incarnation, Some(self.machine().id()?))?
-            .context("bound Boat sandbox is absent; reconcile its status")
+        let m = self.m();
+        let sb = self.lookup(&m.incarnation, Some(m.id()?))?;
+        sb.context("bound Boat sandbox is absent")
     }
 
-    fn retired_is_fenced(&self, retired: &Fence) -> Result<()> {
-        // The committed fence carries the retirement proof. A later inventory
-        // can expose a reappearing key even when no known live witness remains.
-        ensure!(
-            !self.boat.key_inventory(&retired.id)?.has_worker_key(
-                &key_name(&retired.incarnation),
-                Some(&retired.key_id),
-                &[],
-            ),
-            "old Worker key reappeared"
-        );
-        if self.machine().phase == Phase::Fenced
-            && self.machine().id()? == retired.id
-            && let WorkerKey::Issued { key, .. } = &self.machine().worker_key
-        {
-            self.boat.verify_key_retired(&retired.id, key, true)?;
+    fn require_running_sandbox(&self, check_origin: bool, err: &str) -> Result<Sandbox> {
+        self.check_fences()?;
+        let sb = self.observed()?;
+        let host = self.m().host.as_ref();
+        let orig = !check_origin || host.is_some_and(|h| sb.matches_runtime_origin(&h.origin));
+        (sb.running() && orig).or_bail(err)?;
+        self.boat.require_network(&sb.id)?;
+        Ok(sb)
+    }
+
+    fn retired_is_fenced(&self, r: &Fence) -> Result<()> {
+        let inv = self.boat.key_inventory(&r.id)?;
+        let gone = !inv.has_worker_key(&key_name(&r.incarnation), Some(&r.key_id), &[]);
+        gone.or_bail("old Worker key reappeared")?;
+        let m = self.m();
+        if m.phase == Phase::Fenced && m.id()? == r.id {
+            m.issued_key()
+                .map_or(Ok(()), |k| self.boat.verify_key_retired(&r.id, k, true))?;
         }
-        let sandbox = self.lookup(&retired.incarnation, Some(&retired.id))?;
-        let offline = match sandbox {
-            Some(sandbox) => {
-                sandbox.stopped()
-                    || (retired.loss_reference.is_some() && sandbox.permits_loss_attestation())
-            }
-            None => retired.loss_reference.is_some(),
+        let offline = match self.lookup(&r.incarnation, Some(&r.id))? {
+            Some(s) => s.stopped() || (r.loss_reference.is_some() && s.permits_loss_attestation()),
+            None => r.loss_reference.is_some(),
         };
-        ensure!(
-            offline,
-            "old writer fence is unconfirmed or no longer holds"
-        );
-        Ok(())
+        offline.or_bail("old writer fence is unconfirmed or broken")
     }
 
     fn check_fences(&self) -> Result<()> {
-        for fence in &self.state.fenced {
-            self.retired_is_fenced(fence)?;
+        self.state
+            .fenced
+            .iter()
+            .try_for_each(|f| self.retired_is_fenced(f))
+    }
+
+    fn acquire_quote(&mut self, revert: impl FnOnce(&mut State)) -> Result<boat::StartQuote> {
+        let q = self.boat.require_included_start();
+        if q.is_err() {
+            self.commit(revert)?;
         }
-        Ok(())
+        q
     }
 
     fn provision(&mut self) -> Result<()> {
-        if self.machine().phase == Phase::Planned {
-            let incarnation = self.machine().incarnation.clone();
-            ensure!(
-                self.lookup(&incarnation, None)?.is_none(),
-                "preflight labels already match a Boat sandbox"
-            );
+        if self.m().phase == Phase::Planned {
+            let inc = self.m().incarnation.clone();
+            (self.lookup(&inc, None)?.is_none()).or_bail("labels match sandbox")?;
             self.boat.require_retention()?;
-            self.state.machine.phase = Phase::Creating;
-            self.save()?;
-            let quote = match self.boat.require_included_start() {
-                Ok(quote) => quote,
-                Err(error) => {
-                    self.state.machine.phase = Phase::Planned;
-                    self.save()?;
-                    return Err(error);
-                }
-            };
-            let reply = self.boat.create(TASK_LABEL, &incarnation, quote);
-            if matches!(reply, Ok(StartReply::NoReadyMachine)) {
-                ensure!(
-                    self.lookup(&incarnation, None)?.is_none(),
-                    "Boat's fail-fast refusal contradicts the labeled sandbox; reconcile before retrying"
-                );
-                self.state.machine.phase = Phase::Planned;
-                self.save()?;
-                return Err(anyhow!(
-                    "Boat refused this start because no machine was ready; retry explicitly"
-                ));
+            self.commit(|s| s.machine.phase = Phase::Creating)?;
+            let quote = self.acquire_quote(|s| s.machine.phase = Phase::Planned)?;
+            if self.boat.create(TASK_LABEL, &inc, quote).unwrap_or(false) {
+                (self.lookup(&inc, None)?.is_none()).or_bail("refusal contradicts")?;
+                self.commit(|s| s.machine.phase = Phase::Planned)?;
+                bail!("Boat refused this start because no machine was ready");
             }
         }
-
-        if self.machine().phase == Phase::Creating {
-            let sandbox = self
-                .lookup(&self.machine().incarnation, None)?
-                .context("Boat create outcome is unresolved; no second create was issued")?;
-            ensure!(
-                self.state.fenced.iter().all(|old| old.id != sandbox.id),
-                "Boat returned a retired writer for a new incarnation"
-            );
-            self.state.machine.id = Some(sandbox.id);
+        if self.m().phase == Phase::Creating {
+            let ctx = "Boat create outcome is unresolved; no second create was issued";
+            let sb = self.lookup(&self.m().incarnation, None)?.context(ctx)?;
+            let fresh = self.state.fenced.iter().all(|old| old.id != sb.id);
+            fresh.or_bail("Boat returned retired writer for new incarnation")?;
+            self.state.machine.id = Some(sb.id);
             self.state.machine.phase = Phase::Created;
             self.save()?;
         }
@@ -578,45 +544,25 @@ impl Operator {
     }
 
     fn running(&mut self) -> Result<Sandbox> {
-        let mut sandbox = self.observed()?;
-        if sandbox.stopped() {
-            ensure!(
-                !self.machine().resume_pending,
-                "Boat resume outcome is unresolved; no second resume was issued"
-            );
-            ensure!(
-                matches!(self.machine().worker_key, WorkerKey::Unissued),
-                "Worker owns resume after key issuance"
-            );
-            self.state.machine.resume_pending = true;
-            self.save()?;
-            let quote = match self.boat.require_included_start() {
-                Ok(quote) => quote,
-                Err(error) => {
-                    self.state.machine.resume_pending = false;
-                    self.save()?;
-                    return Err(error);
-                }
-            };
-            let reply = self.boat.resume(&sandbox.id, quote);
-            sandbox = self.observed()?;
-            if matches!(reply, Ok(StartReply::NoReadyMachine)) && sandbox.stopped() {
-                self.state.machine.resume_pending = false;
-                self.save()?;
-                return Err(anyhow!(
-                    "Boat refused this resume because no machine was ready; retry explicitly"
-                ));
+        let mut sb = self.observed()?;
+        if sb.stopped() {
+            (!self.m().resume_pending).or_bail("Boat resume outcome is unresolved")?;
+            let free = matches!(self.m().worker_key, WorkerKey::Unissued);
+            free.or_bail("Worker owns resume after key issuance")?;
+            self.commit(|s| s.machine.resume_pending = true)?;
+            let quote = self.acquire_quote(|s| s.machine.resume_pending = false)?;
+            let refused = self.boat.resume(&sb.id, quote).unwrap_or(false);
+            sb = self.observed()?;
+            if refused && sb.stopped() {
+                self.commit(|s| s.machine.resume_pending = false)?;
+                bail!("Boat refused this resume because no machine was ready");
             }
         }
-        ensure!(
-            sandbox.running(),
-            "Boat sandbox is not ready; reconcile before running commands"
-        );
-        if self.machine().resume_pending {
-            self.state.machine.resume_pending = false;
-            self.save()?;
+        (sb.running()).or_bail("Boat sandbox is not ready; reconcile")?;
+        if self.m().resume_pending {
+            self.commit(|s| s.machine.resume_pending = false)?;
         }
-        Ok(sandbox)
+        Ok(sb)
     }
 
     fn upload_text(&self, id: &str, remote: &str, bytes: &[u8]) -> Result<()> {
@@ -626,119 +572,66 @@ impl Operator {
     }
 
     fn upload_private(&self, id: &str, local: &Path, remote: &str) -> Result<()> {
-        if self.machine().transfer.is_some() {
-            self.boat.scp(id, local, remote)?;
-        } else {
-            self.boat.put(id, local, remote).context(
-                "if file upload is blocked, use the approved single-host transfer option",
-            )?;
-        }
+        self.boat
+            .upload(id, local, remote, self.m().transfer.is_some())?;
         self.boat.exec(id, &["chmod", "600", remote])
     }
 
     fn install(&mut self, runtime: &Path, vault: &Path, source: Option<Ipv4Addr>) -> Result<()> {
-        if let Some(ip) = source {
-            ensure!(
-                !(ip.is_unspecified()
-                    || ip.is_loopback()
-                    || ip.is_multicast()
-                    || ip.is_broadcast()
-                    || ip.is_link_local()),
-                "transfer requires a single routable control-host IPv4"
-            );
-        }
-        ensure!(
-            !matches!(self.machine().phase, Phase::Fencing | Phase::Fenced),
-            "old machine is retired or fencing; use recovery"
-        );
+        let local_ip = |p: Ipv4Addr| p.is_unspecified() || p.is_loopback() || p.is_link_local();
+        let ip_ok = source.is_none_or(|p| !local_ip(p) && !p.is_multicast() && !p.is_broadcast());
+        ip_ok.or_bail("transfer requires a routable IPv4")?;
+        let active = !matches!(self.m().phase, Phase::Fencing | Phase::Fenced);
+        active.or_bail("old machine is retired or fencing; use recovery")?;
         self.check_fences()?;
-        let vault_key = self.vault(vault).key();
-        private::file(&vault_key)?;
-        let binaries = Binaries {
+        private::file(&self.vault(vault).key())?;
+        let bins = Binaries {
             runtime_sha256: private::digest(File::open(runtime)?)?.1,
             vault_sha256: private::digest(File::open(vault)?)?.1,
         };
-        if let Some(recorded) = &self.machine().binaries {
-            ensure!(
-                recorded == &binaries,
-                "trusted binaries changed within an installation"
-            );
+        if let Some(rec) = &self.m().binaries {
+            (rec == &bins).or_bail("trusted binaries changed within an installation")?;
         } else {
-            self.state.machine.binaries = Some(binaries);
-            self.save()?;
+            self.commit(|s| s.machine.binaries = Some(bins))?;
         }
-        if matches!(self.machine().phase, Phase::Installed | Phase::Ready) {
+        if matches!(self.m().phase, Phase::Installed | Phase::Ready) {
             return Ok(());
         }
-        if let Some(pin) = &self.machine().restore {
-            let local = self.vault(vault);
-            ensure!(
-                local.pin()?.as_ref() == Some(pin),
-                "recovery pin changed during installation"
-            );
-            local.verify(pin)?;
+        if let Some(pin) = &self.m().restore {
+            self.verify_pin(vault, pin, "recovery pin changed during installation")?;
         }
         self.provision()?;
-        if let Some(pending) = self.machine().transfer {
-            let sandbox = self.observed()?;
-            ensure!(
-                sandbox.running() || sandbox.stopped(),
-                "reconcile the sandbox before clearing its transfer exception"
-            );
-            self.boat
-                .close_transfer(&sandbox.id, pending, sandbox.running())?;
-            self.state.machine.transfer = None;
-            self.save()?;
+        if let Some(pending) = self.m().transfer {
+            let sb = self.observed()?;
+            (sb.running() || sb.stopped()).or_bail("reconcile sandbox before clearing transfer")?;
+            self.boat.close_transfer(&sb.id, pending, sb.running())?;
+            self.commit(|s| s.machine.transfer = None)?;
         }
-        let sandbox = self.running()?;
-        let id = &sandbox.id;
+        let sb = self.running()?;
+        let id = &sb.id;
         self.boat.require_network(id)?;
-
-        self.boat.exec(id, &["mkdir", "-p", "-m", "700", ROOT])?;
-        self.boat.exec(id, &["chmod", "700", ROOT])?;
-        self.boat.exec(
-            id,
-            &[
-                "mkdir",
-                "-p",
-                "-m",
-                "700",
-                "/home/user/omb/bin",
-                STATE,
-                CHAIN,
-            ],
-        )?;
-        self.boat
-            .exec(id, &["chmod", "700", "/home/user/omb/bin", STATE, CHAIN])?;
-        let hosting = self.boat.host(&sandbox, &self.dir)?;
-        if let Some(source) = source {
-            self.state.machine.transfer = Some(source);
-            self.save()?;
-            let transfer = self
-                .boat
-                .open_transfer(id, source)
-                .and_then(|()| self.stage_files(id, runtime, vault, &hosting));
-            self.boat.close_transfer(id, source, true)?;
-            self.state.machine.transfer = None;
-            self.save()?;
-            transfer?;
+        let dirs = format!("{ROOT} {ROOT}/bin {ROOT}/runtime-state {ROOT}/runtime-state/chain");
+        self.mkdir_private(id, &dirs)?;
+        let hosting = self.boat.host(&sb, &self.dir)?;
+        if let Some(src) = source {
+            self.commit(|s| s.machine.transfer = Some(src))?;
+            let open = self.boat.open_transfer(id, src);
+            let res = open.and_then(|()| self.stage_files(id, runtime, vault, &hosting));
+            self.boat.close_transfer(id, src, true)?;
+            self.commit(|s| s.machine.transfer = None)?;
+            res?;
         } else {
             self.stage_files(id, runtime, vault, &hosting)?;
         }
         self.boat.require_network(id)?;
-        self.boat
-            .exec(id, &["sha256sum", "--check", "--strict", BINARIES_MANIFEST])?;
+        let chk = format!("sha256sum --check --strict {BINARIES_MANIFEST}");
+        self.words(id, &chk)?;
         self.install_sandbox(id)?;
-        self.boat.exec(id, &["chmod", "700", RUNTIME, VAULT])?;
-        self.boat.exec(
-            id,
-            &["sudo", "-n", "setcap", "cap_dac_read_search=ep", VAULT],
-        )?;
-        if let Some(pin) = self.machine().restore.clone() {
-            self.restore(id, &pin)?;
-        } else {
-            self.boat.exec(id, &["mkdir", "-p", "-m", "700", DATA])?;
-            self.boat.exec(id, &["chmod", "700", DATA])?;
+        self.words(id, &format!("chmod 700 {RUNTIME} {VAULT}"))?;
+        self.sudo(id, &format!("setcap cap_dac_read_search=ep {VAULT}"))?;
+        match self.m().restore.clone() {
+            Some(pin) => self.restore(id, &pin)?,
+            None => self.mkdir_private(id, DATA)?,
         }
         self.state.machine.host = Some(hosting);
         self.state.machine.phase = Phase::Installed;
@@ -746,403 +639,212 @@ impl Operator {
     }
 
     fn stage_files(&self, id: &str, runtime: &Path, vault: &Path, hosting: &Hosting) -> Result<()> {
+        let p = |s: &str| format!("{ROOT}/{s}");
+        let m = self.m();
         self.upload_private(id, runtime, RUNTIME)?;
         self.upload_private(id, vault, VAULT)?;
-        let binaries = self
-            .machine()
-            .binaries
-            .as_ref()
-            .context("missing binary receipt")?;
-        self.upload_text(id, BINARIES_MANIFEST, binaries.manifest().as_bytes())?;
+        self.upload_text(id, BINARIES_MANIFEST, self.bins()?.manifest().as_bytes())?;
         self.stage_sandbox(id)?;
         let local = self.vault(vault);
-        self.upload_private(id, &local.key(), VAULT_KEY)?;
-        let home = &self.state.home;
-        let settings = &self.state.settings;
-        let app_origin = settings.effective_app_origin();
-        let config = json!({
-            "publicOrigin": app_origin,
-            "boatOrigin": hosting.origin,
-            "dataDir": DATA,
-            "sandbox": true,
-            "stateDir": STATE,
-            "runtimeTokenFile": RUNTIME_TOKEN,
-            "homeEnvFile": HOME_ENV,
-            "vaultKeyFile": VAULT_KEY,
-            "vaultBin": VAULT,
+        self.upload_private(id, &local.key(), &p("vault.key"))?;
+        let (home, s) = (&self.state.home, &self.state.settings);
+        let app_origin = s.app_origin.as_deref().unwrap_or(&s.public_origin);
+        let cfg = json!({
+            "publicOrigin": app_origin, "boatOrigin": hosting.origin, "dataDir": DATA, "sandbox": true,
+            "stateDir": p("runtime-state"), "runtimeTokenFile": p("runtime.token"),
+            "homeEnvFile": p("home.env"), "vaultKeyFile": p("vault.key"), "vaultBin": VAULT,
         });
-        self.upload_text(
-            id,
-            "/home/user/omb/runtime.json",
-            &serde_json::to_vec(&config)?,
-        )?;
-        self.upload_text(id, RUNTIME_TOKEN, self.machine().runtime_token.as_bytes())?;
+        self.upload_text(id, &p("runtime.json"), &serde_json::to_vec(&cfg)?)?;
+        self.upload_text(id, &p("runtime.token"), m.runtime_token.as_bytes())?;
+        let (hid, adm, boot) = (&home.id, &s.cloud_admin_url, &home.bootstrap);
         let env = format!(
-            "OMB_CLOUD_ROLE=home\nOMB_CLOUD_MACHINE_ID={}\nOMB_CLOUD_ADMIN_URL={}\nOMB_CLOUD_BOOTSTRAP_SECRET={}\nOMB_PUBLIC_URL={app_origin}\n",
-            home.id, settings.cloud_admin_url, home.bootstrap,
+            "OMB_CLOUD_ROLE=home\nOMB_CLOUD_MACHINE_ID={hid}\nOMB_CLOUD_ADMIN_URL={adm}\nOMB_CLOUD_BOOTSTRAP_SECRET={boot}\nOMB_PUBLIC_URL={app_origin}\n"
         );
-        self.upload_text(id, HOME_ENV, env.as_bytes())?;
-        if let Some(pin) = &self.machine().restore {
-            for generation in 1..=pin.generation {
-                let remote = format!("{CHAIN}/{generation}.ombv");
-                self.upload_private(id, &local.archive(generation), &remote)?;
-            }
+        self.upload_text(id, &p("home.env"), env.as_bytes())?;
+        for g in 1..=m.restore.as_ref().map_or(0, |p| p.generation) {
+            let dst = p(&format!("runtime-state/chain/{g}.ombv"));
+            self.upload_private(id, &local.archive(g), &dst)?;
         }
         Ok(())
     }
 
     fn tree_identity(&self, id: &str, path: &str) -> Result<TreeIdentity> {
-        let metadata = self
-            .boat
-            .exec_text(id, &["sudo", "-n", "stat", "--format=%d:%i", "--", path])?;
-        let (device, inode) = metadata
-            .trim()
-            .split_once(':')
-            .context("Boat did not return the restored tree identity")?;
+        let meta = self.sudo_text(id, &format!("stat --format=%d:%i -- {path}"))?;
+        let (dev, ino) = meta.trim().split_once(':').context("missing tree id")?;
         Ok(TreeIdentity {
-            device: device.parse()?,
-            inode: inode.parse()?,
+            device: dev.parse()?,
+            inode: ino.parse()?,
         })
     }
 
     fn require_absent(&self, id: &str, path: &str) -> Result<()> {
-        self.boat
-            .exec(id, &["sudo", "-n", "test", "!", "-e", path])?;
-        self.boat.exec(id, &["sudo", "-n", "test", "!", "-L", path])
+        self.sudo(id, &format!("test ! -e {path}"))?;
+        self.sudo(id, &format!("test ! -L {path}"))
     }
 
     fn staged_tree(&self, id: &str) -> Result<Option<TreeIdentity>> {
-        match self.tree_identity(id, RESTORE_DATA) {
-            Ok(tree) => {
-                self.boat
-                    .exec(id, &["sudo", "-n", "test", "-d", RESTORE_DATA])?;
-                self.boat
-                    .exec(id, &["sudo", "-n", "test", "!", "-L", RESTORE_DATA])?;
-                Ok(Some(tree))
-            }
-            Err(_) => {
-                self.require_absent(id, RESTORE_DATA)
-                    .context("could not reconcile the root-owned restore staging path")?;
-                Ok(None)
-            }
+        if let Ok(tree) = self.tree_identity(id, RESTORE_DATA) {
+            self.sudo(id, &format!("test -d {RESTORE_DATA}"))?;
+            self.sudo(id, &format!("test ! -L {RESTORE_DATA}"))?;
+            return Ok(Some(tree));
         }
+        let ctx = "could not reconcile the root-owned restore staging path";
+        self.require_absent(id, RESTORE_DATA).context(ctx)?;
+        Ok(None)
     }
 
     fn restore(&mut self, id: &str, pin: &Pin) -> Result<()> {
-        if self.machine().restored_tree.is_none() {
-            if self.machine().restore_parent.is_none() {
-                self.boat.exec(
-                    id,
-                    &[
-                        "sudo",
-                        "-n",
-                        "install",
-                        "-d",
-                        "-m",
-                        "700",
-                        "-o",
-                        "0",
-                        "-g",
-                        "0",
-                        RESTORE_ROOT,
-                        RESTORE_CHAIN,
-                    ],
-                )?;
+        let p = |s| format!("{RESTORE_ROOT}/{s}");
+        let (rc, rk, rv) = (p("chain"), p("vault.key"), p("omb-vault"));
+        if self.m().restored_tree.is_none() {
+            if self.m().restore_parent.is_none() {
+                let mk = format!("install -d -m 700 -o 0 -g 0 {RESTORE_ROOT} {rc}");
+                self.sudo(id, &mk)?;
                 self.require_absent(id, DATA)?;
-                self.require_absent(id, RESTORE_DATA).context(
-                    "restore staging was populated before this operator recorded its intent",
-                )?;
-                self.copy_root_file(id, VAULT, RESTORE_VAULT, "700")?;
-                let observed = self
-                    .boat
-                    .exec_text(id, &["sudo", "-n", "sha256sum", "--", RESTORE_VAULT])?;
-                let binaries = self
-                    .machine()
-                    .binaries
-                    .as_ref()
-                    .context("missing Vault binary receipt")?;
-                ensure!(
-                    observed.trim() == format!("{}  {RESTORE_VAULT}", binaries.vault_sha256),
-                    "root-owned Vault executable does not match the trusted build"
-                );
-                self.copy_root_file(id, VAULT_KEY, RESTORE_KEY, "600")?;
-                for generation in 1..=pin.generation {
-                    self.copy_root_file(
-                        id,
-                        &format!("{CHAIN}/{generation}.ombv"),
-                        &format!("{RESTORE_CHAIN}/{generation}.ombv"),
-                        "600",
-                    )?;
+                let early = "staging populated early";
+                self.require_absent(id, RESTORE_DATA).context(early)?;
+                self.copy_root_file(id, VAULT, &rv, "700")?;
+                let obs = self.sudo_text(id, &format!("sha256sum -- {rv}"))?;
+                let ok = obs.trim() == format!("{}  {rv}", self.bins()?.vault_sha256);
+                ok.or_bail("root-owned Vault executable does not match")?;
+                self.copy_root_file(id, &format!("{ROOT}/vault.key"), &rk, "600")?;
+                for g in 1..=pin.generation {
+                    let src = format!("{ROOT}/runtime-state/chain/{g}.ombv");
+                    self.copy_root_file(id, &src, &format!("{rc}/{g}.ombv"), "600")?;
                 }
-                self.state.machine.restore_parent = Some(self.tree_identity(id, RESTORE_ROOT)?);
-                self.save()?;
+                let parent = self.tree_identity(id, RESTORE_ROOT)?;
+                self.commit(|s| s.machine.restore_parent = Some(parent))?;
             }
             self.require_absent(id, DATA)?;
-            self.boat
-                .exec(id, &["sudo", "-n", "test", "!", "-L", RESTORE_ROOT])?;
-            ensure!(
-                Some(self.tree_identity(id, RESTORE_ROOT)?) == self.machine().restore_parent,
-                "root-owned restore staging directory changed since the pinned restore intent"
-            );
-
+            self.sudo(id, &format!("test ! -L {RESTORE_ROOT}"))?;
+            let ok = Some(self.tree_identity(id, RESTORE_ROOT)?) == self.m().restore_parent;
+            ok.or_bail("staging directory changed since the pinned restore intent")?;
             let tree = match self.staged_tree(id)? {
-                Some(tree) => tree,
+                Some(t) => t,
                 None => {
-                    let result = self.boat.exec(
-                        id,
-                        &[
-                            "sudo",
-                            "-n",
-                            RESTORE_VAULT,
-                            "restore",
-                            "--vault",
-                            RESTORE_CHAIN,
-                            "--key",
-                            RESTORE_KEY,
-                            "--generation",
-                            &pin.generation.to_string(),
-                            "--sha256",
-                            &pin.sha256,
-                            "--destination",
-                            RESTORE_DATA,
-                        ],
+                    let (g, sha) = (pin.generation, &pin.sha256);
+                    let cmd = format!(
+                        "{rv} restore --vault {rc} --key {rk} --generation {g} --sha256 {sha} --destination {RESTORE_DATA}"
                     );
-                    match self.staged_tree(id)? {
-                        Some(tree) => tree,
-                        None => {
-                            result.context("restore did not publish its verified staging tree")?;
-                            return Err(anyhow!(
-                                "restore returned without its verified staging tree"
-                            ));
-                        }
-                    }
+                    let err = self.sudo(id, &cmd).err();
+                    let msg = "restore did not publish staging tree";
+                    let fail = || err.map_or_else(|| anyhow!("{msg}"), |e| e.context(msg));
+                    self.staged_tree(id)?.ok_or_else(fail)?
                 }
             };
-            self.boat
-                .exec(id, &["sudo", "-n", "sync", "-f", "--", RESTORE_ROOT])?;
-            self.state.machine.restored_tree = Some(tree);
-            self.save()?;
+            self.sudo(id, &format!("sync -f -- {RESTORE_ROOT}"))?;
+            self.commit(|s| s.machine.restored_tree = Some(tree))?;
         }
-
-        let restored = self
-            .machine()
-            .restored_tree
-            .context("missing verified restore receipt")?;
+        let restored = self.m().restored_tree.context("missing restore receipt")?;
         if self.tree_identity(id, DATA).ok() != Some(restored) {
-            ensure!(
-                self.tree_identity(id, RESTORE_DATA)? == restored,
-                "staged data identity differs from the verified restore"
-            );
-            let _ = self.boat.exec(
-                id,
-                &[
-                    "sudo",
-                    "-n",
-                    "mv",
-                    "--no-copy",
-                    "--no-clobber",
-                    "-T",
-                    "--",
-                    RESTORE_DATA,
-                    DATA,
-                ],
-            );
-            ensure!(
-                self.tree_identity(id, DATA).ok() == Some(restored),
-                "restore publication is unresolved; expected the verified tree at the absent data path"
-            );
+            let same = self.tree_identity(id, RESTORE_DATA)? == restored;
+            same.or_bail("staged data identity differs from the verified restore")?;
+            let mv = format!("mv --no-copy --no-clobber -T -- {RESTORE_DATA} {DATA}");
+            let _ = self.sudo(id, &mv);
+            let ok = self.tree_identity(id, DATA).ok() == Some(restored);
+            ok.or_bail("restore publication is unresolved")?;
         }
-        self.boat
-            .exec(id, &["sudo", "-n", "sync", "-f", "--", ROOT])
+        self.sudo(id, &format!("sync -f -- {ROOT}"))
     }
 
-    fn copy_root_file(&self, id: &str, source: &str, target: &str, mode: &str) -> Result<()> {
-        self.boat.exec(
-            id,
-            &[
-                "sudo", "-n", "install", "-m", mode, "-o", "0", "-g", "0", source, target,
-            ],
-        )
-    }
-
-    fn start(&mut self) -> Result<()> {
-        ensure!(
-            matches!(self.machine().phase, Phase::Installed | Phase::Ready),
-            "Home installation or restore is incomplete"
-        );
+    fn start(&mut self) -> Result<&'static str> {
+        let ok = matches!(self.m().phase, Phase::Installed | Phase::Ready);
+        ok.or_bail("Home installation or restore is incomplete")?;
         self.check_fences()?;
-        let sandbox = self.running()?;
-        self.boat.require_network(&sandbox.id)?;
-        if matches!(self.machine().worker_key, WorkerKey::Unissued) {
-            self.boat.start_runtime(&sandbox.id, RUNTIME)?;
+        let sb = self.running()?;
+        self.boat.require_network(&sb.id)?;
+        if matches!(self.m().worker_key, WorkerKey::Unissued) {
+            self.boat.start_runtime(&sb.id, RUNTIME)?;
         }
         self.await_health()?;
-        self.state.machine.phase = Phase::Ready;
-        self.save()
+        self.commit(|s| s.machine.phase = Phase::Ready)?;
+        Ok("Private Home readiness verified.")
     }
 
     fn await_health(&self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
-            ensure!(
-                remaining > 0,
-                "Home did not pass authenticated app readiness before the deadline"
-            );
-            let result = self.health(remaining.min(20) as u32);
-            if result.is_ok() && Instant::now() < deadline {
-                break;
+            let rem = deadline.saturating_duration_since(Instant::now()).as_secs();
+            (rem > 0).or_bail("Home did not pass readiness before deadline")?;
+            let res = self.health(rem.min(20) as u32);
+            if res.is_ok() && Instant::now() < deadline {
+                return Ok(());
             }
-            if remaining <= 1 {
-                result.context("Home did not pass authenticated app readiness")?;
-                return Err(anyhow!(
-                    "Home health reply arrived after the readiness deadline"
-                ));
+            if rem <= 1 {
+                res.context("Home did not pass app readiness")?;
+                bail!("Home health reply arrived after deadline");
             }
             std::thread::sleep(Duration::from_secs(1));
         }
-        Ok(())
     }
 
-    fn health(&self, timeout_seconds: u32) -> Result<()> {
-        let host = self
-            .machine()
-            .host
-            .as_ref()
-            .context("private runtime port is missing")?;
-        let cookie = format!("_port_auth={}", host.port_auth);
-        let request = http::Request {
-            origin: &host.origin,
-            path: "/api/health",
-            headers: &[
-                ("Cookie", &cookie),
-                ("X-Omb-Runtime", &self.machine().runtime_token),
-            ],
-            body: None,
-        };
-        let reply: Value = request.json_with_timeout(timeout_seconds)?;
-        ensure!(
-            reply["app"] == "openmausbot",
-            "Home health reply did not confirm readiness"
-        );
-        Ok(())
+    fn health(&self, timeout: u32) -> Result<()> {
+        let host = self.host()?;
+        let (cookie, tok) = (host.cookie(), self.m().runtime_token.as_str());
+        let hdrs = [("Cookie", cookie.as_str()), ("X-Omb-Runtime", tok)];
+        let reply: Value = http::Request(&host.origin, "/api/health", &hdrs, None).json(timeout)?;
+        (reply["app"] == "openmausbot").or_bail("Home health not ready")
     }
 
-    fn bindings(&mut self, key_file: Option<&Path>, issue_key: bool) -> Result<bool> {
-        ensure!(
-            self.machine().phase == Phase::Ready,
-            "verify Home readiness before issuing Worker bindings"
-        );
-        ensure!(
-            self.machine()
-                .renewal
-                .as_ref()
-                .is_none_or(|renewal| renewal.phase != RenewalPhase::Committed),
-            "finish the confirmed Worker key renewal before exporting current bindings"
-        );
-        self.check_fences()?;
+    fn bindings(&mut self, a: BindingsArgs) -> Result<&'static str> {
+        let m = self.m();
+        (a.approved_private_deployment).or_bail("bindings require approved private deployment")?;
+        (m.phase == Phase::Ready).or_bail("verify Home readiness first")?;
+        let ren = m.renewal.as_ref();
+        let ren_ok = ren.is_none_or(|r| r.phase != RenewalPhase::Committed);
+        ren_ok.or_bail("finish key renewal before exporting bindings")?;
+        let sb = self.require_running_sandbox(false, "Boat machine is no longer ready")?;
         self.health(20)?;
-        let machine = self.observed()?;
-        ensure!(machine.running(), "Boat machine is no longer ready");
-        self.boat.require_network(&machine.id)?;
-        let name = self.machine().key_name();
-        if let Some(file) = key_file {
-            ensure!(
-                !matches!(self.machine().worker_key, WorkerKey::Issued { .. }),
-                "Worker key is already installed for this machine"
-            );
-            let key = self
-                .boat
-                .import_key(&machine.id, &name, &private::read(file)?)?;
-            self.state.machine.worker_key = WorkerKey::Issued {
-                key,
-                renewal_id: None,
-            };
-            self.save()?;
-        } else if issue_key {
-            ensure!(
-                matches!(self.machine().worker_key, WorkerKey::Unissued),
-                "a key was already issued or attempted; reconcile or import the owner-created response"
-            );
-            // Before the first issue there is no known key to confirm inventory
-            // visibility. A visible collision blocks creating a duplicate and
-            // Boat must still authorize creation and list the exact new key.
-            ensure!(
-                self.boat.key_id(&machine.id, &name, None)?.is_none(),
-                "Worker key name already exists"
-            );
-            self.state.machine.worker_key = WorkerKey::Issuing;
-            self.save()?;
-            let key = self.boat.create_key(&machine.id, &name)
-                .context("key creation requires a Boat owner sign-in; use the protected request and import the owner's response")?;
-            self.state.machine.worker_key = WorkerKey::Issued {
-                key,
-                renewal_id: None,
-            };
-            self.save()?;
+        let name = self.m().key_name();
+        if let Some(file) = a.key_file.as_deref() {
+            (self.m().issued().is_err()).or_bail("key already installed")?;
+            let key = self.boat.import_key(&sb.id, &name, &private::read(file)?)?;
+            self.set_worker_key(key, None)?;
+        } else if a.issue_key {
+            let free = matches!(self.m().worker_key, WorkerKey::Unissued);
+            free.or_bail("key already issued; reconcile or import response")?;
+            (!self.boat.has_key(&sb.id, &name, None)?).or_bail("Worker key name already exists")?;
+            self.commit(|s| s.machine.worker_key = WorkerKey::Issuing)?;
+            let ctx = "key creation requires a Boat owner sign-in";
+            let key = self.boat.create_key(&sb.id, &name).context(ctx)?;
+            self.set_worker_key(key, None)?;
         }
-        if !matches!(self.machine().worker_key, WorkerKey::Issued { .. }) {
-            private::write(
-                &self.dir.join("key-request.json"),
-                &json!({
-                    "name": name,
-                    "sandboxId": machine.id,
-                    "actions": ACTIONS,
-                    "ttl": "30d",
-                }),
-            )?;
-            return Ok(false);
-        }
-        let WorkerKey::Issued { key, renewal_id } = &self.machine().worker_key else {
-            return Err(anyhow!(
-                "Boat key issuance is unresolved; preserve the private journal"
-            ));
+        let Ok((key, rid)) = self.m().issued() else {
+            let req = json!({"name": name, "sandboxId": sb.id, "actions": ACTIONS, "ttl": "30d"});
+            private::write(&self.dir.join("key-request.json"), &req)?;
+            return Ok("Protected key request saved. Import the response from a Boat owner.");
         };
-        ensure!(
-            self.boat
-                .key_id(&machine.id, &name, Some(&key.id))?
-                .is_some(),
-            "Boat did not confirm the stored Worker key"
-        );
-        private::write(
-            &self.bindings_path(renewal_id.as_ref()),
-            &self.worker_bindings(key)?,
-        )?;
-        Ok(true)
+        let live = self.boat.has_key(&sb.id, &name, Some(&key.id))?;
+        live.or_bail("Boat did not confirm the stored Worker key")?;
+        let dst = self.dir.join(self.bindings_file(rid));
+        private::write(&dst, &self.worker_bindings(key)?)?;
+        Ok("Worker bindings saved to an owner-only file in the operator directory.")
     }
 
-    fn bindings_path(&self, renewal_id: Option<&RenewalId>) -> PathBuf {
-        let incarnation = &self.machine().incarnation;
-        let suffix = renewal_id.map_or_else(String::new, |id| format!("-{}", id.as_str()));
-        self.dir
-            .join(format!("bindings-{incarnation}{suffix}.json"))
+    fn bindings_file(&self, rid: Option<&RenewalId>) -> String {
+        let sfx = rid.map_or_else(String::new, |id| format!("-{}", id.as_str()));
+        format!("bindings-{}{sfx}.json", self.m().incarnation)
     }
 
     fn worker_bindings(&self, key: &Key) -> Result<Value> {
-        let home = &self.state.home;
-        let settings = &self.state.settings;
-        let host = self
-            .machine()
-            .host
-            .as_ref()
-            .context("private runtime port is missing")?;
-        let mut bindings = json!({
-            "PUBLIC_ORIGIN": settings.public_origin,
-            "BOAT_ORIGIN": host.origin,
-            "BOAT_MACHINE_ID": self.machine().id()?,
-            "BOAT_API_KEY": key.secret,
-            "BOAT_PORT_AUTH": host.port_auth,
-            "RUNTIME_TOKEN": self.machine().runtime_token,
-            "OWNER_KEY": home.owner_key,
-            "EXPORT_KEY": home.export_key,
-            "OMB_CLOUD_MACHINE_ID": home.id,
-            "OMB_CLOUD_BOOTSTRAP_SECRET": home.bootstrap,
-            "OWNER_EMAIL": settings.owner_email,
+        let (m, home, s, host) = (
+            self.m(),
+            &self.state.home,
+            &self.state.settings,
+            self.host()?,
+        );
+        let mut b = json!({
+            "PUBLIC_ORIGIN": s.public_origin, "BOAT_ORIGIN": host.origin,
+            "BOAT_MACHINE_ID": m.id()?, "BOAT_API_KEY": key.secret,
+            "BOAT_PORT_AUTH": host.port_auth, "RUNTIME_TOKEN": m.runtime_token,
+            "OWNER_KEY": home.owner_key, "EXPORT_KEY": home.export_key,
+            "OMB_CLOUD_MACHINE_ID": home.id, "OMB_CLOUD_BOOTSTRAP_SECRET": home.bootstrap,
+            "OWNER_EMAIL": s.owner_email,
         });
-        if let Some(app_origin) = &settings.app_origin {
-            bindings["BOOKMARK_ORIGIN"] = json!(app_origin);
+        if let Some(o) = &s.app_origin {
+            b["BOOKMARK_ORIGIN"] = json!(o);
         }
-        Ok(bindings)
+        Ok(b)
     }
 
     fn pause(&mut self, refresh: bool) -> Result<()> {
@@ -1152,335 +854,211 @@ impl Operator {
             self.state.maintenance = Maintenance::Requesting;
             self.save()?;
         } else {
-            match self.machine().activation {
-                Activation::Pending => {
-                    return Err(anyhow!(
-                        "activation is unresolved; replay it or deliberately start a new pause with --refresh"
-                    ));
+            match (self.m().activation, &self.state.maintenance) {
+                (Activation::Pending, _) => bail!("activation is unresolved; replay or --refresh"),
+                (Activation::Confirmed, _) => {
+                    bail!("Worker already confirmed activation; use --refresh")
                 }
-                Activation::Confirmed => {
-                    return Err(anyhow!(
-                        "Worker already confirmed activation; start a new pause deliberately with --refresh"
-                    ));
+                (_, Maintenance::Paused(_)) => {
+                    let ok = self.edge().status()?.paused;
+                    return ok.or_bail("Worker is active despite pause; use --refresh");
                 }
-                Activation::Unrequested => (),
-            }
-            match self.state.maintenance {
-                Maintenance::Paused(_) => {
-                    ensure!(
-                        self.edge().paused()?,
-                        "Worker is active despite the recorded pause; start a new pause deliberately with --refresh"
-                    );
-                    return Ok(());
+                (_, Maintenance::Requesting) => {
+                    let ok = self.edge().status()?.paused;
+                    ok.or_bail("pause outcome is unresolved while the Worker is active")?;
                 }
-                Maintenance::Requesting => {
-                    ensure!(
-                        self.edge().paused()?,
-                        "pause outcome is unresolved while the Worker is active; use --refresh to deliberately start another pause"
-                    );
-                }
-                Maintenance::Unrequested | Maintenance::Resumed(_) => {
-                    self.state.maintenance = Maintenance::Requesting;
-                    self.save()?;
-                }
+                _ => self.commit(|s| s.maintenance = Maintenance::Requesting)?,
             }
         }
-        match self.edge().pause()? {
-            PauseReply::Draining => {
-                self.state.maintenance = Maintenance::Unrequested;
-                self.save()?;
-                Err(anyhow!(
-                    "Worker is still draining (HTTP 409); retry the pause"
-                ))
-            }
-            PauseReply::Paused(pause_id) => {
-                self.state.maintenance = Maintenance::Paused(pause_id);
-                self.save()
-            }
-        }
+        let Some(id) = self.edge().pause()? else {
+            self.commit(|s| s.maintenance = Maintenance::Unrequested)?;
+            bail!("Worker is still draining (HTTP 409); retry");
+        };
+        self.commit(|s| s.maintenance = Maintenance::Paused(id))
     }
 
     fn reconcile_pause(&mut self) -> Result<()> {
-        ensure!(
-            self.machine().phase == Phase::Ready
-                && self.machine().activation == Activation::Unrequested,
-            "same-machine rollback requires a ready Home before fencing or replacement activation"
-        );
-        let pause_id = match &self.state.maintenance {
-            Maintenance::Paused(id) | Maintenance::Resumed(id) => id,
-            _ => {
-                return Err(anyhow!(
-                    "same-machine rollback requires an acknowledged pause ID"
-                ));
-            }
+        let m = self.m();
+        let ok = m.phase == Phase::Ready && m.activation == Activation::Unrequested;
+        ok.or_bail("same-machine rollback requires a ready Home")?;
+        let pid = match &self.state.maintenance {
+            Maintenance::Paused(id) | Maintenance::Resumed(id) => id.clone(),
+            _ => bail!("same-machine rollback requires a pause ID"),
         };
         self.check_fences()?;
-        let sandbox = self.observed()?;
-        self.edge()
-            .require_same_machine_rollback(&sandbox.id, pause_id)?;
+        let sb = self.observed()?;
+        self.edge().require_same_machine_rollback(&sb.id, &pid)?;
         if matches!(self.state.maintenance, Maintenance::Paused(_)) {
-            self.state.maintenance = Maintenance::Resumed(pause_id.clone());
+            self.state.maintenance = Maintenance::Resumed(pid);
             self.state.version = 2;
             self.save()?;
         }
         Ok(())
     }
 
-    fn fence(&mut self, vault: &Path, proof: Option<LossProof>) -> Result<()> {
-        if self.machine().phase == Phase::Fenced {
-            let retired = self
-                .state
-                .fenced
-                .last()
-                .context("missing old writer fence")?;
-            return self.retired_is_fenced(retired);
+    fn fence(&mut self, vault: &Path, proof: Option<LossProof>) -> Result<&'static str> {
+        let done = "Old scoped control revoked and old writer fence confirmed.";
+        let m = self.m();
+        if m.phase == Phase::Fenced {
+            let last = self.state.fenced.last().context("missing fence")?;
+            return self.retired_is_fenced(last).map(|()| done);
         }
-        ensure!(
-            matches!(self.machine().phase, Phase::Ready | Phase::Fencing),
-            "initial Home has no ready writer to retire"
-        );
-        let retired_id = self.machine().id()?.to_owned();
-        let incarnation = self.machine().incarnation.clone();
-        let WorkerKey::Issued { key, .. } = &self.machine().worker_key else {
-            return Err(anyhow!("no issued Worker control key is recorded"));
-        };
-        let key_id = key.id.clone();
-        let pin = self
-            .vault(vault)
-            .pin()?
-            .context("export and verify the final Worker backup first")?;
-        self.vault(vault).verify(&pin)?;
+        let ok = matches!(m.phase, Phase::Ready | Phase::Fencing);
+        ok.or_bail("initial Home has no ready writer to retire")?;
+        let (retired_id, inc) = (m.id()?.to_owned(), m.incarnation.clone());
+        let key_id = m.issued_key()?.id.clone();
+        let local = self.vault(vault);
+        let pin = local.pin()?.context("export final backup first")?;
+        local.verify(&pin)?;
         self.pause(false)?;
-        ensure!(
-            self.edge().head()? == pin,
-            "export the paused Worker's final head before fencing"
-        );
-
-        let observed = self.lookup(&incarnation, Some(&retired_id))?;
-        let loss_reference = if let Some(proof) = proof {
-            ensure!(
-                proof.machine_id == retired_id
-                    && proof.writer_permanently_unavailable
-                    && !proof.provider_reference.trim().is_empty()
-                    && observed
-                        .as_ref()
-                        .is_none_or(Sandbox::permits_loss_attestation),
-                "provider loss evidence does not establish an offline old writer"
-            );
-            Some(proof.provider_reference)
+        (self.edge().head()? == pin).or_bail("export paused Worker's final head before fencing")?;
+        let obs = self.lookup(&inc, Some(&retired_id))?;
+        let loss_reference = if let Some(p) = proof {
+            let ok = p.machine_id == retired_id
+                && p.writer_permanently_unavailable
+                && !p.provider_reference.trim().is_empty();
+            let perm = obs.as_ref().is_none_or(Sandbox::permits_loss_attestation);
+            (ok && perm).or_bail("loss proof does not establish offline writer")?;
+            Some(p.provider_reference)
         } else {
-            ensure!(
-                observed.is_some(),
-                "missing sandbox is insufficient proof of permanent loss"
-            );
+            (obs.is_some()).or_bail("missing sandbox is insufficient loss proof")?;
             None
         };
-        if observed.as_ref().is_some_and(Sandbox::running) {
+        if obs.as_ref().is_some_and(Sandbox::running) {
             self.boat.require_retention()?;
         }
-        let fence_keys =
-            self.check_fencing_key_inventory(observed.as_ref().is_some_and(|sandbox| {
-                sandbox.stopped_with_receipt() || sandbox.next_fence_stop(None).is_some()
-            }))?;
-        if self.machine().renewal.is_some() {
-            self.retire_candidate(None)?;
-            self.state.machine.renewal = None;
-            self.save()?;
-        }
-        let current_name = self.machine().key_name();
-        let WorkerKey::Issued { key, .. } = &self.machine().worker_key else {
-            unreachable!()
-        };
+        let leg = obs.as_ref().is_some_and(Sandbox::legacy_fencing);
+        let fence_keys = self.check_fencing_key_inventory(leg)?;
+        self.retire_candidate(None)?;
+        let (cur_name, key) = (self.m().key_name(), self.m().issued_key()?);
         if fence_keys == FenceKeys::Retired {
             self.boat.verify_key_retired(&retired_id, key, true)?;
         } else {
-            let inventory = self.boat.key_inventory(&retired_id)?;
-            ensure!(
-                !inventory.has_worker_key(&key_name(&incarnation), None, &[&current_name]),
-                "another Worker key remains; reconcile with the Boat owner before fencing"
-            );
-            self.retire_key(&inventory, &current_name, key, true)?;
-            self.state.machine.fence_keys = Some(FenceKeys::Retired);
-            self.save()?;
+            let inv = self.boat.key_inventory(&retired_id)?;
+            inv.check_clean(&inc, None, &[&cur_name])?;
+            self.retire_key(&inv, &cur_name, key, true)?;
+            self.commit(|s| s.machine.fence_keys = Some(FenceKeys::Retired))?;
         }
-        ensure!(
-            !self.boat.key_inventory(&retired_id)?.has_worker_key(
-                &key_name(&incarnation),
-                Some(&key_id),
-                &[],
-            ),
-            "another Worker key remains; reconcile with the Boat owner before fencing"
-        );
-        if loss_reference.is_none()
-            && let Some(stop) = self
-                .lookup(&incarnation, Some(&retired_id))?
-                .and_then(|sandbox| sandbox.next_fence_stop(self.machine().fence_stop.as_ref()))
-        {
-            self.boat.require_retention()?;
-            self.state.machine.fence_keys = Some(FenceKeys::Retired);
-            self.state.machine.fence_stop = Some(stop);
-            self.save()?;
-            let _ = self.boat.stop(&retired_id);
+        let inv = self.boat.key_inventory(&retired_id)?;
+        inv.check_clean(&inc, Some(&key_id), &[])?;
+        if loss_reference.is_none() {
+            let req = self.m().fence_stop.as_ref();
+            let sb = self.lookup(&inc, Some(&retired_id))?;
+            if let Some(stop) = sb.and_then(|s| s.next_fence_stop(req)) {
+                self.boat.require_retention()?;
+                self.state.machine.fence_keys = Some(FenceKeys::Retired);
+                self.state.machine.fence_stop = Some(stop);
+                self.save()?;
+                let _ = self.boat.stop(&retired_id);
+            }
         }
         let retired = Fence {
             id: retired_id,
-            incarnation,
+            incarnation: inc,
             key_id,
             pin,
             loss_reference,
         };
-        self.retired_is_fenced(&retired).context(
-            "old writer stop or completed Boat snapshot is unconfirmed; reconcile before recovery",
-        )?;
+        let ctx = "old writer stop or completed Boat snapshot is unconfirmed";
+        self.retired_is_fenced(&retired).context(ctx)?;
         self.state.fenced.push(retired);
         self.state.machine.phase = Phase::Fenced;
         self.state.machine.fence_keys = Some(FenceKeys::Retired);
         self.state.machine.fence_stop = None;
-        self.save()
+        self.save()?;
+        Ok(done)
     }
 
-    fn recover(
-        &mut self,
-        runtime: &Path,
-        vault: &Path,
-        source: Option<Ipv4Addr>,
-        app_origin: Option<String>,
-    ) -> Result<()> {
+    fn recover(&mut self, args: InstallArgs, app_origin: Option<String>) -> Result<&'static str> {
         self.check_fences()?;
-        let replacing = self.machine().phase == Phase::Fenced;
-        ensure!(
-            replacing || self.machine().restore.is_some(),
-            "fence the old writer before provisioning a replacement"
-        );
+        let replacing = self.m().phase == Phase::Fenced;
+        let ok = replacing || self.m().restore.is_some();
+        ok.or_bail("fence the old writer before replacement")?;
         if let Some(origin) = app_origin.as_deref() {
             self.state.settings.validate_app_origin(origin)?;
-            match self.state.settings.app_origin.as_deref() {
-                Some(saved) => ensure!(
-                    origin == saved,
-                    "--app-origin does not match the journaled appOrigin"
-                ),
-                None => ensure!(
-                    replacing,
-                    "select --app-origin before a replacement is planned"
-                ),
-            }
+            let saved = self.state.settings.app_origin.as_deref();
+            (saved.is_none_or(|s| s == origin))
+                .or_bail("--app-origin does not match the journaled appOrigin")?;
+            (saved.is_some() || replacing)
+                .or_bail("select --app-origin before a replacement is planned")?;
         }
-        if !matches!(self.machine().phase, Phase::Installed | Phase::Ready) {
-            self.state.maintenance.pause_id()?;
+        if !matches!(self.m().phase, Phase::Installed | Phase::Ready) {
+            self.pause_id()?;
         }
+        let (rt, v) = (binary(&args.runtime)?, binary(&args.vault)?);
         if replacing {
-            let retired = self
+            let pin = self
                 .state
                 .fenced
                 .last()
-                .context("missing old writer fence")?;
-            let local = self.vault(vault);
-            ensure!(
-                local.pin()?.as_ref() == Some(&retired.pin),
-                "local pin no longer matches the fenced writer"
-            );
-            local.verify(&retired.pin)?;
-            self.state.machine = Machine::new(Some(retired.pin.clone()))?;
+                .context("missing fence")?
+                .pin
+                .clone();
+            self.verify_pin(&v, &pin, "local pin no longer matches fenced writer")?;
+            self.state.machine = Machine::new(Some(pin))?;
             if self.state.settings.app_origin.is_none() {
                 self.state.settings.app_origin = app_origin;
             }
             self.save()?;
         }
-        self.install(runtime, vault, source)
+        self.install(&rt, &v, args.transfer_source_ipv4)?;
+        Ok(
+            "Pinned backup restored and verified on a clean replacement. Run start to check readiness.",
+        )
     }
 
-    fn activate(&mut self, vault: &Path) -> Result<()> {
-        let pin = self
-            .machine()
-            .restore
-            .clone()
-            .context("activation requires a restored replacement")?;
-        ensure!(
-            self.machine().phase == Phase::Ready,
-            "replacement has not passed readiness"
-        );
-        self.check_fences()?;
-        let id = self.machine().id()?.to_owned();
-        let phase = self.machine().activation;
-        if phase != Activation::Unrequested {
-            ensure!(
-                self.machine().activation_request.is_some(),
-                "legacy activation has no pause ID; use pause --refresh before activating"
-            );
-        }
+    fn activate(&mut self, vault: &Path) -> Result<&'static str> {
+        let m = self.m();
+        let pin = m.restore.clone();
+        let pin = pin.context("activation requires replacement")?;
+        (m.phase == Phase::Ready).or_bail("replacement has not passed readiness")?;
+        let (id, phase) = (m.id()?.to_owned(), m.activation);
         if phase == Activation::Unrequested {
-            let pause_id = self.state.maintenance.pause_id()?.clone();
-            let WorkerKey::Issued { key, .. } = &self.machine().worker_key else {
-                return Err(anyhow!(
-                    "export and deploy the replacement's private bindings first"
-                ));
-            };
-            ensure!(
-                self.boat
-                    .key_id(&id, &self.machine().key_name(), Some(&key.id))?
-                    .is_some(),
-                "replacement Worker key is unavailable"
-            );
-            ensure!(
-                self.observed()?.running(),
-                "replacement Boat machine is not ready"
-            );
-            self.boat.require_network(&id)?;
+            let pid = self.pause_id()?.clone();
+            let key = m
+                .issued_key()
+                .map_err(|_| anyhow!("export bindings first"))?;
+            self.require_running_sandbox(false, "replacement machine not ready")?;
+            let name = self.m().key_name();
+            let live = self.boat.has_key(&id, &name, Some(&key.id))?;
+            live.or_bail("replacement Worker key is unavailable")?;
             self.health(20)?;
-            let local = self.vault(vault);
-            ensure!(
-                local.pin()?.as_ref() == Some(&pin),
-                "local pin no longer matches the replacement"
-            );
-            local.verify(&pin)?;
-            self.state.machine.activation_request = Some(ActivationRequest {
-                generation: pin.generation,
-                sha256: pin.sha256.clone(),
-                boat_machine_id: id.clone(),
-                pause_id,
-            });
+            self.verify_pin(vault, &pin, "local pin no longer matches replacement")?;
+            self.state.machine.activation_request = Some(ActivationRequest::new(&id, pid, &pin));
             self.state.machine.activation = Activation::Pending;
             self.save()?;
-        }
-
-        let request = self
-            .machine()
-            .activation_request
-            .as_ref()
-            .context("missing saved activation request")?;
-        ensure!(
-            request.boat_machine_id == id
-                && request.generation == pin.generation
-                && request.sha256 == pin.sha256,
-            "saved activation does not match the recorded restore pin and machine"
-        );
-        if phase != Activation::Confirmed {
-            ensure!(
-                &request.pause_id == self.state.maintenance.pause_id()?,
-                "saved activation does not match the recorded pause"
-            );
-        }
-        if phase == Activation::Unrequested {
-            self.edge().activate(request)?;
         } else {
-            match self.edge().activation_status(request)? {
-                ActivationStatus::Committed => (),
-                ActivationStatus::Paused if phase == Activation::Pending => {
-                    self.edge().activate(request)?
-                }
-                _ => {
-                    return Err(anyhow!(
-                        "Worker status did not confirm the saved activation"
-                    ));
+            self.check_fences()?;
+            let ok = m.activation_request.is_some();
+            ok.or_bail("legacy activation has no pause ID; pause --refresh")?;
+        }
+        let req = self.m().activation_request.as_ref();
+        let req = req.context("missing request")?;
+        let same = req.boat_machine_id == id
+            && req.generation == pin.generation
+            && req.sha256 == pin.sha256;
+        same.or_bail("saved activation does not match restore pin")?;
+        if phase != Activation::Confirmed {
+            let ok = &req.pause_id == self.pause_id()?;
+            ok.or_bail("saved activation does not match the recorded pause")?;
+        }
+        match phase {
+            Activation::Unrequested => self.edge().activate(req)?,
+            Activation::Pending | Activation::Confirmed => {
+                let s = self.edge().status()?;
+                if s.paused && phase == Activation::Pending {
+                    self.edge().activate(req)?;
+                } else if s.active_receipt().as_ref() != Some(req) {
+                    bail!("Worker status did not confirm the saved activation");
                 }
             }
         }
-        if phase == Activation::Confirmed {
-            return Ok(());
+        if phase != Activation::Confirmed {
+            self.state.machine.activation = Activation::Confirmed;
+            self.state.maintenance = Maintenance::Unrequested;
+            self.save()?;
         }
-        self.state.machine.activation = Activation::Confirmed;
-        self.state.maintenance = Maintenance::Unrequested;
-        self.save()
+        Ok("Worker confirmed activation of the restored Home.")
     }
 }
 
@@ -1488,242 +1066,122 @@ fn key_name(incarnation: &str) -> String {
     format!("omb-home-worker-{incarnation}")
 }
 
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Action::Check {
-        vault,
-        warn_key_days,
-        ..
-    } = cli.action
-    {
-        return summary(check::run(
-            cli.state_dir,
-            cli.boat,
-            vault.as_deref(),
-            warn_key_days,
-        ));
+    let res = match cli.action {
+        Action::Check(a) => return print_report(check::run(cli.state_dir, cli.boat, a)),
+        Action::UpgradeImage(a) => return print_report(upgrade::run(cli.state_dir, cli.boat, a)),
+        Action::Health { diagnose } => health_check::run(cli.state_dir, cli.boat, diagnose),
+        _ => run(cli),
+    };
+    if let Err(error) = res {
+        eprintln!("omb-operator: {error:#}");
+        return ExitCode::FAILURE;
     }
-    if let Action::UpgradeImage {
-        image,
-        vault,
-        confirm_upgrade,
-    } = cli.action
-    {
-        return summary(upgrade::run(
-            cli.state_dir,
-            cli.boat,
-            &image,
-            &vault,
-            confirm_upgrade,
-        ));
-    }
-    match run(cli) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("omb-operator: {error:#}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    ExitCode::SUCCESS
 }
 
-fn summary(report: Value) -> std::process::ExitCode {
-    println!("{report}");
-    if report["ok"] == true {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    }
+fn print_report(r: Value) -> ExitCode {
+    println!("{r}");
+    ExitCode::from(u8::from(r["ok"] != true))
 }
 
 fn load_state(path: &Path) -> Result<Option<State>> {
-    if path.try_exists()? {
-        let state: State = private::read(path)?;
-        ensure!(
-            matches!(state.version, 1 | 2),
-            "unsupported operator journal version"
-        );
-        state.machine.validate_renewal(state.version)?;
-        ensure!(
-            state.machine.fence_keys.is_none()
-                || (matches!(state.machine.phase, Phase::Fencing | Phase::Fenced)
-                    && matches!(state.machine.worker_key, WorkerKey::Issued { .. })
-                    && (state.machine.fence_keys != Some(FenceKeys::Retired)
-                        || state.machine.renewal.is_none())),
-            "inconsistent Worker key fencing journal"
-        );
-        ensure!(
-            state.machine.fence_stop.is_none()
-                || (state.machine.phase == Phase::Fencing
-                    && state.machine.fence_keys == Some(FenceKeys::Retired)),
-            "inconsistent Worker stop journal"
-        );
-        Ok(Some(state))
-    } else {
-        Ok(None)
+    if !path.try_exists()? {
+        return Ok(None);
     }
+    let state: State = private::read(path)?;
+    matches!(state.version, 1 | 2).or_bail("unsupported journal version")?;
+    state.machine.validate_renewal(state.version)?;
+    let m = &state.machine;
+    let fencing = matches!(m.phase, Phase::Fencing | Phase::Fenced);
+    let ret = m.fence_keys == Some(FenceKeys::Retired);
+    let fk =
+        m.fence_keys.is_none() || (fencing && m.issued().is_ok() && (!ret || m.renewal.is_none()));
+    fk.or_bail("inconsistent Worker key fencing journal")?;
+    let fs = m.fence_stop.is_none() || (m.phase == Phase::Fencing && ret);
+    fs.or_bail("inconsistent Worker stop journal")?;
+    Ok(Some(state))
 }
 
 fn run(cli: Cli) -> Result<()> {
-    if let Action::Health { diagnose } = cli.action {
-        return health_check::run(cli.state_dir, cli.boat, diagnose);
-    }
-    ensure!(
-        cli.state_dir.is_absolute(),
-        "operator directory must be absolute"
-    );
+    (cli.state_dir.is_absolute()).or_bail("operator dir must be absolute")?;
     private::directory(&cli.state_dir)?;
     let _lock = private::lock(&cli.state_dir)?;
     let path = cli.state_dir.join("state.json");
-    let mut state = load_state(&path)?;
+    let state = load_state(&path)?;
     if let Action::Init { config, vault } = &cli.action {
         let settings: Settings = private::read(config)?;
         settings.validate()?;
         let program = binary(vault)?;
-        if let Some(state) = state {
-            ensure!(
-                state.settings == settings
-                    && state.machine.phase == Phase::Planned
-                    && state.fenced.is_empty(),
-                "operator directory already belongs to a configured Home"
-            );
+        if let Some(s) = state {
+            let ok =
+                s.settings == settings && s.machine.phase == Phase::Planned && s.fenced.is_empty();
+            ok.or_bail("directory already belongs to a configured Home")?;
         } else {
-            ensure!(
-                fs::read_dir(&cli.state_dir)?
-                    .all(|entry| entry.is_ok_and(|e| e.file_name() == "operator.lock")),
-                "initialize in an empty private operator directory"
-            );
-            state = Some(State {
+            let mut entries = fs::read_dir(&cli.state_dir)?;
+            let empty = entries.all(|e| e.is_ok_and(|e| e.file_name() == "operator.lock"));
+            empty.or_bail("initialize in an empty operator directory")?;
+            let home = Home {
+                id: uuid()?,
+                bootstrap: token()?,
+                owner_key: token()?,
+                export_key: token()?,
+            };
+            let s = State {
                 version: 1,
                 settings,
-                home: Home {
-                    id: uuid()?,
-                    bootstrap: token()?,
-                    owner_key: token()?,
-                    export_key: token()?,
-                },
+                home,
                 machine: Machine::new(None)?,
                 maintenance: Maintenance::Unrequested,
                 fenced: Vec::new(),
-            });
-            private::write(&path, &state)?;
+            };
+            private::write(&path, &s)?;
         }
-        Vault {
-            root: &cli.state_dir,
-            program: &program,
-        }
-        .init()?;
+        Vault(&program, &cli.state_dir).init()?;
         println!("Private operator state initialized.");
         return Ok(());
     }
 
     let state = state.context("initialize the operator directory first")?;
     state.settings.validate()?;
-    let mut operator = Operator {
+    let mut op = Operator {
         dir: cli.state_dir,
         boat: Boat::open(cli.boat)?,
         state,
     };
-    let message = match cli.action {
-        Action::Init { .. } => unreachable!(),
-        Action::Install {
-            runtime,
-            vault,
-            transfer_source_ipv4,
-        } => {
-            ensure!(
-                operator.machine().restore.is_none(),
-                "use recover for a replacement installation"
-            );
-            operator.install(&binary(&runtime)?, &binary(&vault)?, transfer_source_ipv4)?;
-            "Home installed. Run start to verify private app readiness."
+    let msg: String = match cli.action {
+        Action::Install(a) => {
+            (op.m().restore.is_none()).or_bail("use recover for a replacement installation")?;
+            op.install(&binary(&a.runtime)?, &binary(&a.vault)?, a.transfer_source_ipv4)?;
+            "Home installed. Run start to verify private app readiness.".into()
         }
-        Action::ConfirmRuntime {
-            previous,
-            runtime,
-            previous_vault,
-            vault,
-            confirm_switch,
-        } => {
-            ensure!(confirm_switch, "runtime switch requires --confirm-switch");
-            operator.confirm_runtime(&previous, &runtime, previous_vault.as_deref(), &vault)?;
-            "Runtime switch verified and recorded for the paused Home."
-        }
-        Action::Start => {
-            operator.start()?;
-            "Private Home readiness verified."
-        }
-        Action::Health { .. } | Action::Check { .. } | Action::UpgradeImage { .. } => {
-            unreachable!()
-        }
-        Action::Bindings {
-            approved_private_deployment,
-            key_file,
-            issue_key,
-        } => {
-            ensure!(
-                approved_private_deployment,
-                "bindings require approved private deployment"
-            );
-            if operator.bindings(key_file.as_deref(), issue_key)? {
-                "Worker bindings saved to an owner-only file in the operator directory."
-            } else {
-                "Protected key request saved. Import the response from a Boat owner."
-            }
-        }
+        Action::ConfirmRuntime(a) => op.confirm_runtime(a)?.into(),
+        Action::Start => op.start()?.into(),
+        Action::Bindings(a) => op.bindings(a)?.into(),
         Action::Pause { refresh, reconcile } => {
             if reconcile {
-                operator.reconcile_pause()?;
-                "Worker confirmed rollback of the recorded pause on the same sandbox."
+                op.reconcile_pause()?;
+                "Worker confirmed rollback of the recorded pause on the same sandbox.".into()
             } else {
-                operator.pause(refresh)?;
-                "Worker confirmed its control loop is paused."
+                op.pause(refresh)?;
+                "Worker confirmed its control loop is paused.".into()
             }
         }
-        Action::RenewKey { action } => operator.renew_key(action)?,
-        Action::Export { vault } => {
-            let pin = operator.vault(&binary(&vault)?).export(&operator.edge())?;
-            println!(
-                "Independent backup generation {} verified and pinned.",
-                pin.generation
-            );
-            return Ok(());
+        Action::RenewKey { action } => op.renew_key(action)?.into(),
+        Action::Export(VaultArg { vault }) => {
+            let g = op.vault(&binary(&vault)?).export(&op.edge())?.generation;
+            format!("Independent backup generation {g} verified and pinned.")
         }
         Action::Fence { loss_proof, vault } => {
             let proof = loss_proof.as_deref().map(private::read).transpose()?;
-            operator.fence(&binary(&vault)?, proof)?;
-            "Old scoped control revoked and old writer fence confirmed."
+            op.fence(&binary(&vault)?, proof)?.into()
         }
-        Action::Recover {
-            runtime,
-            vault,
-            app_origin,
-            transfer_source_ipv4,
-        } => {
-            operator.recover(
-                &binary(&runtime)?,
-                &binary(&vault)?,
-                transfer_source_ipv4,
-                app_origin,
-            )?;
-            "Pinned backup restored and verified on a clean replacement. Run start to check readiness."
-        }
-        Action::Activate { vault } => {
-            operator.activate(&binary(&vault)?)?;
-            "Worker confirmed activation of the restored Home."
-        }
-        Action::Status => {
-            println!(
-                "{}",
-                json!({
-                    "phase": operator.machine().phase,
-                    "replacement": operator.machine().restore.is_some(),
-                    "retiredWriters": operator.state.fenced.len(),
-                    "keyRenewal": operator.machine().renewal.as_ref().map(|renewal| renewal.phase),
-                })
-            );
-            return Ok(());
-        }
+        Action::Recover { install: i, app_origin: o } => op.recover(i, o)?.into(),
+        Action::Activate(VaultArg { vault }) => op.activate(&binary(&vault)?)?.into(),
+        Action::Status => json!({"phase": op.m().phase, "replacement": op.m().restore.is_some(), "retiredWriters": op.state.fenced.len(), "keyRenewal": op.m().renewal.as_ref().map(|r| r.phase)}).to_string(),
+        _ => unreachable!(),
     };
-    println!("{message}");
+    println!("{msg}");
     Ok(())
 }

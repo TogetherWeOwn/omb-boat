@@ -1,182 +1,138 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use anyhow::{Result, anyhow};
+use clap::Args;
 use serde_json::{Value, json};
 
-use crate::{Operator, WorkerKey, binary, health_check, http, runtime_switch};
+use crate::{Ensure, Operator, binary, health_check, runtime_switch};
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Wake {
-    woke_at: u64,
-    received_at: u64,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Worker {
-    #[serde(skip_serializing)]
-    boat_machine_id: String,
-    paused: bool,
-    generation: u64,
-    resume_requests: u64,
-    resume_accepted: u64,
-    stop_requests: u64,
-    last_home_wake: Option<Wake>,
-    last_external_wake: Option<u64>,
+#[derive(Args)]
+pub struct CheckArgs {
+    #[arg(long, requires = "vault")]
+    verify_backup: bool,
+    #[arg(long, requires = "verify_backup")]
+    vault: Option<PathBuf>,
+    #[arg(long, default_value_t = 7)]
+    warn_key_days: u64,
 }
 
 impl Operator {
     pub fn worker_key_days(&self) -> Result<i64> {
-        let machine = self.machine();
-        let WorkerKey::Issued { key, .. } = &machine.worker_key else {
-            anyhow::bail!("no Worker key")
-        };
-        self.boat.key_days(machine.id()?, &machine.key_name(), key)
+        let m = self.m();
+        let key = m.issued_key().map_err(|_| anyhow!("no Worker key"))?;
+        self.boat.key_days(m.id()?, &m.key_name(), key)
     }
 
     pub fn trusted_vault(&self, path: &Path) -> Result<PathBuf> {
-        let program = binary(path)?;
-        let recorded = self
-            .machine()
-            .binaries
-            .as_ref()
-            .context("missing binary receipt")?;
-        ensure!(
-            runtime_switch::executable_digest(&program)? == recorded.vault_sha256,
-            "Vault mismatch"
-        );
-        Ok(program)
+        let prog = binary(path)?;
+        let sha = runtime_switch::executable_digest(&prog)?;
+        (sha == self.bins()?.vault_sha256).or_bail("Vault mismatch")?;
+        Ok(prog)
     }
 }
 
-pub fn run(dir: PathBuf, boat: Option<PathBuf>, vault: Option<&Path>, threshold: u64) -> Value {
-    let (operator, _lock) = match health_check::open(dir, boat) {
-        Ok(open) => open,
-        Err(status) => return json!({"v":1,"ok":false,"errors":[status],"warnings":[]}),
-    };
-    let machine = operator.machine();
-    if operator.state.settings.validate().is_err()
-        || !http::credential(&operator.state.home.export_key)
-        || machine.id().is_err()
-    {
-        return json!({"v":1,"ok":false,"errors":["invalid_state"],"warnings":[]});
+fn flag(list: &mut Vec<&'static str>, on: bool, code: &'static str) {
+    if on {
+        list.push(code);
     }
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-    let mut report = json!({"v":1,"home":{"status":"unavailable"}});
-    let worker = operator.edge().status::<Worker>();
-    let bound = match &worker {
-        Ok(status) => {
-            let matches = Some(&status.boat_machine_id) == machine.id.as_ref();
-            report["worker"] = json!(status);
-            report["worker"]["reachable"] = json!(true);
-            report["worker"]["machineMatches"] = json!(matches);
-            if !matches {
-                errors.push("worker_mismatch");
-            }
-            if status.paused {
-                warnings.push("worker_paused");
-            }
-            matches
+}
+
+pub fn run(dir: PathBuf, boat: Option<PathBuf>, a: CheckArgs) -> Value {
+    let fail = |e: Value| json!({"v":1,"ok":false,"errors":[e],"warnings":[]});
+    let (op, _lock) = match health_check::open(dir, boat, 15) {
+        Ok(open) => open,
+        Err(status) => return fail(json!(status)),
+    };
+    let m = op.m();
+    if !(op.valid_config() && m.id().is_ok()) {
+        return fail(json!("invalid_state"));
+    }
+    let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+    let mut home = json!({"status":"unavailable"});
+    let status = op.edge().status().ok();
+    let worker = status.filter(|s| s.boat_machine_id.is_some());
+    let (bound, w_json) = match &worker {
+        Some(s) => {
+            let ok = m.id.as_deref().is_some_and(|id| s.matches_machine(id));
+            let mut w = json!(s);
+            w["reachable"] = json!(true);
+            w["machineMatches"] = json!(ok);
+            flag(&mut errors, !ok, "worker_mismatch");
+            flag(&mut warnings, s.paused, "worker_paused");
+            (ok, w)
         }
-        Err(_) => {
-            report["worker"] = json!({"reachable":false});
+        None => {
             errors.push("worker_unavailable");
-            false
+            (false, json!({"reachable":false}))
         }
     };
-    if let Ok(sandbox) = operator.observed() {
-        let network = operator.boat.require_network(&sandbox.id).is_ok();
-        let state = match sandbox.state.as_str() {
-            state @ ("idle" | "ready" | "running" | "stopped" | "archived" | "starting"
-            | "stopping" | "error") => state,
-            _ => "unknown",
-        };
-        report["boat"] = json!({"state":state,"networkVerified":network});
-        if !network {
-            errors.push("boat_network");
-        }
-        if !machine
-            .host
-            .as_ref()
-            .is_some_and(|host| sandbox.matches_runtime_origin(&host.origin))
-        {
+    let boat_json = if let Ok(sb) = op.observed() {
+        let net = op.boat.require_network(&sb.id).is_ok();
+        let mut ks = "idle ready running stopped archived starting stopping error".split(' ');
+        let st = ks.find(|&s| s == sb.state).unwrap_or("unknown");
+        flag(&mut errors, !net, "boat_network");
+        let host = m.host.as_ref();
+        if !host.is_some_and(|h| sb.matches_runtime_origin(&h.origin)) {
             errors.push("origin_mismatch");
-        } else if matches!(state, "archived" | "stopped") {
-            report["home"] = json!({"status":"asleep"});
-        } else if !sandbox.running() {
+        } else if matches!(st, "archived" | "stopped") {
+            home = json!({"status":"asleep"});
+        } else if !sb.running() {
             errors.push("boat_unavailable");
-        } else if network && bound && worker.as_ref().is_ok_and(|w| !w.paused) {
-            match health_check::inspect(&operator, false, None) {
-                Ok(reports) => {
-                    report["home"] = reports.monitor();
-                    if !reports.healthy(true) {
-                        errors.push("home_health_or_isolation");
-                    }
+        } else if net && bound && worker.as_ref().is_some_and(|w| !w.paused) {
+            match health_check::inspect(&op, false, None) {
+                Ok(h) => {
+                    home = h.monitor();
+                    flag(&mut errors, !h.healthy(true), "home_health_or_isolation");
                 }
-                Err(status) => {
-                    report["home"] = json!({"status":status});
+                Err(s) => {
+                    home = json!({"status":s});
                     errors.push("home_unavailable");
                 }
             }
         }
+        json!({"state":st,"networkVerified":net})
     } else {
-        report["boat"] = json!({"state":"unavailable"});
         errors.push("boat_lookup");
-    }
-    if !matches!(
-        operator.state.maintenance,
-        crate::Maintenance::Unrequested | crate::Maintenance::Resumed(_)
-    ) || machine.phase != crate::Phase::Ready
-        || machine.activation == crate::Activation::Pending
-        || (machine.restore.is_some()
-            && machine.activation != crate::Activation::Confirmed
-            && !matches!(operator.state.maintenance, crate::Maintenance::Resumed(_)))
-        || machine.renewal.is_some()
-        || machine.resume_pending
-        || machine.transfer.is_some()
-    {
-        warnings.push("maintenance");
-    }
-    report["key"] = match operator.worker_key_days() {
-        Ok(days) => {
-            let status = if days <= 0 {
-                errors.push("expired");
-                "expired"
-            } else if days as u64 <= threshold {
-                warnings.push("expiring_soon");
-                "expiring_soon"
-            } else {
-                "ok"
+        json!({"state":"unavailable"})
+    };
+    flag(&mut warnings, op.in_maintenance(), "maintenance");
+    let key = match op.worker_key_days() {
+        Ok(d) => {
+            let s = match d {
+                ..=0 => "expired",
+                d if d as u64 <= a.warn_key_days => "expiring_soon",
+                _ => "ok",
             };
-            json!({"daysRemaining":days,"status":status})
+            flag(&mut errors, s == "expired", "expired");
+            flag(&mut warnings, s == "expiring_soon", "expiring_soon");
+            json!({"daysRemaining":d,"status":s})
         }
         Err(_) => {
             errors.push("key_unavailable");
             json!({"status":"unavailable"})
         }
     };
-    if let Some(path) = vault {
-        report["backup"] = match operator.trusted_vault(path).and_then(|program| {
-            ensure!(bound, "unexpected Worker");
-            operator.vault(&program).audit(&operator.edge())
-        }) {
-            Ok((pin, current)) if worker.is_ok_and(|w| w.generation == pin.generation) => {
-                if !current {
-                    warnings.push("pin_behind");
-                }
-                json!({"status":"verified","generation":pin.generation,"localPin":if current {"current"}else{"behind"}})
+    let backup = a.vault.as_deref().map(|path| {
+        let audit = op.trusted_vault(path).and_then(|p| {
+            bound.or_bail("unexpected Worker")?;
+            op.vault(&p).audit(&op.edge())
+        });
+        match audit {
+            Ok((pin, cur)) if worker.is_some_and(|w| w.generation == pin.generation) => {
+                flag(&mut warnings, !cur, "pin_behind");
+                let local = if cur { "current" } else { "behind" };
+                json!({"status":"verified","generation":pin.generation,"localPin":local})
             }
             _ => {
                 errors.push("backup_verification");
                 json!({"status":"failed"})
             }
-        };
+        }
+    });
+    let ok = warnings.is_empty() && errors.is_empty();
+    let mut r = json!({"v":1,"ok":ok,"worker":w_json,"boat":boat_json,"home":home,"key":key,"errors":errors,"warnings":warnings});
+    if let Some(b) = backup {
+        r["backup"] = b;
     }
-    report["ok"] = json!(warnings.is_empty() && errors.is_empty());
-    report["errors"] = json!(errors);
-    report["warnings"] = json!(warnings);
-    report
+    r
 }

@@ -1,50 +1,50 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind::NotFound, Read};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use omb_home::parse_rfc3339_ms as rfc3339;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use url::Url;
+use serde_json::{Value, json};
 
 use crate::http::{Request, credential, https_origin};
+use crate::{Ensure, key_name, private};
 
 const PROJECT: &str = "omb-boat";
 const TTL_SECONDS: u32 = 1800;
-const INCLUDED_HEADROOM_SECONDS: u32 = TTL_SECONDS + 300;
-const MIN_INCLUDED_STARTS: u64 = 3;
+const HEADROOM: u32 = TTL_SECONDS + 300;
+const MIN_STARTS: u64 = 3;
 const MAX_QUOTE_TIME: Duration = Duration::from_secs(10);
+const DAY_MS: i64 = 86_400_000;
 pub const ACTIONS: &str =
     "sandbox.read,sandbox.resume,sandbox.update,sandbox.stop,exec,account.read";
 
-pub struct Boat {
-    program: PathBuf,
-    keep: PathBuf,
-    timeout: Option<Duration>,
+fn now_ms() -> Result<i64> {
+    let d = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    Ok(d.as_millis().try_into()?)
 }
+
+fn ts_ms(v: &Value) -> Option<i64> {
+    rfc3339(v.as_str()?)
+}
+
+fn text<'a>(v: &'a Value, msg: &'static str) -> Result<&'a str> {
+    v.as_str().context(msg)
+}
+
+fn all_null(v: &Value, keys: &str) -> bool {
+    keys.split(' ').all(|k| v[k].is_null())
+}
+
+pub struct Boat(PathBuf, PathBuf, Option<Duration>);
 
 pub struct StartQuote(Instant);
-
-impl StartQuote {
-    fn require_fresh(&self) -> Result<()> {
-        ensure!(
-            self.0.elapsed() <= MAX_QUOTE_TIME,
-            "Boat limits quote expired before dispatch"
-        );
-        Ok(())
-    }
-}
-
-pub enum StartReply {
-    Reconcile,
-    NoReadyMachine,
-}
 
 #[derive(Deserialize)]
 struct Stop {
@@ -62,6 +62,7 @@ pub struct FenceStop {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Sandbox {
     pub id: String,
     pub state: String,
@@ -70,93 +71,61 @@ pub struct Sandbox {
     #[serde(rename = "type")]
     class: String,
     snapshots: bool,
-    #[serde(rename = "snapshotAvailable")]
     snapshot_available: Option<bool>,
-    #[serde(rename = "stoppedAt")]
     stopped_at: Option<String>,
-    #[serde(rename = "archiveAfter")]
     archive_after: Option<String>,
-    #[serde(rename = "dataExpiredAt")]
     data_expired_at: Option<String>,
     stop: Option<Stop>,
-    #[serde(rename = "billingMultiplier")]
     billing_multiplier: f64,
     labels: BTreeMap<String, String>,
 }
 
 impl Sandbox {
+    fn stop_terminal(&self) -> bool {
+        let term = |s: &Stop| matches!(s.status.as_str(), "completed" | "failed" | "superseded");
+        self.stop.as_ref().is_none_or(term)
+    }
+
     pub fn matches_runtime_origin(&self, origin: &str) -> bool {
-        !self.subdomain.is_empty()
-            && self.subdomain.len() <= 58
-            && self
-                .subdomain
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && origin == format!("https://{}-8787.on.boat.dev", self.subdomain)
+        let ch = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        let sub = &self.subdomain;
+        let ok = (1..=58).contains(&sub.len()) && sub.bytes().all(ch);
+        ok && origin == format!("https://{sub}-8787.on.boat.dev")
     }
 
     pub fn running(&self) -> bool {
-        matches!(self.state.as_str(), "ready" | "running" | "idle")
-            && self.stop.as_ref().is_none_or(|stop| {
-                matches!(stop.status.as_str(), "completed" | "failed" | "superseded")
-            })
+        matches!(self.state.as_str(), "ready" | "running" | "idle") && self.stop_terminal()
     }
 
     pub fn stopped(&self) -> bool {
-        let completed = self
-            .stop
-            .as_ref()
-            .is_some_and(|stop| stop.status == "completed" && !stop.forced && stop.error.is_none());
-        (completed && matches!(self.state.as_str(), "stopped" | "archived")
-            || self.state == "archived" && self.stop.is_none())
-            && self.snapshot_available == Some(true)
-            && self
-                .stopped_at
-                .as_deref()
-                .is_some_and(|at| OffsetDateTime::parse(at, &Rfc3339).is_ok())
-            && self.archive_after.is_none()
-            && self.data_expired_at.is_none()
+        let done = |s: &Stop| s.status == "completed" && !s.forced && s.error.is_none();
+        let st = matches!(self.state.as_str(), "stopped" | "archived");
+        let off = (self.stop.as_ref().is_some_and(done) && st)
+            || (self.state == "archived" && self.stop.is_none());
+        let at = self.stopped_at.as_deref().and_then(rfc3339).is_some();
+        let clean = self.archive_after.is_none() && self.data_expired_at.is_none();
+        off && self.snapshot_available == Some(true) && at && clean
     }
 
     pub fn permits_loss_attestation(&self) -> bool {
-        self.stopped()
-            || (self.state == "error"
-                && self.archive_after.is_none()
-                && self.stop.as_ref().is_none_or(|stop| {
-                    matches!(stop.status.as_str(), "completed" | "failed" | "superseded")
-                }))
+        let err = self.state == "error" && self.archive_after.is_none() && self.stop_terminal();
+        self.stopped() || err
     }
 
-    pub fn stopped_with_receipt(&self) -> bool {
-        self.stop.is_some() && self.stopped()
+    pub fn legacy_fencing(&self) -> bool {
+        (self.stop.is_some() && self.stopped()) || self.next_fence_stop(None).is_some()
     }
 
-    pub fn next_fence_stop(&self, requested: Option<&FenceStop>) -> Option<FenceStop> {
-        if !self.running() {
-            return None;
-        }
-        let previous_id = match &self.stop {
-            None if requested.is_none() => None,
-            Some(stop) => {
-                let id = stop.id.as_deref()?.strip_prefix("stop_")?;
-                if !matches!(id.len(), 16 | 32)
-                    || !id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-                {
-                    return None;
-                }
-                if let Some(requested) = requested
-                    && (!matches!(stop.status.as_str(), "failed" | "superseded")
-                        || stop.id == requested.previous_id)
-                {
-                    return None;
-                }
-                stop.id.clone()
-            }
-            None => return None,
+    pub fn next_fence_stop(&self, req: Option<&FenceStop>) -> Option<FenceStop> {
+        let Some(s) = self.running().then_some(&self.stop)? else {
+            return req.is_none().then_some(FenceStop { previous_id: None });
         };
-        Some(FenceStop { previous_id })
+        let id = s.id.as_deref()?.strip_prefix("stop_")?;
+        let ok = matches!(id.len(), 16 | 32) && private::is_hex(id);
+        let retry = matches!(s.status.as_str(), "failed" | "superseded");
+        let fresh = !req.is_some_and(|r| !retry || s.id == r.previous_id);
+        let prev = s.id.clone();
+        (ok && fresh).then_some(FenceStop { previous_id: prev })
     }
 }
 
@@ -164,6 +133,12 @@ impl Sandbox {
 pub struct Hosting {
     pub origin: String,
     pub port_auth: String,
+}
+
+impl Hosting {
+    pub fn cookie(&self) -> String {
+        format!("_port_auth={}", self.port_auth)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -175,42 +150,35 @@ pub struct Key {
 pub struct KeyInventory(Vec<Value>);
 
 impl KeyInventory {
-    pub fn record(
-        &self,
-        sandbox: &str,
-        name: &str,
-        known_id: Option<&str>,
-    ) -> Result<Option<&Value>> {
-        let mut matches = self
-            .0
-            .iter()
-            .filter(|key| key["name"] == name || known_id.is_some_and(|id| key["id"] == id));
-        let Some(record) = matches.next() else {
+    pub fn record(&self, sb: &str, name: &str, known: Option<&str>) -> Result<Option<&Value>> {
+        let hit = |k: &&Value| k["name"] == name || known.is_some_and(|id| k["id"] == id);
+        let mut hits = self.0.iter().filter(hit);
+        let Some(rec) = hits.next() else {
             return Ok(None);
         };
-        ensure!(
-            matches.next().is_none(),
-            "multiple keys match the Worker key name or ID"
-        );
-        let id = matching_key(record, name, sandbox)?;
-        ensure!(
-            known_id.is_none_or(|known| id == known),
-            "Boat returned a different Worker key ID"
-        );
-        ensure!(
-            self.0.iter().filter(|key| key["id"] == id).count() == 1,
-            "multiple keys match the Worker key ID"
-        );
-        Ok(Some(record))
+        (hits.next().is_none()).or_bail("multiple keys match Worker key")?;
+        let id = matching_key(rec, name, sb)?;
+        (known.is_none_or(|k| id == k)).or_bail("Boat returned a different Worker key ID")?;
+        (self.0.iter().filter(|k| k["id"] == id).count() == 1).or_bail("multiple keys match ID")?;
+        Ok(Some(rec))
     }
 
-    pub fn has_worker_key(&self, base_name: &str, known_id: Option<&str>, except: &[&str]) -> bool {
-        let prefix = format!("{base_name}-");
-        self.0.iter().any(|key| {
-            let name = key["name"].as_str().unwrap_or_default();
-            known_id.is_some_and(|id| key["id"] == id)
-                || (!except.contains(&name) && (name == base_name || name.starts_with(&prefix)))
+    fn require(&self, sb: &str, name: &str, id: &str, msg: &'static str) -> Result<&Value> {
+        self.record(sb, name, Some(id))?.context(msg)
+    }
+
+    pub fn has_worker_key(&self, base: &str, known: Option<&str>, except: &[&str]) -> bool {
+        let pfx = format!("{base}-");
+        self.0.iter().any(|k| {
+            let n = k["name"].as_str().unwrap_or_default();
+            let hit = !except.contains(&n) && (n == base || n.starts_with(&pfx));
+            known.is_some_and(|id| k["id"] == id) || hit
         })
+    }
+
+    pub fn check_clean(&self, inc: &str, known: Option<&str>, except: &[&str]) -> Result<()> {
+        let ok = !self.has_worker_key(&key_name(inc), known, except);
+        ok.or_bail("another Worker key remains; reconcile with Boat owner")
     }
 }
 
@@ -222,7 +190,6 @@ struct ExecReceipt {
     timed_out: bool,
     launcher_failed: bool,
     oom_killed: bool,
-    // A completed command must report null or a signal explicitly.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     signal: Option<String>,
     stdout_truncated: bool,
@@ -231,886 +198,510 @@ struct ExecReceipt {
     stderr: String,
 }
 
-fn start_reply(output: &Output) -> StartReply {
-    if output.status.success() {
-        return StartReply::Reconcile;
-    }
-    let stream = match (output.stdout.is_empty(), output.stderr.is_empty()) {
-        (false, true) => &output.stdout,
-        (true, false) => &output.stderr,
-        _ => return StartReply::Reconcile,
+fn is_no_ready_machine(out: &Output) -> bool {
+    let (so, se) = (&out.stdout, &out.stderr);
+    let stream = match (out.status.success(), so.is_empty(), se.is_empty()) {
+        (false, false, true) => so,
+        (false, true, false) => se,
+        _ => return false,
     };
-    let Ok(reply) = serde_json::from_slice::<Value>(stream) else {
-        return StartReply::Reconcile;
-    };
-    let expected_error = |code: &Value| code == "no_ready_machine";
-    let reported_code = reply.get("code");
-    let error = reply.get("error");
-    let nested_code = error.and_then(|error| error.get("code"));
-    let direct_error = error.filter(|value| value.is_string());
-    let codes = [reported_code, nested_code, direct_error];
-    let documented_cli_refusal = reply["event"] == "error"
-        && reported_code.is_some_and(expected_error)
-        && reply["status"].as_u64() == Some(503);
-    if (reply["ok"] == false || documented_cli_refusal)
-        && reply.get("ok").is_none_or(|ok| ok == false)
-        && reply
-            .get("status")
-            .is_none_or(|status| status.as_u64() == Some(503))
-        && error
-            .and_then(|error| error.get("status"))
-            .is_none_or(|status| status.as_u64() == Some(503))
-        && reply.get("event").is_none_or(|event| event == "error")
-        && ["id", "sandboxId", "sandbox", "sandboxes"]
-            .iter()
-            .all(|field| reply[*field].is_null())
-        && codes.into_iter().flatten().any(expected_error)
-        && [reported_code, nested_code]
-            .into_iter()
-            .flatten()
-            .all(expected_error)
-    {
-        StartReply::NoReadyMachine
-    } else {
-        StartReply::Reconcile
-    }
-}
-
-fn included_window(window: &Value) -> bool {
-    let (Some(limit), Some(used), Some(remaining)) = (
-        window["limit"].as_u64(),
-        window["used"].as_u64(),
-        window["remaining"].as_u64(),
-    ) else {
+    let Ok(r) = serde_json::from_slice::<Value>(stream) else {
         return false;
     };
-    remaining >= MIN_INCLUDED_STARTS && limit.checked_sub(used) == Some(remaining)
+    let is_c = |v: &Value| v == "no_ready_machine";
+    let (code, err) = (r.get("code"), r.get("error"));
+    let nested = err.and_then(|e| e.get("code"));
+    let st503 = |v: Option<&Value>| v.is_none_or(|x| *x == 503);
+    let cli = r["event"] == "error" && code.is_some_and(is_c) && r["status"] == 503;
+    let errs = [code, nested, err.filter(|v| v.is_string())];
+    let any_c = errs.into_iter().flatten().any(is_c);
+    let all_c = [code, nested].into_iter().flatten().all(is_c);
+    let ok = (r["ok"] == false || cli) && r.get("ok").is_none_or(|v| v == false);
+    let st = st503(r.get("status")) && st503(err.and_then(|e| e.get("status")));
+    let ev = r.get("event").is_none_or(|v| v == "error");
+    ok && st && ev && all_null(&r, "id sandboxId sandbox sandboxes") && any_c && all_c
 }
 
 fn sandbox_id(id: &str) -> bool {
-    id.strip_prefix("bx_").is_some_and(|suffix| {
-        !suffix.is_empty()
-            && suffix.len() <= 32
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    })
+    let ch = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let ok = |s: &str| (1..=32).contains(&s.len()) && s.bytes().all(ch);
+    id.strip_prefix("bx_").is_some_and(ok)
+}
+
+fn spawn_pipe(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = tx.send(pipe.read_to_end(&mut buf).map(|_| buf));
+    });
+    rx
 }
 
 impl Boat {
     pub fn open(program: Option<PathBuf>) -> Result<Self> {
-        if let Some(path) = &program {
-            ensure!(
-                path.is_absolute(),
-                "Boat CLI override must be an absolute path"
-            );
-        }
+        let abs = program.as_ref().is_none_or(|p| p.is_absolute());
+        abs.or_bail("Boat CLI override must be an absolute path")?;
         let home = std::env::home_dir().context("find Boat hold file")?;
-        ensure!(home.is_absolute(), "home directory must be absolute");
-        Ok(Self {
-            program: program.unwrap_or_else(|| PathBuf::from("boat")),
-            keep: home.join(".local/state/boat-clean/keep"),
-            timeout: None,
-        })
+        (home.is_absolute()).or_bail("home directory must be absolute")?;
+        let keep = home.join(".local/state/boat-clean/keep");
+        Ok(Self(program.unwrap_or_else(|| "boat".into()), keep, None))
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.2 = Some(timeout);
         self
     }
 
-    fn output<I, S>(&self, args: I) -> Result<Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let mut command = Command::new(&self.program);
-        command
-            .args(["--org", "personal", "--no-update"])
-            .args(args)
-            .env_remove("BOAT_API_URL")
-            .env_remove("BOAT_API_KEY")
-            .env_remove("BOAT_ORG")
-            .stdin(Stdio::null());
-        let Some(timeout) = self.timeout else {
-            return command.output().context("launch Boat CLI");
+    fn output(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Output> {
+        let mut cmd = Command::new(&self.0);
+        cmd.args(["--org", "personal", "--no-update"]).args(args);
+        cmd.stdin(Stdio::null());
+        for k in ["BOAT_API_URL", "BOAT_API_KEY", "BOAT_ORG"] {
+            cmd.env_remove(k);
+        }
+        let Some(timeout) = self.2 else {
+            return cmd.output().context("launch Boat CLI");
         };
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("launch Boat CLI")?;
-        let mut child_stdout = child.stdout.take().context("capture Boat stdout")?;
-        let mut child_stderr = child.stderr.take().context("capture Boat stderr")?;
-        let (out_tx, out_rx) = std::sync::mpsc::channel();
-        let (err_tx, err_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out_tx.send(child_stdout.read_to_end(&mut buf).map(|_| buf));
-        });
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err_tx.send(child_stderr.read_to_end(&mut buf).map(|_| buf));
-        });
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("launch Boat CLI")?;
+        let out = spawn_pipe(child.stdout.take().context("capture stdout")?);
+        let err = spawn_pipe(child.stderr.take().context("capture stderr")?);
         let deadline = Instant::now() + timeout;
         let status = loop {
-            if let Some(status) = child.try_wait().context("wait for Boat CLI")? {
-                break status;
+            if let Some(st) = child.try_wait().context("wait for Boat CLI")? {
+                break st;
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(anyhow!("Boat CLI timed out"));
+                bail!("Boat CLI timed out");
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let collect = |rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
-                       stream: &str|
-         -> Result<Vec<u8>> {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(remaining) {
-                Ok(result) => result.with_context(|| format!("read Boat {stream}")),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    Err(anyhow!("Boat CLI timed out"))
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    Err(anyhow!("read Boat {stream}"))
-                }
-            }
+        let read = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>, n| match rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(r) => r.with_context(|| format!("read Boat {n}")),
+            Err(RecvTimeoutError::Timeout) => bail!("Boat CLI timed out"),
+            Err(RecvTimeoutError::Disconnected) => bail!("read Boat {n}"),
         };
-        let stdout = collect(out_rx, "stdout")?;
-        let stderr = collect(err_rx, "stderr")?;
         Ok(Output {
             status,
-            stdout,
-            stderr,
+            stdout: read(out, "stdout")?,
+            stderr: read(err, "stderr")?,
         })
     }
 
-    fn json(&self, args: &[&str], operation: &str) -> Result<Value> {
-        let output = self.output(args.iter().copied().chain(["--json"]))?;
-        ensure!(
-            output.status.success(),
-            "Boat {operation} failed; reconcile before retrying"
-        );
-        let value: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| anyhow!("invalid Boat {operation} reply"))?;
-        ensure!(
-            value.get("ok").is_none_or(|ok| ok == true),
-            "Boat {operation} refused"
-        );
-        Ok(value)
+    fn json_words(&self, id: Option<&str>, cmd: &str, op: &str) -> Result<Value> {
+        if let Some(id) = id {
+            self.check_holds(id)?;
+        }
+        let out = self.output(cmd.split(' ').chain(["--json"]))?;
+        ensure!(out.status.success(), "Boat {op} failed; reconcile");
+        let val: Value =
+            serde_json::from_slice(&out.stdout).map_err(|_| anyhow!("invalid Boat {op} reply"))?;
+        ensure!(val.get("ok").is_none_or(|v| v == true), "Boat {op} refused");
+        Ok(val)
     }
 
-    fn run(&self, args: &[&str], operation: &str) -> Result<()> {
-        ensure!(
-            self.output(args)?.status.success(),
-            "Boat {operation} failed; reconcile before retrying"
-        );
-        Ok(())
+    fn run_words(&self, id: &str, cmd: &str, err: &str) -> Result<()> {
+        self.check_holds(id)?;
+        (self.output(cmd.split(' '))?.status.success()).or_bail(err)
     }
 
     pub fn require_retention(&self) -> Result<()> {
-        let policy = self.json(&["data-retention", "status"], "data retention")?;
-        ensure!(
-            policy["enabled"] == false && policy["snapshotsOff"] == false,
-            "Boat did not confirm disk retention and enabled snapshots"
-        );
-        Ok(())
+        let p = self.json_words(None, "data-retention status", "data retention")?;
+        let ok = p["enabled"] == false && p["snapshotsOff"] == false;
+        ok.or_bail("Boat did not confirm disk retention and snapshots")
     }
 
     pub fn require_included_start(&self) -> Result<StartQuote> {
         let quote = StartQuote(Instant::now());
-        let limits = self.json(&["limits"], "limits")?;
-        quote.require_fresh()?;
-
-        let plan = &limits["planIncluded"];
-        let allowance = plan["vmHours"].as_f64();
-        let end = plan["periodEnd"]
-            .as_str()
-            .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
-        let headroom = f64::from(INCLUDED_HEADROOM_SECONDS);
-        let capacity = limits["activeSandboxes"]
-            .as_u64()
-            .zip(limits["maxActiveSandboxes"].as_u64());
-        let mut defaults = limits["machineTypes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|machine| machine["type"] == "default");
-        let default_available = defaults
-            .next()
-            .is_some_and(|machine| machine["available"] == true && machine["reason"].is_null())
-            && defaults.next().is_none();
-        ensure!(
-            limits["canStart"] == true
-                && ["teamId", "teamRole", "team", "nextSeat", "startWindowFull"]
-                    .iter()
-                    .all(|field| limits[*field].is_null())
-                && (limits["linearSeats"].is_null() || limits["linearSeats"].as_u64() == Some(0))
-                && limits["nextStartDollars"].as_f64() == Some(0.0)
-                && limits["keepGoing"]["enabled"] == false
-                && matches!(
-                    limits["keepGoing"]["mode"].as_str(),
-                    Some("fail" | "wallet")
-                )
-                && limits["wallet"]["balanceDollars"]
-                    .as_f64()
-                    .is_some_and(|balance| balance >= 0.0)
-                && capacity.is_some_and(|(active, maximum)| active < maximum)
-                && plan["vmHoursRemaining"].as_f64().is_some_and(|hours| {
-                    hours >= headroom / 3600.0 && allowance.is_some_and(|total| hours <= total)
-                })
-                && limits["subscriptionRemainingSeconds"]
-                    .as_u64()
-                    .is_some_and(|seconds| { seconds >= u64::from(INCLUDED_HEADROOM_SECONDS) })
-                && end.is_some_and(|end| end
-                    > OffsetDateTime::now_utc()
-                        + time::Duration::seconds(i64::from(INCLUDED_HEADROOM_SECONDS)))
-                && limits["starts"]["unlimited"] == false
-                && ["minute", "hour", "day"]
-                    .iter()
-                    .all(|window| included_window(&limits["starts"][window]))
-                && default_available,
-            "Boat cannot confirm a zero-dollar personal start, three included starts per rolling window, and 35 minutes of included runtime in the current period"
-        );
+        let l = self.json_words(None, "limits", "limits")?;
+        let fresh = quote.0.elapsed() <= MAX_QUOTE_TIME;
+        fresh.or_bail("Boat limits quote expired before dispatch")?;
+        let (plan, head) = (&l["planIncluded"], f64::from(HEADROOM));
+        let u = |v: &Value, k: &str| v[k].as_u64();
+        let f = |v: &Value, k: &str| v[k].as_f64();
+        let types = l["machineTypes"].as_array().into_iter().flatten();
+        let mut defs = types.filter(|m| m["type"] == "default");
+        let avail = |m: &Value| m["available"] == true && m["reason"].is_null();
+        let def = defs.next().is_some_and(avail) && defs.next().is_none();
+        let cap = u(&l, "activeSandboxes").zip(u(&l, "maxActiveSandboxes"));
+        let cap = cap.is_some_and(|(a, m)| a < m);
+        let hrs = f(plan, "vmHoursRemaining").zip(f(plan, "vmHours"));
+        let hrs = hrs.is_some_and(|(h, t)| h >= head / 3600.0 && h <= t);
+        let sub = u(&l, "subscriptionRemainingSeconds").is_some_and(|s| s >= u64::from(HEADROOM));
+        let cutoff = now_ms().unwrap_or(i64::MAX) + i64::from(HEADROOM) * 1000;
+        let end = ts_ms(&plan["periodEnd"]).is_some_and(|e| e > cutoff);
+        let win_ok = |w: &Value| {
+            let lim = (u(w, "limit"), u(w, "used"), u(w, "remaining"));
+            matches!(lim, (Some(l), Some(u), Some(r)) if r >= MIN_STARTS && l.checked_sub(u) == Some(r))
+        };
+        let s = &l["starts"];
+        let win = win_ok(&s["minute"]) && win_ok(&s["hour"]) && win_ok(&s["day"]);
+        let personal = l["canStart"] == true
+            && all_null(&l, "teamId teamRole team nextSeat startWindowFull")
+            && (l["linearSeats"].is_null() || u(&l, "linearSeats") == Some(0));
+        let kg = &l["keepGoing"];
+        let mode = matches!(kg["mode"].as_str(), Some("fail" | "wallet"));
+        let wal = f(&l["wallet"], "balanceDollars").is_some_and(|b| b >= 0.0);
+        let pr = f(&l, "nextStartDollars") == Some(0.0) && kg["enabled"] == false && mode && wal;
+        let quota = cap && hrs && sub && end && l["starts"]["unlimited"] == false && win && def;
+        (personal && pr && quota).or_bail("Boat cannot confirm a zero-dollar personal start")?;
         Ok(quote)
     }
 
     fn check_holds(&self, id: &str) -> Result<()> {
-        match fs::metadata(&self.keep) {
-            Ok(metadata) => ensure!(metadata.is_file(), "Boat hold file is not a regular file"),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && fs::symlink_metadata(&self.keep)
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                return Ok(());
-            }
-            Err(_) => return Err(anyhow!("Boat hold file is unreadable")),
+        match fs::metadata(&self.1) {
+            Ok(m) => (m.is_file()).or_bail("Boat hold file is not a regular file")?,
+            Err(e) if e.kind() == NotFound && private::is_missing(&self.1) => return Ok(()),
+            Err(_) => bail!("Boat hold file is unreadable"),
         }
-        let holds = fs::read_to_string(&self.keep).context("read Boat hold file")?;
-        for hold in holds.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            ensure!(sandbox_id(hold), "Boat hold file is malformed");
-            ensure!(hold != id, "Boat sandbox is held");
+        let txt = fs::read_to_string(&self.1).context("read Boat hold file")?;
+        for h in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            sandbox_id(h).or_bail("Boat hold file is malformed")?;
+            (h != id).or_bail("Boat sandbox is held")?;
         }
         Ok(())
     }
 
-    pub fn lookup(&self, task: &str, incarnation: &str) -> Result<Option<Sandbox>> {
-        let task_label = format!("task={task}");
-        let incarnation_label = format!("omb-incarnation={incarnation}");
-        let response = self.json(
-            &[
-                "list",
-                "--all",
-                "--label",
-                "project=omb-boat",
-                "--label",
-                &task_label,
-                "--label",
-                &incarnation_label,
-            ],
-            "label lookup",
-        )?;
-        let rows = array(&response, "sandboxes")?;
-        ensure!(rows.len() <= 1, "Boat labels matched multiple sandboxes");
+    pub fn lookup(&self, task: &str, inc: &str) -> Result<Option<Sandbox>> {
+        let cmd = format!(
+            "list --all --label project=omb-boat --label task={task} --label omb-incarnation={inc}"
+        );
+        let reply = self.json_words(None, &cmd, "label lookup")?;
+        let rows = array(&reply, "sandboxes")?;
+        (rows.len() <= 1).or_bail("Boat labels matched multiple sandboxes")?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
-        let sandbox: Sandbox = serde_json::from_value(row.clone())
-            .map_err(|_| anyhow!("Boat lookup omitted ownership, type, state or labels"))?;
-        ensure!(
-            sandbox_id(&sandbox.id)
-                && sandbox.access == "owner"
-                && sandbox.class == "default"
-                && sandbox.snapshots
-                && row.get("team") == Some(&Value::Null)
-                && row["teamId"].is_null()
-                && row["teamRole"].is_null()
-                && row["visibility"].is_null()
-                && sandbox.billing_multiplier == 1.0
-                && sandbox
-                    .labels
-                    .get("project")
-                    .is_some_and(|label| label == PROJECT)
-                && sandbox
-                    .labels
-                    .get("task")
-                    .is_some_and(|label| label == task)
-                && sandbox
-                    .labels
-                    .get("omb-incarnation")
-                    .is_some_and(|label| label == incarnation),
-            "Boat returned an unexpected sandbox or owner"
-        );
-        self.check_holds(&sandbox.id)?;
-        Ok(Some(sandbox))
+        let sb: Sandbox = serde_json::from_value(row.clone()).context("incomplete lookup")?;
+        let lbl = |k, v| sb.labels.get(k).is_some_and(|l| l == v);
+        let labels = lbl("project", PROJECT) && lbl("task", task) && lbl("omb-incarnation", inc);
+        let own = sandbox_id(&sb.id) && sb.access == "owner" && sb.class == "default";
+        let per =
+            row.get("team") == Some(&Value::Null) && all_null(row, "teamId teamRole visibility");
+        let ok = own && sb.snapshots && per && sb.billing_multiplier == 1.0 && labels;
+        ok.or_bail("Boat returned an unexpected sandbox or owner")?;
+        self.check_holds(&sb.id)?;
+        Ok(Some(sb))
     }
 
-    pub fn create(&self, task: &str, incarnation: &str, quote: StartQuote) -> Result<StartReply> {
-        self.check_holds("")?;
-        quote.require_fresh()?;
-        let output = self.output([
-            "new",
-            "--personal",
-            "--name",
-            "Independent Home",
-            "--type",
-            "default",
-            "--ttl",
-            &TTL_SECONDS.to_string(),
-            "--fail-fast",
-            "--no-env",
-            "--network",
-            "open",
-            "--inbound",
-            "boat-only",
-            "--label",
-            "project=omb-boat",
-            "--label",
-            &format!("task={task}"),
-            "--label",
-            &format!("omb-incarnation={incarnation}"),
-            "--json",
-        ])?;
-        Ok(start_reply(&output))
-    }
-
-    pub fn resume(&self, id: &str, quote: StartQuote) -> Result<StartReply> {
+    fn start(&self, id: &str, q: StartQuote, a: &[&str]) -> Result<bool> {
         self.check_holds(id)?;
-        quote.require_fresh()?;
-        let output = self.output([
-            "resume",
-            id,
-            "--no-env",
-            "--ttl",
-            &TTL_SECONDS.to_string(),
-            "--fail-fast",
-            "--json",
-        ])?;
-        Ok(start_reply(&output))
+        let fresh = q.0.elapsed() <= MAX_QUOTE_TIME;
+        fresh.or_bail("Boat limits quote expired before dispatch")?;
+        Ok(is_no_ready_machine(&self.output(a)?))
+    }
+
+    pub fn create(&self, task: &str, inc: &str, quote: StartQuote) -> Result<bool> {
+        let rest = format!(
+            "--type default --ttl {TTL_SECONDS} --fail-fast --no-env --network open --inbound boat-only --label project=omb-boat --label task={task} --label omb-incarnation={inc} --json"
+        );
+        let mut a = vec!["new", "--personal", "--name", "Independent Home"];
+        a.extend(rest.split(' '));
+        self.start("", quote, &a)
+    }
+
+    pub fn resume(&self, id: &str, quote: StartQuote) -> Result<bool> {
+        let cmd = format!("resume {id} --no-env --ttl {TTL_SECONDS} --fail-fast --json");
+        let a: Vec<_> = cmd.split(' ').collect();
+        self.start(id, quote, &a)
     }
 
     pub fn stop(&self, id: &str) -> Result<()> {
-        self.check_holds(id)?;
-        self.run(&["stop", id, "--json"], "stop")
+        self.run_words(id, &format!("stop {id} --json"), "Boat stop failed")
     }
 
-    fn exec_receipt(&self, id: &str, argv: &[&str], timeout_seconds: &str) -> Result<ExecReceipt> {
+    fn exec_in(&self, id: &str, a: &[&str], t: &str) -> Result<ExecReceipt> {
         self.check_holds(id)?;
-        let args = ["exec", id, "--timeout", timeout_seconds, "--json", "--"];
-        let reply = self.output(args.into_iter().chain(argv.iter().copied()))?;
-        ensure!(
-            reply.status.success(),
-            "Boat runtime command failed; remote stage remains unconfirmed"
-        );
-        let receipt: ExecReceipt = serde_json::from_slice(&reply.stdout)
-            .map_err(|_| anyhow!("invalid Boat exec receipt; remote stage remains unconfirmed"))?;
-        ensure!(
-            receipt.success
-                && receipt.exit_code == 0
-                && !receipt.timed_out
-                && !receipt.launcher_failed
-                && !receipt.oom_killed
-                && receipt.signal.is_none(),
-            "Boat exec receipt did not confirm command success; remote stage remains unconfirmed"
-        );
-        ensure!(
-            !receipt.stdout_truncated && !receipt.stderr_truncated,
-            "Boat exec receipt shows truncated output; remote stage remains unconfirmed"
-        );
-        Ok(receipt)
+        let pfx = ["exec", id, "--timeout", t, "--json", "--"];
+        let reply = self.output(pfx.into_iter().chain(a.iter().copied()))?;
+        (reply.status.success()).or_bail("Boat runtime command failed")?;
+        let r: ExecReceipt =
+            serde_json::from_slice(&reply.stdout).context("invalid Boat exec receipt")?;
+        let ok = r.success && r.exit_code == 0 && !r.timed_out && !r.launcher_failed;
+        let ok = ok && !r.oom_killed && r.signal.is_none();
+        ok.or_bail("Boat exec receipt did not confirm command success")?;
+        let trunc = r.stdout_truncated || r.stderr_truncated;
+        (!trunc).or_bail("Boat exec receipt shows truncated output")?;
+        Ok(r)
     }
 
-    pub fn exec(&self, id: &str, argv: &[&str]) -> Result<()> {
-        self.exec_receipt(id, argv, "300")?;
-        Ok(())
+    pub fn exec(&self, id: &str, a: &[&str]) -> Result<()> {
+        self.exec_in(id, a, "300").map(|_| ())
     }
 
     pub fn start_runtime(&self, id: &str, runtime: &str) -> Result<()> {
-        self.exec_receipt(id, &[runtime, "start"], "420")?;
-        Ok(())
+        self.exec_in(id, &[runtime, "start"], "420").map(|_| ())
     }
 
-    pub fn exec_text(&self, id: &str, argv: &[&str]) -> Result<String> {
-        let receipt = self.exec_receipt(id, argv, "300")?;
-        ensure!(
-            receipt.stdout.len() <= 1024,
-            "Boat command reply exceeded its receipt limit"
-        );
-        Ok(receipt.stdout)
+    pub fn exec_text(&self, id: &str, a: &[&str]) -> Result<String> {
+        let r = self.exec_in(id, a, "300")?;
+        (r.stdout.len() <= 1024).or_bail("Boat command reply exceeded its receipt limit")?;
+        Ok(r.stdout)
     }
 
     pub fn require_binary_digests(&self, id: &str, paths: &[&str], expected: &str) -> Result<()> {
-        let argv: Vec<_> = ["sha256sum", "--"]
-            .into_iter()
-            .chain(paths.iter().copied())
-            .collect();
-        let receipt = self.exec_receipt(id, &argv, "300")?;
-        ensure!(
-            receipt.stderr.is_empty() && receipt.stdout == expected,
-            "Boat did not confirm the exact live binary or manifest digest"
-        );
-        Ok(())
+        let mut a = vec!["sha256sum", "--"];
+        a.extend_from_slice(paths);
+        let r = self.exec_in(id, &a, "300")?;
+        let ok = r.stderr.is_empty() && r.stdout == expected;
+        ok.or_bail("Boat did not confirm live binary or manifest digest")
     }
 
-    pub fn put(&self, id: &str, local: &Path, remote: &str) -> Result<()> {
+    pub fn upload(&self, id: &str, local: &Path, remote: &str, scp: bool) -> Result<()> {
         self.check_holds(id)?;
-        ensure!(
-            self.output([
-                OsStr::new("files"),
-                OsStr::new("put"),
-                OsStr::new(id),
-                local.as_os_str(),
-                OsStr::new(remote),
-                OsStr::new("--json"),
-            ])?
-            .status
-            .success(),
-            "Boat file upload failed"
-        );
-        Ok(())
-    }
-
-    pub fn scp(&self, id: &str, local: &Path, remote: &str) -> Result<()> {
-        self.check_holds(id)?;
-        let destination = format!("{id}:{remote}");
-        ensure!(
-            self.output([
-                OsStr::new("scp"),
-                local.as_os_str(),
-                OsStr::new(&destination),
-                OsStr::new("--json"),
-            ])?
-            .status
-            .success(),
-            "Boat SCP failed while transferring an opaque file"
-        );
-        Ok(())
+        let (o, s, dst) = (OsStr::new, local.as_os_str(), format!("{id}:{remote}"));
+        let (a, err) = if scp {
+            (vec![o("scp"), s, o(&dst), o("--json")], "Boat SCP failed")
+        } else {
+            let put = vec![o("files"), o("put"), o(id), s, o(remote), o("--json")];
+            (
+                put,
+                "Boat file upload failed; if file upload is blocked, use transfer option",
+            )
+        };
+        (self.output(a)?.status.success()).or_bail(err)
     }
 
     fn network(&self, id: &str) -> Result<(bool, Vec<String>)> {
-        self.check_holds(id)?;
-        let value = self.json(&["network", "get", id], "network read")?;
-        let policy = &value["network"];
-        ensure!(
-            policy["mode"] == "open"
-                && policy["inbound"] == "boat-only"
-                && matches!(policy["status"].as_str(), Some("enforced" | "pending")),
-            "Boat did not confirm the requested network policy"
-        );
-        let sources = serde_json::from_value(policy["inboundAllow"].clone())
-            .map_err(|_| anyhow!("Boat did not return the direct inbound list"))?;
-        Ok((policy["status"] == "enforced", sources))
+        let val = self.json_words(Some(id), &format!("network get {id}"), "network read")?;
+        let p = &val["network"];
+        let st = matches!(p["status"].as_str(), Some("enforced" | "pending"));
+        let ok = p["mode"] == "open" && p["inbound"] == "boat-only" && st;
+        ok.or_bail("Boat did not confirm network policy")?;
+        let srcs = serde_json::from_value(p["inboundAllow"].clone()).context("missing inbound")?;
+        Ok((p["status"] == "enforced", srcs))
     }
 
     pub fn require_network(&self, id: &str) -> Result<()> {
-        let (enforced, sources) = self.network(id)?;
-        ensure!(
-            enforced && sources.is_empty(),
-            "Boat-only inbound isolation is not confirmed"
-        );
-        Ok(())
+        let (enforced, srcs) = self.network(id)?;
+        (enforced && srcs.is_empty()).or_bail("Boat-only inbound isolation is not confirmed")
     }
 
     pub fn open_transfer(&self, id: &str, source: Ipv4Addr) -> Result<()> {
         self.require_network(id)?;
-        self.check_holds(id)?;
-        self.run(
-            &[
-                "network",
-                "set",
-                id,
-                "--allow-from",
-                &source.to_string(),
-                "--wait",
-                "--json",
-            ],
-            "open single-host transfer",
-        )?;
-        let (enforced, sources) = self.network(id)?;
-        ensure!(
-            enforced && single_source(&sources, source),
-            "Boat did not enforce the dedicated host transfer exception"
-        );
-        Ok(())
+        let cmd = format!("network set {id} --allow-from {source} --wait --json");
+        self.run_words(id, &cmd, "Boat open transfer failed")?;
+        let (enforced, srcs) = self.network(id)?;
+        (enforced && single_source(&srcs, source)).or_bail("Boat did not enforce host transfer")
     }
 
     pub fn close_transfer(&self, id: &str, source: Ipv4Addr, running: bool) -> Result<()> {
-        let (enforced, sources) = self.network(id)?;
-        if sources.is_empty() && (enforced || !running) {
+        let done = |e, s: &[String]| s.is_empty() && (e || !running);
+        let (e, srcs) = self.network(id)?;
+        if done(e, &srcs) {
             return Ok(());
         }
-        ensure!(
-            sources.is_empty() || single_source(&sources, source),
-            "Boat inbound list contains unrelated entries; inspect without resetting it"
-        );
-        self.check_holds(id)?;
-        let mut args = vec!["network", "set", id, "--inbound", "boat-only", "--json"];
-        if running {
-            args.push("--wait");
-        }
-        let _ = self.run(&args, "close single-host transfer");
-        let (enforced, sources) = self.network(id)?;
-        ensure!(
-            sources.is_empty() && (enforced || !running),
-            "Boat has not confirmed closure of the temporary inbound exception"
-        );
-        Ok(())
+        let ok = srcs.is_empty() || single_source(&srcs, source);
+        ok.or_bail("Boat inbound list contains unrelated entries")?;
+        let wait = if running { " --wait" } else { "" };
+        let cmd = format!("network set {id} --inbound boat-only --json{wait}");
+        let _ = self.run_words(id, &cmd, "close");
+        let (e, srcs) = self.network(id)?;
+        done(e, &srcs).or_bail("closure of the temporary inbound exception unconfirmed")
     }
 
-    pub fn host(&self, sandbox: &Sandbox, directory: &Path) -> Result<Hosting> {
-        let id = &sandbox.id;
-        self.check_holds(id)?;
-        let value = self.json(
-            &["host", id, "8787", "--private", "--localhost"],
-            "host private port",
-        )?;
-        ensure!(
-            value["access"] == "private"
-                && value["isProtected"] == true
-                && value["localhost"] == true
-                && value["port"] == 8787
-                && value["sandboxId"] == id.as_str(),
-            "Boat did not confirm a private port"
-        );
-        let url = value["url"]
-            .as_str()
-            .context("Boat did not return a private port URL")?;
-        let url = Url::parse(url).map_err(|_| anyhow!("invalid Boat port URL"))?;
-        let origin = url.origin().ascii_serialization();
-        https_origin(&origin)?;
-        ensure!(
-            sandbox.matches_runtime_origin(&origin)
-                && url.path() == "/"
-                && url.fragment().is_none()
-                && url.username().is_empty()
-                && url.password().is_none(),
-            "unexpected Boat port origin"
-        );
-        let mut token = None;
-        let mut generation = None;
-        for (name, value) in url.query_pairs() {
-            ensure!(credential(&value), "invalid private port query value");
-            match name.as_ref() {
-                "_token" if token.is_none() => token = Some(value),
-                "_generation" if generation.is_none() => generation = Some(value),
-                _ => return Err(anyhow!("unexpected Boat private port query parameters")),
+    pub fn host(&self, sb: &Sandbox, dir: &Path) -> Result<Hosting> {
+        let id = &sb.id;
+        let cmd = format!("host {id} 8787 --private --localhost");
+        let v = self.json_words(Some(id), &cmd, "host private port")?;
+        let ok = v["access"] == "private" && v["isProtected"] == true && v["localhost"] == true;
+        let ok = ok && v["port"] == 8787 && v["sandboxId"] == id.as_str();
+        ok.or_bail("Boat did not confirm a private port")?;
+        let url = text(&v["url"], "Boat did not return private port URL")?;
+        let split = url.split_once("/?").filter(|_| !url.contains('#'));
+        let (origin, query) = split.context("unexpected Boat port origin")?;
+        https_origin(origin)?;
+        (sb.matches_runtime_origin(origin)).or_bail("unexpected Boat port origin")?;
+        let (mut tok, mut g) = (false, false);
+        for pair in query.split('&') {
+            let (name, val) = pair.split_once('=').context("unexpected Boat port query")?;
+            credential(val).or_bail("invalid private port query value")?;
+            match name {
+                "_token" if !tok => tok = true,
+                "_generation" if !g => g = true,
+                _ => bail!("unexpected Boat port query"),
             }
         }
-        ensure!(token.is_some(), "Boat private port token is missing");
-        let query = url.query().context("Boat private port query is missing")?;
-        let port_auth = Request {
-            origin: &origin,
-            path: &format!("/?{query}"),
-            headers: &[],
-            body: None,
-        }
-        .port_cookie(directory)?;
+        tok.or_bail("Boat private port token is missing")?;
+        let port_auth = Request(origin, &format!("/?{query}"), &[], None).port_cookie(dir)?;
+        let origin = origin.to_owned();
         Ok(Hosting { origin, port_auth })
     }
 
     pub fn create_key(&self, id: &str, name: &str) -> Result<Key> {
-        self.check_holds(id)?;
-        let reply = self.json(
-            &[
-                "api-key",
-                "create",
-                name,
-                "--sandbox",
-                id,
-                "--actions",
-                ACTIONS,
-                "--ttl",
-                "30d",
-            ],
-            "issue scoped Worker key",
-        )?;
+        let cmd = format!("api-key create {name} --sandbox {id} --actions {ACTIONS} --ttl 30d");
+        let reply = self.json_words(Some(id), &cmd, "issue scoped Worker key")?;
         self.import_key(id, name, &reply)
     }
 
     pub fn key_inventory(&self, id: &str) -> Result<KeyInventory> {
-        self.check_holds(id)?;
-        let reply = self.json(&["api-key", "list"], "list scoped keys")?;
-        // The official CLI can omit the API catalog. An empty inventory does
-        // not show whether the caller can see the account's keys.
-        ensure!(reply.is_object(), "invalid Boat key inventory");
+        let reply = self.json_words(Some(id), "api-key list", "list scoped keys")?;
+        reply.is_object().or_bail("invalid Boat key inventory")?;
         let records = array(&reply, "apiKeys")?;
-        ensure!(
-            ["teamId", "teamRole", "team"]
-                .iter()
-                .all(|field| reply[*field].is_null())
-                && records.iter().all(|key| key["teamId"].is_null()),
-            "Boat key inventory contradicts the personal owner context"
-        );
-        ensure!(
-            records.iter().all(|key| {
-                key["id"].as_str().is_some_and(|id| !id.is_empty()) && key["name"].is_string()
-            }),
-            "Boat key inventory contains an incomplete record"
-        );
+        let personal = all_null(&reply, "teamId teamRole team")
+            && records.iter().all(|k| k["teamId"].is_null());
+        personal.or_bail("inventory contradicts the personal owner context")?;
+        let valid =
+            |k: &Value| k["id"].as_str().is_some_and(|s| !s.is_empty()) && k["name"].is_string();
+        (records.iter().all(valid)).or_bail("incomplete key record")?;
         Ok(KeyInventory(records.clone()))
     }
 
-    pub fn key_id(&self, id: &str, name: &str, known_id: Option<&str>) -> Result<Option<String>> {
-        let inventory = self.key_inventory(id)?;
-        Ok(inventory
-            .record(id, name, known_id)?
-            .and_then(|key| key["id"].as_str().map(str::to_owned)))
+    pub fn has_key(&self, id: &str, name: &str, known: Option<&str>) -> Result<bool> {
+        Ok(self.key_inventory(id)?.record(id, name, known)?.is_some())
     }
 
     pub fn import_key(&self, id: &str, name: &str, reply: &Value) -> Result<Key> {
         let key = Key::from_reply(id, name, reply)?;
-        let inventory = self.key_inventory(id)?;
-        let record = inventory
-            .record(id, name, Some(&key.id))?
-            .context("Boat did not list the scoped Worker key")?;
-        self.verify_key(id, &key, record)?;
+        let inv = self.key_inventory(id)?;
+        let rec = inv.require(id, name, &key.id, "Boat did not list the scoped key")?;
+        self.verify_key(id, &key, rec)?;
         Ok(key)
     }
 
     pub fn key_days(&self, id: &str, name: &str, key: &Key) -> Result<i64> {
-        let inventory = self.key_inventory(id)?;
-        let record = inventory
-            .record(id, name, Some(&key.id))?
-            .context("missing Worker key")?;
-        key.verify_record(record)?;
-        let expires = key_expiry(record)?;
-        if record["expired"] == true {
-            return Ok(0);
-        }
-        let remaining = expires - OffsetDateTime::now_utc();
-        // Round positive fractions up, so a valid key never looks expired.
-        Ok(remaining.whole_days()
-            + i64::from(
-                remaining.is_positive()
-                    && remaining != time::Duration::days(remaining.whole_days()),
-            ))
+        let inv = self.key_inventory(id)?;
+        let rec = inv.require(id, name, &key.id, "missing Worker key")?;
+        key.verify_record(rec)?;
+        let rem = key_expiry(rec)? - now_ms()?;
+        let pos = i64::from(rem > 0);
+        let d = (rem - pos) / DAY_MS + pos;
+        Ok(if rec["expired"] == true { 0 } else { d })
     }
 
-    pub fn verify_renewal_key(
-        &self,
-        id: &str,
-        inventory: &KeyInventory,
-        name: &str,
-        key: &Key,
-    ) -> Result<()> {
-        let record = inventory
-            .record(id, name, Some(&key.id))?
-            .context("Boat did not list the renewal key")?;
-        let created = timestamp(&record["createdAt"])
-            .context("Boat renewal key creation time is missing or invalid")?;
-        let expires = key_expiry(record)?;
-        ensure!(
-            expires > OffsetDateTime::now_utc()
-                && expires > created
-                && expires - created <= time::Duration::days(30),
-            "Boat renewal key must be active and scoped to at most 30 days"
-        );
-        self.verify_key(id, key, record)
+    pub fn check_renewal(&self, inv: &KeyInventory, id: &str, n: &str, k: &Key) -> Result<()> {
+        let rec = inv.require(id, n, &k.id, "Boat did not list renewal key")?;
+        let created = ts_ms(&rec["createdAt"]).context("renewal createdAt missing")?;
+        let expires = key_expiry(rec)?;
+        let ok = expires > now_ms()? && expires > created && expires - created <= 30 * DAY_MS;
+        ok.or_bail("renewal key must be active and at most 30 days")?;
+        self.verify_key(id, k, rec)
     }
 
-    fn verify_key(&self, id: &str, key: &Key, record: &Value) -> Result<()> {
-        key.verify_record(record)?;
-        ensure!(
-            record["expired"] != true,
-            "private key does not match the live Boat key record"
-        );
-        let secret = &key.secret;
-        let (status, response) = self.key_probe(id, secret)?;
-        ensure!(
-            status == 200 && response["ok"] == true && response["sandbox"]["id"] == id,
-            "scoped Worker key could not read its assigned sandbox"
-        );
-        let auth = format!("Bearer {secret}");
-        let access: Value = Request {
-            origin: "https://boat.dev",
-            path: "/api/v1/api-keys",
-            headers: &[("Authorization", &auth), ("X-Boat-Org", "personal")],
-            body: None,
-        }
-        .json()?;
-        ensure!(
-            access["ok"] == true && access["apiKeys"].as_array().is_some_and(Vec::is_empty),
-            "Worker credential can see account-level key records"
-        );
-        Ok(())
-    }
-
-    fn key_probe(&self, id: &str, secret: &str) -> Result<(u16, Value)> {
+    fn api_get(&self, id: &str, secret: &str, path: &str) -> Result<(u16, Value)> {
         self.check_holds(id)?;
-        ensure!(
-            sandbox_id(id) && credential(secret),
-            "invalid stored Boat credential"
-        );
+        (sandbox_id(id) && credential(secret)).or_bail("invalid stored Boat credential")?;
         let auth = format!("Bearer {secret}");
-        Request {
-            origin: "https://boat.dev",
-            path: &format!("/api/v1/sandboxes/{id}"),
-            headers: &[("Authorization", &auth), ("X-Boat-Org", "personal")],
-            body: None,
-        }
-        .response()
+        let hdrs = [("Authorization", auth.as_str()), ("X-Boat-Org", "personal")];
+        Request("https://boat.dev", path, &hdrs, None).json_status(20)
+    }
+
+    fn verify_key(&self, id: &str, key: &Key, rec: &Value) -> Result<()> {
+        key.verify_record(rec)?;
+        (rec["expired"] != true).or_bail("key does not match the live Boat key record")?;
+        let (st, resp) = self.api_get(id, &key.secret, &format!("/api/v1/sandboxes/{id}"))?;
+        let ok = st == 200 && resp["ok"] == true && resp["sandbox"]["id"] == id;
+        ok.or_bail("scoped key could not read its assigned sandbox")?;
+        let (st, acc) = self.api_get(id, &key.secret, "/api/v1/api-keys")?;
+        ensure!(st == 200, "private endpoint returned HTTP {st}");
+        let ok = acc["ok"] == true && acc["apiKeys"].as_array().is_some_and(Vec::is_empty);
+        ok.or_bail("Worker key can see account-level key records")
     }
 
     pub fn verify_key_retired(&self, id: &str, key: &Key, allow_expired: bool) -> Result<()> {
-        let (status, reply) = self.key_probe(id, &key.secret)?;
-        let expired = reply["error"] == "api_key_expired"
-            || (reply["code"] == "api_key_expired" && reply["error"]["code"] == "api_key_expired");
-        ensure!(
-            (status == 401 && reply["ok"] == false)
-                || (allow_expired && status == 403 && reply["ok"] != true && expired),
-            "Boat did not reject authentication with the retired Worker key"
-        );
-        Ok(())
+        let (st, r) = self.api_get(id, &key.secret, &format!("/api/v1/sandboxes/{id}"))?;
+        let exp = r["error"] == "api_key_expired"
+            || (r["code"] == "api_key_expired" && r["error"]["code"] == "api_key_expired");
+        let ok = (st == 401 && r["ok"] == false)
+            || (allow_expired && st == 403 && r["ok"] != true && exp);
+        ok.or_bail("Boat did not reject authentication with retired key")
     }
 
     pub fn revoke_key(&self, id: &str, known_id: &str) -> Result<()> {
-        self.check_holds(id)?;
-        ensure!(valid_key_id(known_id), "invalid stored Boat key ID");
-        let reply = self.json(&["api-key", "revoke", known_id], "revoke Worker key")?;
-        ensure!(
-            (reply["ok"] == true || reply["apiKeys"].is_array())
-                && reply["error"].is_null()
-                && reply["event"] != "error"
-                && reply.get("id").is_none_or(|id| id == known_id)
-                && reply.get("revoked").is_none_or(|revoked| revoked == true)
-                && reply.get("status").is_none_or(|status| status == 200)
-                && reply.get("apiKeys").is_none_or(|keys| {
-                    keys.as_array().is_some_and(|records| {
-                        records
-                            .iter()
-                            .all(|record| record["id"].as_str().is_some_and(|id| id != known_id))
-                    })
-                }),
-            "invalid Boat key revocation reply"
-        );
-        Ok(())
+        valid_key_id(known_id).or_bail("invalid stored Boat key ID")?;
+        let cmd = format!("api-key revoke {known_id}");
+        let r = self.json_words(Some(id), &cmd, "revoke Worker key")?;
+        let not_id = |v: &Value| v["id"].as_str().is_some_and(|s| s != known_id);
+        let ks = r.get("apiKeys");
+        let gone = ks.is_none_or(|ks| ks.as_array().is_some_and(|rs| rs.iter().all(not_id)));
+        let f =
+            r.get("id").is_none_or(|v| v == known_id) && r.get("revoked").is_none_or(|v| v == true);
+        let ok = (r["ok"] == true || r["apiKeys"].is_array()) && r["error"].is_null();
+        let st = r.get("status").is_none_or(|v| v == 200) && r["event"] != "error";
+        (ok && st && f && gone).or_bail("invalid Boat key revocation reply")
     }
 
     pub fn verify_key_usage(&self, id: &str, name: &str, key: &Key) -> Result<()> {
-        self.check_holds(id)?;
-        ensure!(valid_key_id(&key.id), "invalid stored Boat key ID");
-        // Boat documents that owner access to exact-key usage survives revocation.
-        let record = self.json(&["api-key", "usage", &key.id], "read exact key usage")?;
-        matching_key(&record, name, id)?;
-        key.verify_record(&record)
+        valid_key_id(&key.id).or_bail("invalid stored Boat key ID")?;
+        let cmd = format!("api-key usage {}", key.id);
+        let rec = self.json_words(Some(id), &cmd, "read exact key usage")?;
+        matching_key(&rec, name, id)?;
+        key.verify_record(&rec)
     }
 }
 
 impl Key {
-    pub fn verify_record(&self, record: &Value) -> Result<()> {
-        let secret = &self.secret;
-        ensure!(
-            secret.starts_with("boat_") && credential(secret),
-            "invalid Worker key format"
-        );
-        let prefix = record["keyPrefix"]
-            .as_str()
-            .context("Boat key prefix is missing")?;
-        let last_four = record["keyLastFour"]
-            .as_str()
-            .context("Boat key suffix is missing")?;
-        ensure!(
-            record["id"] == self.id
-                && !prefix.is_empty()
-                && last_four.len() == 4
-                && secret.starts_with(prefix)
-                && secret.ends_with(last_four),
-            "private key does not match the live Boat key record"
-        );
-        Ok(())
+    pub fn verify_record(&self, rec: &Value) -> Result<()> {
+        let s = &self.secret;
+        (s.starts_with("boat_") && credential(s)).or_bail("invalid Worker key")?;
+        let pfx = text(&rec["keyPrefix"], "Boat key prefix is missing")?;
+        let sfx = text(&rec["keyLastFour"], "Boat key suffix is missing")?;
+        let ok = rec["id"] == self.id && !pfx.is_empty() && sfx.len() == 4;
+        let ok = ok && s.starts_with(pfx) && s.ends_with(sfx);
+        ok.or_bail("key does not match the live Boat key record")
     }
 
     pub fn from_reply(id: &str, name: &str, reply: &Value) -> Result<Self> {
-        ensure!(
-            reply.get("ok").is_none_or(|ok| ok == true),
-            "Boat key creation was refused"
-        );
-        Ok(Self {
-            id: matching_key(&reply["apiKey"], name, id)?.to_owned(),
-            secret: reply["secret"]
-                .as_str()
-                .context("Boat did not return the Worker key")?
-                .to_owned(),
-        })
+        let ok = reply.get("ok").is_none_or(|ok| ok == true);
+        ok.or_bail("Boat key creation was refused")?;
+        let secret = text(&reply["secret"], "Boat did not return Worker key")?.to_owned();
+        let id = matching_key(&reply["apiKey"], name, id)?.to_owned();
+        Ok(Self { id, secret })
     }
 }
 
 fn single_source(sources: &[String], source: Ipv4Addr) -> bool {
-    let source = source.to_string();
-    matches!(sources, [only] if only == &source || only.strip_suffix("/32") == Some(&source))
+    let s = source.to_string();
+    matches!(sources, [only] if only == &s || only.strip_suffix("/32") == Some(&s))
 }
 
-fn array<'a>(value: &'a Value, field: &str) -> Result<&'a Vec<Value>> {
-    ensure!(
-        value["pageInfo"].is_null()
-            || (value["pageInfo"]["hasMore"] == false && value["pageInfo"]["nextCursor"].is_null()),
-        "Boat lookup returned an incomplete page"
-    );
-    value
-        .as_array()
-        .or_else(|| value[field].as_array())
-        .context("Boat reply is missing its list")
+fn array<'a>(v: &'a Value, field: &str) -> Result<&'a Vec<Value>> {
+    let pi = &v["pageInfo"];
+    let ok = pi.is_null() || (pi["hasMore"] == false && pi["nextCursor"].is_null());
+    ok.or_bail("Boat lookup returned an incomplete page")?;
+    v.as_array()
+        .or_else(|| v[field].as_array())
+        .context("Boat reply missing list")
 }
 
 fn scoped_key_id(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')
-            }
-        })
+    let ok = id.len() == 36 && id.split('-').map(str::len).eq([8, 4, 4, 4, 12]);
+    ok && id.split('-').all(private::is_hex)
 }
 
 fn valid_key_id(id: &str) -> bool {
     scoped_key_id(id) || (id.starts_with("sak_") && credential(id))
 }
 
-fn timestamp(value: &Value) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(value.as_str()?, &Rfc3339).ok()
-}
-
-fn key_expiry(record: &Value) -> Result<OffsetDateTime> {
-    let expires =
-        timestamp(&record["expiresAt"]).context("Boat renewal key must have a finite expiry")?;
-    ensure!(
-        record["scope"]
-            .get("expiresAt")
-            .is_none_or(|value| timestamp(value) == Some(expires)),
-        "Boat renewal key must be active and scoped to at most 30 days"
-    );
-    Ok(expires)
+fn key_expiry(rec: &Value) -> Result<i64> {
+    let exp = ts_ms(&rec["expiresAt"]).context("renewal key must have finite expiry")?;
+    let sc = rec["scope"].get("expiresAt");
+    (sc.is_none_or(|v| ts_ms(v) == Some(exp)))
+        .or_bail("renewal key must be active and at most 30 days")?;
+    Ok(exp)
 }
 
 fn matching_key<'a>(key: &'a Value, name: &str, id: &str) -> Result<&'a str> {
-    let key_id = key["id"].as_str().context("Boat key is missing its ID")?;
-    let actions = key["scope"]["actions"]
-        .as_array()
-        .context("Boat key is missing its actions")?;
-    let mut expected = ACTIONS.split(',').collect::<Vec<_>>();
-    expected.sort_unstable();
-    let mut observed = actions.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-    observed.sort_unstable();
-    ensure!(
-        key["name"] == name
-            && key["teamId"].is_null()
-            && key["sandboxId"].is_null()
-            && ((key_id.starts_with("sak_") && credential(key_id))
-                || (scoped_key_id(key_id) && key["credentialLane"] == "scoped-v1"))
-            && key["scope"]["sandboxes"] == serde_json::json!([id])
-            && key["scope"]["restriction"] == "limited"
-            && key["scope"]["environments"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-            && actions.len() == expected.len()
-            && observed == expected,
-        "Boat key does not have the requested single-machine scope"
-    );
-    Ok(key_id)
+    let kid = text(&key["id"], "Boat key is missing its ID")?;
+    let scope = &key["scope"];
+    let acts = scope["actions"].as_array();
+    let acts = acts.context("Boat key missing actions")?;
+    let mut exp: Vec<_> = ACTIONS.split(',').collect();
+    let mut obs: Vec<_> = acts.iter().filter_map(Value::as_str).collect();
+    exp.sort_unstable();
+    obs.sort_unstable();
+    let id_ok = (kid.starts_with("sak_") && credential(kid))
+        || (scoped_key_id(kid) && key["credentialLane"] == "scoped-v1");
+    let envs = scope["environments"].as_array().is_some_and(Vec::is_empty);
+    let sc_ok = scope["sandboxes"] == json!([id]) && scope["restriction"] == "limited" && envs;
+    let ok = key["name"] == name && all_null(key, "teamId sandboxId") && id_ok && sc_ok;
+    (ok && acts.len() == exp.len() && obs == exp)
+        .or_bail("key lacks requested single-machine scope")?;
+    Ok(kid)
 }
 
 #[cfg(test)]
@@ -1123,19 +714,19 @@ mod tests {
     #[test]
     fn bounded_output_times_out_stalled_children_and_open_pipes() {
         let dir = tempfile::tempdir().unwrap();
-        for (name, body) in [
+        let cases = [
             ("slow-boat", "#!/bin/sh\nexec sleep 30\n"),
             ("leaky-boat", "#!/bin/sh\n(sleep 2) &\nexit 0\n"),
-        ] {
+        ];
+        for (name, body) in cases {
             let script = dir.path().join(name);
             fs::write(&script, body).unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-            let boat = Boat::open(Some(script))
-                .unwrap()
-                .with_timeout(Duration::from_millis(150));
+            let boat = Boat::open(Some(script)).unwrap();
+            let boat = boat.with_timeout(Duration::from_millis(150));
             let start = Instant::now();
-            let error = boat.output(["list"]).unwrap_err();
-            assert!(error.to_string().contains("timed out"), "{name}: {error}");
+            let err = boat.output(["list"]).unwrap_err();
+            assert!(err.to_string().contains("timed out"), "{name}: {err}");
             assert!(start.elapsed() < Duration::from_secs(1), "{name}");
         }
     }
