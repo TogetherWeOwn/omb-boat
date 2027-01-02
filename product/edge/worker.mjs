@@ -2394,12 +2394,14 @@ export class Home {
     const env = JSON.parse(body), raw = b64url_decode(env.clientDataJSON)
     if (!raw) throw new Error("b64")
     const client = JSON.parse(utf8(raw)), pending = this.readList("passkey-challenges/v1")
+    if (typeof client?.challenge !== "string") throw new Error("challenge")
     const ci = pending.findIndex(c => c.value === client.challenge)
     if (ci < 0) throw new Error("challenge")
     const [ch] = pending.splice(ci, 1), now = this.ms()
     this.write("passkey-challenges/v1", JSON.stringify(pending))
     if (now < ch.issued || now - ch.issued >= PASSKEY_TTL) throw new Error("expired")
-    if (ch.origin !== site || ch.register !== register || client.origin !== site || client.crossOrigin === true ||
+    if (ch.origin !== site || ch.register !== register || client.origin !== site ||
+        (client.crossOrigin !== undefined && client.crossOrigin !== false) ||
         client.type !== (register ? "webauthn.create" : "webauthn.get") || !valid_passkey_id(env.id)) throw new Error("client")
     const owner = this.setting("OWNER_KEY")
     if (register) {

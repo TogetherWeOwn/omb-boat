@@ -583,14 +583,103 @@ mod tests {
 
     #[test]
     fn webauthn_cbor_and_der_parsers_are_strict() {
+        const SITE: &str = "https://home.example.com";
+        let header = |flags: u8| {
+            let mut data = Sha256::digest("home.example.com").to_vec();
+            data.extend([flags, 0, 1, 2, 3]);
+            data
+        };
+        assert_eq!(
+            authenticator(&header(0x1d), SITE, false).unwrap().0,
+            0x010203
+        );
+        assert!(authenticator(&header(5), "https://example.com", false).is_none());
+        assert!(authenticator(&header(5)[..36], SITE, false).is_none());
+        for flags in [0, 1, 4, 0x15, 0x45, 0x85] {
+            assert!(authenticator(&header(flags), SITE, false).is_none());
+        }
+
+        let mut data = header(0x45);
+        data.extend([0; 16]);
+        data.extend([0, 2, 7, 9, 0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32]);
+        data.extend([3; 32]);
+        data.extend([0x22, 0x58, 32]);
+        data.extend([4; 32]);
+        let mut object = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".to_vec();
+        object.push(data.len() as u8);
+        let offset = object.len();
+        object.extend(data);
+        let id = B64.encode([7, 9]);
+        let parse = |raw: &[u8], site: &str, cid: &str| {
+            passkey_parse_registration(&B64.encode(raw), site, cid)
+        };
+        assert_eq!(
+            parse(&object, SITE, &id).as_deref(),
+            Some(
+                json!({"x": B64.encode([3; 32]), "y": B64.encode([4; 32]), "count": 0x010203})
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert!(parse(&object, SITE, "AA").is_none());
+        assert!(parse(&object, "https://other.example.com", &id).is_none());
+        for n in 0..object.len() {
+            assert!(parse(&object[..n], SITE, &id).is_none());
+        }
+        for (i, bad) in [
+            (32, 5),
+            (32, 0x41),
+            (32, 0x44),
+            (53, 1),
+            (57, 0xa4),
+            (59, 1),
+            (61, 0x27),
+            (63, 2),
+            (66, 31),
+            (99, 0x21),
+            (101, 33),
+        ] {
+            let mut altered = object.clone();
+            altered[offset + i] = bad;
+            assert!(parse(&altered, SITE, &id).is_none(), "{i}");
+        }
+        let mut extended = object.clone();
+        let extension = b"\xa1\x6bcredProtect\x02";
+        extended[offset + 32] |= 0x80;
+        extended[offset - 1] += extension.len() as u8;
+        extended.extend(extension);
+        assert!(parse(&extended, SITE, &id).is_some());
+        extended.pop();
+        assert!(parse(&extended, SITE, &id).is_none());
+        object.push(0);
+        assert!(parse(&object, SITE, &id).is_none());
+
         let mut valid = vec![0x30, 38, 2, 33, 0];
         valid.extend([0x80; 32]);
         valid.extend([2, 1, 1]);
         let raw = p1363(&valid).unwrap();
         assert_eq!(raw[..32], [0x80; 32]);
+        assert_eq!(raw[32..63], [0; 31]);
         assert_eq!(raw[63], 1);
-        assert!(p1363(&[0x30, 6, 2, 1, 0, 2, 1, 1]).is_none());
-        assert!(p1363(&[0x30, 6, 2, 1, 128, 2, 1, 1]).is_none());
+        for n in 0..valid.len() {
+            assert!(p1363(&valid[..n]).is_none());
+        }
+        valid[4] = 1;
+        assert!(p1363(&valid).is_none());
+        for bad in [
+            vec![0x30, 6, 2, 1, 0, 2, 1, 1],
+            vec![0x30, 6, 2, 1, 1, 2, 1, 0],
+            vec![0x30, 6, 2, 1, 128, 2, 1, 1],
+            vec![0x30, 7, 2, 2, 0, 1, 2, 1, 1],
+            vec![0x30, 7, 2, 1, 1, 2, 1, 1, 0],
+            vec![0x30, 6, 2, 1, 1, 2, 1, 1, 0],
+            vec![0x30, 0x81, 6, 2, 1, 1, 2, 1, 1],
+            vec![0x30, 7, 2, 0x81, 1, 1, 2, 1, 1],
+            vec![0x30, 6, 2, 0, 2, 2, 1, 1],
+            vec![0x31, 6, 2, 1, 1, 2, 1, 1],
+        ] {
+            assert!(p1363(&bad).is_none(), "{bad:?}");
+        }
         assert!(bookmark_origin("https://bookmark.example.com"));
         assert!(!bookmark_origin("https://fixture.example.workers.dev"));
         assert!(!bookmark_origin("https://home.local"));
