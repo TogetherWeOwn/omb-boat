@@ -3410,6 +3410,72 @@ test("completed previews cannot quiesce later connections and a pause blocks bot
   assert.equal(lab.calls.length,n)
 })
 
+test("open event streams yield cleanly to sleep and retry a proxy sleep conflict",{timeout:15000},async t=>{
+  const lab=await lendingFixture(t,{ownerProfile:true})
+  await lab.open()
+  lab.expectedPair=byQr
+  assert.equal((await lab.mobile("/api/pair",jsonPost(byQr))).status,200)
+  const ticket=await lab.mobile("/api/auth/stream-ticket",jsonPost({},phoneHeaders))
+  const phoneEvents="/api/events?ticket="+(await ticket.json()).ticket
+  lab.onHome=(_req,url)=>{
+    if (url.pathname==="/api/events") return new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode("data: live\n\n")) },
+    }),{headers:{"content-type":"text/event-stream"}})
+  }
+  const open=async response=>{
+    assert.equal(response.status,200)
+    const reader=response.body.getReader()
+    const first=await reader.read()
+    assert.equal(first.done,false)
+    return reader
+  }
+  const browser=await open(await lab.owner("/api/events"))
+  const desktop=await open(await lab.mobile("/api/events",desktopRead))
+  const phone=await open(await lab.mobile(phoneEvents))
+
+  let negotiations=0
+  lab.onSleep=()=>++negotiations===1 ? new Response(null,{status:409}) : null
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  assert.equal(negotiations,2)
+  assert.equal((await lab.status()).stopRequests,1)
+  for (const reader of [browser,desktop,phone]) {
+    assert.equal((await reader.read()).done,true)
+  }
+  await lab.tick()
+  assert.equal((await dashboard(lab.owner)).phase,"asleep")
+  const stopped=lab.calls.length
+  for (const path of ["/api/events","/api/%65vents","/API/EVENTS",
+      previewPath,"/api/bots/Bot_1-2/browser/%73tream"]) {
+    await asleepStream(await lab.owner(path))
+    await asleepStream(await lab.mobile(path,desktopRead))
+  }
+  assert.equal(lab.calls.length,stopped)
+})
+
+test("a maintenance pause closes open event and preview streams cleanly",{timeout:10000},async t=>{
+  const lab=await previewFixture(t)
+  lab.onHome=(_req,url)=>{
+    if (url.pathname===previewPath || url.pathname==="/api/events") {
+      return new Response(new ReadableStream({
+        start(c) { c.enqueue(Buffer.of(42)) },
+      }),{headers:{"content-type":"text/event-stream"}})
+    }
+  }
+  const preview=await lab.preview()
+  const eventsResponse=await lab.mobile("/api/events",desktopRead)
+  assert.equal(eventsResponse.status,200)
+  const events=eventsResponse.body.getReader()
+  assert.deepEqual(Array.from((await events.read()).value),[42])
+  assert.equal((await lab.admin("pause",{})).status,200)
+  assert.equal((await preview.read()).done,true)
+  assert.equal((await events.read()).done,true)
+  const n=lab.calls.length
+  await asleepStream(await lab.owner(previewPath))
+  await asleepStream(await lab.mobile("/api/events",desktopRead))
+  assert.equal(lab.calls.length,n)
+})
+
 test("a background marker cannot change write, event or restricted route admission",async t=>{
   const lab=await phoneFixture(t,{ownerProfile:true})
   const renderer=await browserPolls(lab)

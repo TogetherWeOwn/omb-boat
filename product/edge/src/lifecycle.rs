@@ -134,14 +134,14 @@ impl State {
         io: &Io,
         visits: u64,
         until: i64,
-        cancelled_sync: bool,
+        cancelled_streams: bool,
     ) -> Result<()> {
         let start = io.ms();
         let mut decision = io.sleep(until).await?;
-        if cancelled_sync {
+        if cancelled_streams {
             // Cancellation can reach the runtime's read guard just after
             // the first negotiation arrives. Retry that proxy refusal only.
-            for delay in [100, 250, 500] {
+            for delay in [100, 250, 500, 1000] {
                 if decision.is_some() {
                     break;
                 }
@@ -410,6 +410,7 @@ impl State {
             {
                 controller.draining.set(true);
                 let cancelled_sync = io.abort_link_sync();
+                let cancelled_events = io.abort_event_streams();
                 if background {
                     if !controller.drain_background(io, visits, until).await? {
                         return Ok(Progress::Ready);
@@ -433,7 +434,8 @@ impl State {
                     io.arm(fence as f64).await?;
                     return Ok(Progress::Ready);
                 }
-                self.suspend(io, visits, until, cancelled_sync).await?;
+                self.suspend(io, visits, until, cancelled_sync || cancelled_events)
+                    .await?;
                 return Ok(Progress::Waiting);
             }
             return Ok(Progress::Ready);
@@ -864,6 +866,8 @@ impl Controller {
     pub fn pause(&self, io: &Io) -> Result<Option<String>> {
         self.ready_until.set(0);
         io.abort_link_sync();
+        io.abort_event_streams();
+        io.abort_browser_streams();
         ledger::observe(io, false)?;
         if self.busy.get() || self.background.get() != 0 {
             io.write("paused", "draining")?;

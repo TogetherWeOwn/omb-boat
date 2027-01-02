@@ -349,20 +349,25 @@ async function proxy(req, env, {asset,ctx,native=false,signal,background=false,c
 }
 
 // Keep the handle through the response body, including downstream backpressure.
-async function browserStream(io,req) {
+async function passiveStream(io,req,streams,options) {
   const abort=new AbortController()
   const signal=AbortSignal.any([req.signal,abort.signal])
-  const release=()=>io.browserStreams.delete(abort)
-  io.browserStreams.add(abort)
+  const release=()=>streams.delete(abort)
+  streams.add(abort)
   try {
-    const response=await proxy(req,io.env,{signal})
+    const response=await proxy(req,io.env,{...options,signal})
+    if (abort.signal.aborted) {
+      response.body?.cancel().catch(()=>{})
+      release()
+      return powerUnavailable()
+    }
     if (!response.body) {
       release()
       return response
     }
     const {readable,writable}=new TransformStream()
     const reply=new Response(readable,response)
-    // Idle cutoff is an orderly EOF for the renderer. Preserve unexpected
+    // Sleep or idle cutoff is an orderly EOF for the renderer. Preserve unexpected
     // upstream failures and let downstream cancellation propagate normally.
     response.body.pipeTo(writable,{signal,preventAbort:true}).catch(error=>
       abort.signal.aborted ? writable.close() : writable.abort(error)
@@ -374,6 +379,9 @@ async function browserStream(io,req) {
     throw error
   }
 }
+
+const browserStream=(io,req)=>passiveStream(io,req,io.browserStreams)
+const eventStream=(io,req,options)=>passiveStream(io,req,io.eventStreams,options)
 
 async function pageRead(io, req, url, file) {
   const privateHeaders={
@@ -983,13 +991,15 @@ async function visit(io, req) {
     if (tickets.length && (tickets.length!==1 || path!=="/api/events" || req.method!=="GET")) return denied()
     if (!phone_device(io,auth,tickets[0])) return denied()
   } else if (route !== Route.Visit) return denied()
+  const decoded = decodeURIComponent(path)
+  const isEventStream = req.method==="GET" && !req.headers.has("upgrade") && decoded.toLowerCase()==="/api/events"
   if (desktop || route===Route.Visit) {
-    const browser=req.method==="GET" && is_browser_stream(path)
-    if (browser || (req.method==="GET" && path==="/api/events")) {
+    const browser=req.method==="GET" && !req.headers.has("upgrade") && is_browser_stream(decoded)
+    if (browser || isEventStream) {
       // Only authenticated cookie routes reach here. Phone tickets retain
       // their single-use admission and ordinary wake path below.
       if (!io.controller.stream_available(io,browser)) return powerUnavailable()
-      return browser ? browserStream(io,req) : proxy(req,io.env,{signal:req.signal})
+      return browser ? browserStream(io,req) : eventStream(io,req)
     }
     io.controller.human_activity(io)
   }
@@ -1009,11 +1019,13 @@ async function visit(io, req) {
   if (route===Route.Visit) {
     // A deep-linked app document needs the same verified stock session as /.
     const appDocument=path==="/" || (req.headers.get("sec-fetch-mode")==="navigate" &&
-      req.headers.get("sec-fetch-dest")==="document" && !decodeURIComponent(path).toLowerCase().startsWith("/api/"))
+      req.headers.get("sec-fetch-dest")==="document" && !decoded.toLowerCase().startsWith("/api/"))
     const cookie = await session(io,req.method,appDocument,req.headers.get("cookie") || "",req.headers.has("upgrade"),url.origin,bookmarkCookieVisit)
     if (cookie) return page(303,"",{location:retryPath(req) || "/", "set-cookie":cookie})
   }
-  const response = await proxy(req,io.env,{asset,ctx:io.ctx,native:device || (pairing && !redeem)})
+  const response = device && isEventStream
+    ? await eventStream(io,req,{native:true})
+    : await proxy(req,io.env,{asset,ctx:io.ctx,native:device || (pairing && !redeem)})
   // Only extend the signed-in app shell. Never rewrite a JS bundle, user
   // document, iframe, error page, or the operator origin.
   if ((desktop || route===Route.Visit) && url.origin===io.env.BOOKMARK_ORIGIN &&
@@ -1074,6 +1086,7 @@ export class Home {
     this.env = env
     this.controller = new Controller(this)
     this.browserStreams = new Set()
+    this.eventStreams = new Set()
     this.linkRequests = new Set()
     this.linkPairings = new Set()
   }
@@ -1082,6 +1095,13 @@ export class Home {
     const active=this.browserStreams.size>0
     for (const abort of this.browserStreams) abort.abort("asleep")
     this.browserStreams.clear()
+    return active
+  }
+
+  abort_event_streams() {
+    const active=this.eventStreams.size>0
+    for (const abort of this.eventStreams) abort.abort("asleep")
+    this.eventStreams.clear()
     return active
   }
 
