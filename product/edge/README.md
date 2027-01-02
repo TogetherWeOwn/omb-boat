@@ -400,9 +400,14 @@ headers have been sent ends with a stream error.
 For signed-in browsers and paired desktops, `GET /api/events` and
 `GET /api/bots/<id>/browser/stream` stream only while the controller
 shows Home as awake. Reconnecting neither starts Boat nor counts as a
-visit. While Home is asleep, paused, starting or stopping, these requests
-return `503` with `x-omb-cloud-power: asleep`. An ordinary navigation or
-an unmarked `GET /api/auth/session` on interaction can still wake Home.
+visit. When the controller starts a sleep drain or maintenance pause, it
+closes open `/api/events` streams cleanly (including paired phone event
+streams) so `omb-runtime` releases its proxy read guards before sleep
+negotiation, and retries an empty proxy `409` conflict while upstream
+cancellation finishes. While Home is asleep, paused, starting or
+stopping, passive stream requests return `503` with
+`x-omb-cloud-power: asleep`. An ordinary navigation or an unmarked
+browser `GET /api/auth/session` on interaction can still wake Home.
 Native phone event tickets keep their existing single-use wake behavior.
 
 An open Browser preview can keep stock Home busy even after you leave
