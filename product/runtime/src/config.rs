@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use hyper::header::HeaderValue;
@@ -122,11 +122,20 @@ impl Config {
                     );
                 }
             }
-            let metadata = fs::symlink_metadata(dir).context("missing runtime directory")?;
             ensure!(
-                metadata.is_dir() && metadata.mode() & 0o077 == 0 && fs::canonicalize(dir)? == *dir,
+                dir.is_absolute()
+                    && dir
+                        .components()
+                        .all(|c| !matches!(c, Component::ParentDir | Component::CurDir)),
                 "runtime directories must be absolute, canonical, and owner-only"
             );
+            // When JuiceFS owns /data, the FUSE mount can still be starting
+            // right after Boat reports a cold resume ready. Validate stateDir
+            // immediately and validate dataDir inside the startup retry loop
+            // right after omb-data-check proves the JuiceFS mount is live.
+            if !paths.data_mount || dir != &paths.data_dir {
+                validate_directory(dir)?;
+            }
         }
         ensure!(
             fs::metadata(&paths.state_dir)?.uid() == geteuid().as_raw(),
@@ -185,6 +194,15 @@ fn protected_metadata(path: &Path) -> Result<fs::Metadata> {
         "runtime files must be absolute, owner-only regular files"
     );
     Ok(metadata)
+}
+
+pub(crate) fn validate_directory(dir: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(dir).context("missing runtime directory")?;
+    ensure!(
+        metadata.is_dir() && metadata.mode() & 0o077 == 0 && fs::canonicalize(dir)? == *dir,
+        "runtime directories must be absolute, canonical, and owner-only"
+    );
+    Ok(())
 }
 
 pub(crate) fn protected_file(path: &Path) -> Result<Vec<u8>> {

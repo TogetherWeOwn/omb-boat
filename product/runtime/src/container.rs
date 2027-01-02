@@ -191,9 +191,9 @@ async fn host_data(
     if !settings.data_mount {
         return Ok(None);
     }
-    Ok(Some(
-        data_status(docker, None, false, deadline).await?.mounts,
-    ))
+    let mounts = data_status(docker, None, false, deadline).await?.mounts;
+    crate::config::validate_directory(&settings.data_dir)?;
+    Ok(Some(mounts))
 }
 
 fn host_data_mounts(_docker: &Path) -> Result<DataMount> {
