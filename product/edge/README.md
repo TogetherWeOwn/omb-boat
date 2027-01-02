@@ -467,21 +467,11 @@ checks the scope and visibility of each read.
 See the pinned [Home sender contract](../../docs/compatibility.md#personal-home-background-reads)
 for the supported paths and local verification limits.
 
-## Rollback and browser checks
+## Rollback
 
 To roll back, restore the previous Worker with the same bindings and
 namespace. A phone-only release will deny desktop access and retain its
 original Android fallback. Keep a reader compatible with stored backups.
-
-To exercise the browser adapter in an isolated disposable environment,
-build the Worker and install its locked test dependencies as above.
-Install Playwright 1.58.2, pngjs 7.0.0 and jsQR 1.4.0 in a separate
-parent test directory and install Playwright's Chromium. From the edge
-crate run `OMB_EDGE_BROWSER_TEST=1 node --test --test-name-pattern="Devices browser" test/worker.mjs`.
-This uses synthetic Home responses, the pinned panel structure and the
-desktop bridge marker. It decodes the rendered QR, checks Copy link and
-exercises a desktop reload and browser replay. The actual Windows binary
-and a physical phone still require device verification.
 
 ## Bindings
 

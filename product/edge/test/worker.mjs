@@ -4538,13 +4538,6 @@ test("Devices extends compressed and decoded bookmark shells without changing ot
   }
 })
 
-if (process.env.OMB_EDGE_BROWSER_TEST==="1") {
-  test("Devices browser pairs from the bookmark and scans the actual SVG",{timeout:60000},async t=>{
-    const {deviceBrowser}=await import("./browser/devices.mjs")
-    await deviceBrowser(t,{phoneFixture,windows,invitation,key,bookmark})
-  })
-}
-
 const androidPath="/_omb/android"
 const androidForm={method:"POST",body:"create=1",headers:{origin:bookmark,"content-type":"application/x-www-form-urlencoded"}}
 

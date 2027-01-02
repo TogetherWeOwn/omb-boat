@@ -7,14 +7,7 @@ a new, dedicated personal Home. Keep existing installs out of the exercise.
 Complete the [release checks](#release-checks) on a disposable Home and
 obtain independent verification and owner authorization before opening
 a real Home. Retain the previous working build and its
-verified backups. See the [live acceptance record](live-acceptance.md)
-for the scope, failure cases and limitations of the December 31 trials.
-
-Use an integrated release that includes the quick resume fix in PR #23,
-key renewal in PR #24, structured Boat execution receipts in PR #26 and
-the confirmed maintenance pause behavior in PR #28. For Boat CLI 1.0.210
-use the compatible inventory reader described under
-[same-machine key renewal](#same-machine-key-renewal).
+verified backups.
 
 Your permanent bookmark is a Cloudflare Worker. It admits the owner, wakes
 one Boat sandbox, and sends requests to a private supervisor on that sandbox.
@@ -90,8 +83,7 @@ relying on a spending limit.
 ## Prepare the control host
 
 Use the reviewed integrated checkout for these commands. On Linux, build
-with current stable Rust and Cargo, a C toolchain and CMake for the acceptance
-CLI's TLS dependency. The Boat VM needs Docker with the local socket available
+with current stable Rust and Cargo. The Boat VM needs Docker with the local socket available
 to its runtime user, passwordless `sudo -n setcap` for install, and support for
 root-only restore staging. Vault needs Linux `openat2` and an atomic no-replace
 rename. Test the restore prerequisites on the disposable target.
@@ -100,7 +92,6 @@ rename. Test the restore prerequisites on the disposable target.
 cargo build --release --locked --manifest-path product/operator/Cargo.toml
 cargo build --release --locked --manifest-path product/runtime/Cargo.toml
 cargo build --release --locked --manifest-path product/vault/Cargo.toml
-cargo build --release --workspace --locked --manifest-path product/acceptance/Cargo.toml
 ```
 
 Set `operator_bin`, `runtime_bin` and `vault_bin` to the absolute paths of
@@ -873,108 +864,6 @@ alias, cross-origin refusals, session isolation, redirect confinement and
 one shared wake on workerd. For an approved live attachment, repeat the
 browser and operator checks in [Add a custom bookmark](#add-a-custom-bookmark).
 
-For a separately authorized live drill on a disposable Home, prepare
-the exact config described in the acceptance README at the revision below.
-Use an owner-only file and independent state with the read-only Boat key,
-exact sandbox ID, project and task labels, and `boatIncarnationLabel` from
-the machine's `omb-incarnation` label. Include the local hold file, owner
-address, bookmark, and active owner and export credentials. Start with
-one default bot, no external messaging or model credentials, and a
-confirmed normal stop with a retained snapshot. The first capacity check
-needs a free slot, a zero-dollar next start and an hour of included
-headroom. The later check on a verified running target can accept a full
-account with an explicit null price if Boat refuses new starts. A
-positive price is rejected. This exception is for observing the
-running target. The Worker still checks capacity on every actual resume.
-
-The acceptance CLI allows an empty routine list or the single
-unchanged stock starter, **Keep an eye on my day**, for the default bot.
-It verifies the starter's configuration and preserves it through the
-exercise and recovery. Leave it untouched. Changed or additional
-routines fail the baseline check. Use the signed native power deadline
-for wake planning. The starter's displayed interval alone does not
-establish that deadline.
-
-```sh
-product/acceptance/target/release/omb-acceptance exercise \
-  "$drill_config" "$drill_state" --confirm-owned-synthetic
-product/acceptance/target/release/omb-acceptance recovery \
-  "$replacement_config" "$drill_state" --confirm-owned-synthetic
-```
-
-Run `exercise` with empty private state and allow about 55 minutes.
-The drill fixes a 65-minute deadline at startup. Before the cold visit
-and after the final stop, a background alarm is allowed only if it is
-absent or scheduled strictly after that deadline. Two concurrent
-authenticated visits must share one cold resume. The drill checks a
-native once-only routine during an unattended interval. It requires the
-alarm for that routine at its due time minus the Worker's seven-minute
-wake lead and a persisted effect before the first post-wake app read.
-For each wake, match one Boat period to the Worker's dispatch and
-acceptance counters.
-For each shutdown, capture the exact stop ID from CLI info while the
-machine is off and verify its distinct completed, unforced provider
-receipt. The stop request must follow the write acknowledgement and be
-at or after the last pre-dispatch observation. Stop completion must be
-at or before the off observation. A period can omit the stop ID. The
-separate receipt and edge counter are still required. Any stop metadata
-present in the period must agree. The drill allows the billed period to
-close up to 250 ms before the stop request. That tolerance applies only
-to billing order.
-
-Verify the reported backup pin off-Boat. Between the two commands, fence
-and replace the machine through this runbook. For `recovery`, reuse the
-successful exercise checkpoint with a new protected config for the
-already active replacement and its new Boat ID, incarnation and
-read-only key. Keep the same project, task, and active owner and export
-credentials. Recovery has its own fixed ten-minute window and rejects
-alarms due at or before its deadline. Confirm the same bookmark, old
-receipt, unchanged starter if present, and a distinct new write.
-If the recovery write reply is lost, repeat the readback against that
-same replacement.
-
-An interrupted exercise ordinarily needs a fresh disposable target and
-empty state. The original `the synthetic Home already has routines`
-failure and the new `exercise.prewrite-rejected` record explicitly show
-baseline rejection before the first acceptance routine POST. Preserve
-the failed run's output and state. If you have verified that specific
-outcome on the exact target, you can reuse that disposable Home once it
-returns to a cold baseline with zero acceptance routines. Start with a
-new empty state directory. A timeout, lost response, or unknown result is
-insufficient evidence for reuse. `INCOMPLETE` leaves acceptance unproven.
-Separately test browser login and WebSocket traffic, active-work sleep
-refusal, delayed alarms, and the recovery loss window.
-
-### Post-replacement durability and scheduled wake
-
-`omb-acceptance recovery` immediately reads back its new disabled routine.
-For durability evidence, record that write's identity and acknowledgement
-on the replacement. Let the signed sleep flow commit a subsequent backup,
-then export and verify the newer pin off Boat. Use a disposable Vault
-restore to confirm the write is in the backup. Read it again through the
-bookmark after the replacement resumes.
-
-Collect separate scheduled-wake evidence on that same disposable
-replacement. After `recovery` finishes, schedule one approved synthetic
-native routine with no external effects. Verify the alarm from the final
-signed consent and a normal stop with its independent Boat receipt.
-Leave the bookmark untouched through the wake. Check the exact replacement
-ID, one new Boat period aligned with the alarm, and the Worker's dispatch
-and acceptance counters. After the routine is due, confirm its persisted
-effect predates the first app read and that the earlier recovery write
-still matches. Record the backup and later readback alongside the wake
-evidence before marking replacement verification complete.
-
-The replacement may return to sleep before a delayed verification read.
-If the test stops on a changed generation, keep its incomplete result.
-Leave the app closed. First compare the provider periods, terminal stop
-receipt, controller counters and alarm. Export the newer generation and
-restore the pending and completed copies separately. Check the same
-routine ID, bot, script, schedule, marker, run count and timestamp.
-Only after saving that evidence, open a separate owner session and
-compare the persisted result and earlier writes. Record the new period
-as visitor activity. Never repeat a routine creation to obtain a readback.
-
 ### Interpret wake evidence
 
 Read authenticated `GET /_omb/status` before and after cutover. Check the
@@ -1000,24 +889,3 @@ needs two matching stopped-state observations at least five seconds
 apart before redispatch. Reconcile Boat state and the period before any
 operator retry. Keep both sources of evidence.
 [Boat resume reference](https://docs.boat.dev/snapshots/resume-and-fork)
-
-### Earlier pilot results
-
-The [initial pilot](boat-pilot.md) covered installation, a normal stop,
-an encrypted export, cold visits, and the same-origin form fix in PR #22.
-The [later run](live-acceptance.md) exercised the scheduler and recovery
-on a clean replacement. These results belong to the recorded revisions.
-Repeat the release checks when changing code or the deployment environment.
-
-### Source revisions used for this runbook
-
-| Reference | Revision | Source |
-| --- | --- | --- |
-| Earlier integrated build | `0702015b5496ef6a409bba2727c9cf36134cd4bf` | Includes quick resume confirmation from #23 and key renewal from #24 |
-| PR #16 merged head | `7171d1fa` | `product/acceptance` |
-| PR #22 merged on main | `18f6788` | `product/edge/worker.mjs` |
-| PR #24 | `3cb054647d2aa211153c1ec36c10530a2f0c2aa7` | Key renewal and pause reconciliation required by this guide |
-| PR #26 merged on main | `27243ad0a1771928545dc3ec9762e8dd48f3f556` | Read official Boat execution receipts during restore |
-| PR #27 merged on main | `068ce03d549666b869a1c0e805dfc1979960a68b` | Verify inventory and preserve unfinished rotation and fencing work |
-| PR #28 merged on main | `3c79ae72160da79cab1b7d98634779aae0843847` | Suppress background reconciliation during a confirmed pause |
-| `origin/docs/operational-evidence` | `3f242e0` | Redacted `docs/boat-pilot.md` |
