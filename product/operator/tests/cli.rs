@@ -1,3390 +1,1411 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-const CONTROL_ORIGIN: &str = "https://home.example.workers.dev";
-const APP_ORIGIN: &str = "https://home.example.com";
+const CONTROL: &str = "https://home.example.workers.dev";
+const APP: &str = "https://home.example.com";
+const UPGRADE: &str = "ghcr.io/milind-soni/openmausbot-cloud-home:next";
+const ALIASES: &str = "@inst=install --runtime $R --vault $V|@rec=recover --runtime $R --vault $V|@exp=export --vault $V|@fnc=fence --vault $V|@act=activate --vault $V|@bind=bindings --approved-private-deployment --issue-key|@stg=renew-key stage --key-file $D/owner-candidate.json|@ab_c=renew-key abort --current-deployment-confirmed|@audit=check --verify-backup --vault $V|@cfm=confirm-runtime --previous $R --runtime $D/bin/next-runtime --vault $V --confirm-switch|@upg=upgrade-image --image ghcr.io/milind-soni/openmausbot-cloud-home:next --vault $V --confirm-upgrade|$R=$D/bin/runtime|$V=$D/bin/vault";
 
-struct Lab {
-    root: TempDir,
-    programs: PathBuf,
-    operator: PathBuf,
-    vault: PathBuf,
-    runtime: PathBuf,
+fn pjson(p: &Path, v: &Value) {
+    fs::write(p, serde_json::to_vec(v).unwrap()).unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+}
+fn rjson(p: &Path) -> Value {
+    serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
+}
+fn sha(p: &Path) -> String {
+    format!("{:x}", Sha256::digest(fs::read(p).unwrap()))
+}
+fn mode(p: &Path) -> u32 {
+    fs::metadata(p).unwrap().mode() & 0o777
+}
+fn pval(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.into()))
 }
 
-fn private_json(path: &Path, value: &Value) {
-    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+fn set_key(root: &mut Value, k: &str, v: Option<Value>) {
+    if let Some(i) = k.strip_prefix("@stop") {
+        let m = &mut root["machines"][i.parse::<usize>().unwrap()];
+        let s = json!({"state": "stopped", "stop": {"status": "completed", "forced": false}, "snapshotAvailable": true, "stoppedAt": "2026-03-01T04:30:00Z", "archiveAfter": null});
+        m.as_object_mut()
+            .unwrap()
+            .extend(s.as_object().unwrap().clone());
+        return;
+    }
+    let (pp, leaf) = match k.strip_prefix('/').and_then(|p| p.rsplit_once('/')) {
+        Some((p, l)) => (format!("/{p}"), l),
+        None => (String::new(), k.strip_prefix('/').unwrap_or(k)),
+    };
+    let par = if pp.is_empty() {
+        root
+    } else {
+        root.pointer_mut(&pp).unwrap()
+    };
+    if let Some(d) = leaf.strip_prefix('!') {
+        par.as_object_mut().unwrap().remove(d);
+    } else if let Ok(i) = leaf.parse::<usize>() {
+        par.as_array_mut().unwrap()[i] = v.unwrap();
+    } else {
+        par.as_object_mut().unwrap().insert(leaf.into(), v.unwrap());
+    }
 }
 
-fn read_json(path: &Path) -> Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+fn apply_spec(root: &mut Value, spec: &str) {
+    for t in spec.split_whitespace() {
+        match t.split_once('=') {
+            Some((k, r)) => set_key(root, k, Some(pval(r))),
+            None => set_key(root, t, None),
+        }
+    }
+}
+fn patch_json(p: &Path, spec: &str) {
+    let mut doc = rjson(p);
+    apply_spec(&mut doc, spec);
+    pjson(p, &doc);
 }
 
-fn mark_stopped(machine: &mut Value) {
-    machine["state"] = json!("stopped");
-    machine["stop"] = json!({"status": "completed", "forced": false});
-    machine["snapshotAvailable"] = json!(true);
-    machine["stoppedAt"] = json!("2026-03-01T04:30:00Z");
-    machine["archiveAfter"] = Value::Null;
+fn check_fields(doc: &Value, spec: &str, tag: &str) {
+    for t in spec.split_whitespace() {
+        if let Some(p) = t.strip_suffix("?str") {
+            assert!(doc.pointer(p).is_some_and(Value::is_string), "{tag} {t}");
+        } else if let Some(p) = t.strip_suffix("?absent") {
+            assert!(doc.pointer(p).is_none(), "{tag} {t}");
+        } else {
+            let (p, r) = t.split_once('=').unwrap();
+            let got = doc.pointer(p).cloned().unwrap_or(Value::Null);
+            assert_eq!(got, pval(r), "{tag} {p}");
+        }
+    }
 }
+
+fn utc_plus_hours(hours: u64) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let s = now.as_secs() + hours * 3600;
+    let (h, z) = ((s % 86_400) / 3600, (s / 86_400) as i64 + 719_468);
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097) as u64);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe as i64 + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:00:00Z")
+}
+
+fn summary(out: Output, ok: bool) -> Value {
+    assert_eq!(out.status.code(), Some(i32::from(!ok)), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.stderr.is_empty() && text.lines().count() == 1);
+    for s in "private- https: boat_live synthetic pauseId exportKey vault.key".split(' ') {
+        assert!(!text.contains(s));
+    }
+    let rep: Value = serde_json::from_str(&text).unwrap();
+    assert!(rep["v"] == 1 && rep["ok"] == ok);
+    rep
+}
+
+struct Lab(TempDir);
 
 impl Lab {
-    fn new() -> Self {
-        let lab = Self::uninitialized();
-        lab.init(None, None);
-        lab
-    }
-
-    fn with_app_origin() -> Self {
-        let lab = Self::uninitialized();
-        lab.init(Some(json!(APP_ORIGIN)), None);
-        lab
-    }
-
     fn uninitialized() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let programs = root.path().join("bin");
-        let operator = root.path().join("operator");
-        fs::create_dir(&programs).unwrap();
-        fs::create_dir(&operator).unwrap();
-        fs::set_permissions(&operator, fs::Permissions::from_mode(0o700)).unwrap();
-        let fixture = programs.join("fake.py");
-        fs::write(&fixture, include_bytes!("fake.py")).unwrap();
-        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
-        for program in ["boat", "curl", "vault", "runtime"] {
-            symlink(&fixture, programs.join(program)).unwrap();
+        let lab = Self(tempfile::tempdir().unwrap());
+        let (bin, op) = (lab.rp("bin"), lab.rp("operator"));
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&op).unwrap();
+        let p700 = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(&op, p700.clone()).unwrap();
+        let fix = bin.join("fake.py");
+        fs::write(&fix, include_bytes!("fake.py")).unwrap();
+        fs::set_permissions(&fix, p700).unwrap();
+        for p in ["boat", "curl"] {
+            symlink(&fix, bin.join(p)).unwrap();
         }
-        // Keep the installed executable basenames after canonicalization.
-        for program in ["vault", "runtime"] {
-            let path = programs.join(program);
-            fs::remove_file(&path).unwrap();
-            fs::copy(&fixture, path).unwrap();
+        for p in ["vault", "runtime"] {
+            fs::copy(&fix, bin.join(p)).unwrap();
         }
-        let lab = Self {
-            root,
-            operator,
-            vault: programs.join("vault"),
-            runtime: programs.join("runtime"),
-            programs,
-        };
-        lab.set_provider(&json!({
-            "machines": [],
-            "keys": [],
-            "limits": {
-                "ok": true, "canStart": true, "nextStartDollars": 0,
-                "activeSandboxes": 0, "maxActiveSandboxes": 5, "hasSeatPlan": true,
-                "keepGoing": {"enabled": false, "mode": "wallet"},
-                "subscriptionRemainingSeconds": 4000,
-                "planIncluded": {"vmHours": 10, "vmHoursRemaining": 1.0, "periodEnd": "2099-12-31T23:59:59Z"},
-                "wallet": {"balanceDollars": 12.5},
-                "starts": {
-                    "unlimited": false,
-                    "minute": {"limit": 5, "used": 2, "remaining": 3},
-                    "hour": {"limit": 50, "used": 40, "remaining": 10},
-                    "day": {"limit": 100, "used": 90, "remaining": 10},
-                },
-                "machineTypes": [{"type": "default", "available": true}],
-            },
-        }));
+        lab.set_prov(&json!({"machines": [], "keys": [], "limits": {
+            "ok": true, "canStart": true, "nextStartDollars": 0, "activeSandboxes": 0, "maxActiveSandboxes": 5, "hasSeatPlan": true,
+            "wallet": {"balanceDollars": 12.5}, "keepGoing": {"enabled": false, "mode": "wallet"}, "subscriptionRemainingSeconds": 4000,
+            "planIncluded": {"vmHours": 10, "vmHoursRemaining": 1.0, "periodEnd": "2099-12-31T23:59:59Z"},
+            "starts": {"unlimited": false, "minute": {"limit": 5, "used": 2, "remaining": 3}, "hour": {"limit": 50, "used": 40, "remaining": 10}, "day": {"limit": 100, "used": 90, "remaining": 10}},
+            "machineTypes": [{"type": "default", "available": true}],
+        }}));
         lab
     }
-
-    fn init(&self, app_origin: Option<Value>, expected_error: Option<&str>) {
-        let path = self.root.path().join("config.json");
-        let mut settings = json!({
-            "publicOrigin": CONTROL_ORIGIN,
-            "cloudAdminUrl": "https://admin.example.test",
-            "ownerEmail": "owner@example.test",
-        });
-        if let Some(app_origin) = app_origin {
-            settings["appOrigin"] = app_origin;
-        }
-        private_json(&path, &settings);
-        let args = [
-            "init",
-            "--config",
-            path.to_str().unwrap(),
-            "--vault",
-            self.vault(),
-        ];
-        if let Some(error) = expected_error {
-            self.fails(&args, error);
-        } else {
-            self.ok(&args);
-        }
+    fn new() -> Self {
+        let l = Self::uninitialized();
+        l.init(None, None);
+        l
+    }
+    fn with_app() -> Self {
+        let l = Self::uninitialized();
+        l.init(Some(json!(APP)), None);
+        l
+    }
+    fn ready() -> Self {
+        let l = Self::new();
+        l.flow("ok: @inst | ok: start | issue");
+        l
+    }
+    fn exported(m: &str) -> (Self, Value) {
+        let l = Self::ready();
+        let p = l.snapshot(1, None, m);
+        l.ok("@exp");
+        (l, p)
+    }
+    fn fenced(m: &str) -> (Self, Value) {
+        let (l, p) = Self::exported(m);
+        l.ok("@fnc");
+        (l, p)
+    }
+    fn recovered() -> (Self, Value) {
+        let (l, p) = Self::fenced("synthetic-write");
+        l.flow("ok: @rec | ok: start | issue");
+        (l, p)
+    }
+    fn signed() -> Self {
+        let l = Self::with_app();
+        l.flow("ok: @inst | ok: start | issue");
+        l.pset(json!({"signedReports": {
+            "health": {"body": {"v": 1, "version": "0.1.227", "at": 1798751234567_u64, "bootedAt": 1798751200000_u64, "system": {"disk": {"totalBytes": 1000, "freeBytes": 600}, "eventLogWritable": true}, "clock": {"v": 1, "errorMs": -2300, "measuredAt": 1798751234000_u64}, "cursor": "private-cursor", "truncated": false, "incidents": [{"botId": "private-bot", "threadId": "private-thread"}]}},
+            "box": {"body": {"v": 1, "at": 1798751234568_u64, "box": "bwrap", "reason": null, "checks": "4/5", "failed": ["private-check"], "boxed": 2, "refused": {"egress": 0, "harness": 0}, "broker": {"on": true, "unbrokered": ["private-key-name"]}, "hardening": {"seccomp": "on", "hidepid": true, "denied": 1, "flyApiPrivate": true}}},
+            "diagnose": {"body": {"v": 1, "version": "0.1.227", "at": 1798751234570_u64, "bootedAt": 1798751200000_u64, "incomplete": true, "reused": true, "tookMs": 8000, "disk": {"detail": {"entries": 500, "tooDeep": 2, "unreadable": 1, "incomplete": true, "stoppedBy": "time", "tookMs": 8000, "buckets": [{"name": "private-bucket", "path": "/private/path"}]}, "bots": {"shown": [{"id": "private-bot", "name": "private-name"}]}}, "memory": {"availableBytes": 2048, "totalBytes": 4096}, "failures": [{"code": "private-code"}]}},
+        }}));
+        l
+    }
+    fn upgrade_ready() -> Self {
+        let l = Self::signed();
+        l.snapshot(1, None, "initial");
+        l.flow("p: reportCurrentPauseId=true");
+        patch_json(&l.rp("bx_sample1/omb/runtime.json"), "filesMount=true");
+        fs::write(l.rp("calls"), "").unwrap();
+        l
     }
 
-    fn vault(&self) -> &str {
-        self.vault.to_str().unwrap()
+    fn rp(&self, rel: &str) -> PathBuf {
+        self.0.path().join(rel)
     }
-
-    fn runtime(&self) -> &str {
-        self.runtime.to_str().unwrap()
+    fn op(&self, rel: &str) -> PathBuf {
+        self.0.path().join("operator").join(rel)
+    }
+    fn prov(&self) -> Value {
+        rjson(&self.rp("provider.json"))
+    }
+    fn set_prov(&self, v: &Value) {
+        pjson(&self.rp("provider.json"), v);
+    }
+    fn pset(&self, patch: Value) {
+        let mut p = self.prov();
+        for (k, v) in patch.as_object().unwrap() {
+            set_key(&mut p, k, Some(v.clone()));
+        }
+        self.set_prov(&p);
+    }
+    fn pr(&self, ptr: &str) -> Value {
+        self.prov().pointer(ptr).cloned().unwrap_or(Value::Null)
+    }
+    fn state(&self) -> Value {
+        rjson(&self.op("state.json"))
+    }
+    fn st(&self, ptr: &str) -> Value {
+        self.state().pointer(ptr).cloned().unwrap_or(Value::Null)
+    }
+    fn count(&self, ev: &str) -> usize {
+        let s = fs::read_to_string(self.rp("calls")).unwrap_or_default();
+        s.lines().filter(|c| *c == ev).count()
     }
 
     fn cli(&self, args: &[&str]) -> Output {
-        let mut path = vec![self.programs.clone()];
+        let mut path = vec![self.rp("bin")];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        Command::new(env!("CARGO_BIN_EXE_omb-operator"))
-            .args(["--state-dir", self.operator.to_str().unwrap(), "--boat"])
-            .arg(self.programs.join("boat"))
-            .args(args)
-            .current_dir(self.root.path())
-            .env("HOME", self.root.path())
-            .env("OMB_OPERATOR_FIXTURE", self.root.path())
-            .env("SSLKEYLOGFILE", self.root.path().join("sslkeylog"))
-            .env("PATH", std::env::join_paths(path).unwrap())
+        let mut c = Command::new(env!("CARGO_BIN_EXE_omb-operator"));
+        c.arg("--state-dir")
+            .arg(self.rp("operator"))
+            .arg("--boat")
+            .arg(self.rp("bin/boat"));
+        c.args(args)
+            .current_dir(self.0.path())
+            .env("HOME", self.0.path());
+        c.env("OMB_OPERATOR_FIXTURE", self.0.path())
+            .env("SSLKEYLOGFILE", self.rp("sslkeylog"));
+        c.env("PATH", std::env::join_paths(path).unwrap())
             .output()
             .unwrap()
     }
-
-    fn ok(&self, args: &[&str]) -> Output {
-        let output = self.cli(args);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
+    fn run(&self, spec: &str) -> Output {
+        let d = self.0.path().to_str().unwrap();
+        let mut s = spec.to_owned();
+        for pair in ALIASES.split('|') {
+            let (k, v) = pair.split_once('=').unwrap();
+            s = s.replace(k, v);
+        }
+        for (k, v) in [("$D", d), ("$A", APP), ("$U", UPGRADE)] {
+            s = s.replace(k, v);
+        }
+        self.cli(&s.split_whitespace().collect::<Vec<_>>())
+    }
+    fn ok(&self, spec: &str) -> Output {
+        let out = self.run(spec);
+        let se = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{spec}: {se}");
+        out
+    }
+    fn err(&self, spec: &str, msg: &str) {
+        let out = self.run(spec);
+        assert!(!out.status.success(), "unexpected success: {spec}");
+        let (want, leak) = match msg.split_once(" !") {
+            Some((m, l)) => (m, Some(l)),
+            None => (msg, None),
+        };
+        let se = String::from_utf8_lossy(&out.stderr);
+        assert!(se.contains(want), "want {want:?} in {se}");
+        if let Some(l) = leak {
+            assert!(!se.contains(l) && !String::from_utf8_lossy(&out.stdout).contains(l));
+        }
+    }
+    fn health(&self, spec: &str) -> Value {
+        let out = self.run(spec);
+        assert!(out.status.success() && out.stderr.is_empty());
+        serde_json::from_slice(&out.stdout).unwrap()
     }
 
-    fn fails(&self, args: &[&str], message: &str) -> Output {
-        let output = self.cli(args);
-        assert!(!output.status.success(), "unexpected success: {args:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(message),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
+    fn flow(&self, script: &str) {
+        self.run_flow(script, false);
+    }
+    fn flow_r(&self, script: &str) {
+        self.run_flow(script, true);
+    }
+    fn run_flow(&self, script: &str, reset: bool) {
+        let (base, sb) = (self.prov(), fs::read(self.op("state.json")).ok());
+        for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let mut snap = None;
+            for c in line.split(" | ").map(str::trim).filter(|c| !c.is_empty()) {
+                if reset && snap.is_none() && !c.starts_with("p: ") && !c.starts_with("s: ") {
+                    snap = Some(fs::read(self.op("state.json")).ok());
+                }
+                match c.split_once(": ") {
+                    Some(("p", v)) => patch_json(&self.rp("provider.json"), v),
+                    Some(("s", v)) => patch_json(&self.op("state.json"), v),
+                    Some(("ok", v)) => _ = self.ok(v),
+                    Some(("ok2", v)) => _ = (self.ok(v), self.ok(v)),
+                    Some(("err", v)) => {
+                        let (a, m) = v.split_once(" => ").unwrap();
+                        self.err(a, m);
+                    }
+                    Some(("err2", v)) => {
+                        let (a, m) = v.split_once(" => ").unwrap();
+                        self.err(a, m);
+                        self.err(a, m);
+                    }
+                    Some(("cnt", v)) => {
+                        for pair in v.split_whitespace() {
+                            let (k, n) = pair.rsplit_once('=').unwrap();
+                            assert_eq!(self.count(k), n.parse::<usize>().unwrap(), "{k}");
+                        }
+                    }
+                    Some(("st", v)) => check_fields(&self.state(), v, "state"),
+                    Some(("pr", v)) => check_fields(&self.prov(), v, "provider"),
+                    Some(("hlth", v)) => {
+                        let (a, st) = v.split_once(" => ").unwrap();
+                        assert_eq!(self.health(a), json!({"v": 1, "status": st}), "{line}");
+                    }
+                    Some(("chk", v)) => {
+                        let (h, sp) = v.split_once(" => ").unwrap();
+                        let (o, a) = h.split_once(' ').unwrap();
+                        check_fields(&summary(self.run(a), o == "ok"), sp, line);
+                    }
+                    None if c == "issue" => self.issue(),
+                    _ => panic!("bad flow clause: {c}"),
+                }
+            }
+            if reset {
+                if let Some(before) = snap {
+                    assert_eq!(fs::read(self.op("state.json")).ok(), before, "{line}");
+                }
+                self.set_prov(&base);
+                if let Some(b) = &sb {
+                    fs::write(self.op("state.json"), b).unwrap();
+                }
+            }
+        }
     }
 
-    fn install_args(&self, action: &'static str) -> [&str; 5] {
-        [action, "--runtime", self.runtime(), "--vault", self.vault()]
+    fn init(&self, origin: Option<Value>, err: Option<&str>) {
+        let mut cfg = json!({"publicOrigin": CONTROL, "cloudAdminUrl": "https://admin.example.test", "ownerEmail": "owner@example.test"});
+        if let Some(o) = origin {
+            cfg["appOrigin"] = o;
+        }
+        pjson(&self.rp("config.json"), &cfg);
+        let cmd = "init --config $D/config.json --vault $V";
+        match err {
+            Some(m) => self.err(cmd, m),
+            None => _ = self.ok(cmd),
+        }
     }
-
-    fn provider(&self) -> Value {
-        read_json(&self.root.path().join("provider.json"))
-    }
-
-    fn set_provider(&self, value: &Value) {
-        private_json(&self.root.path().join("provider.json"), value);
-    }
-
-    fn provider_change(&self, change: impl FnOnce(&mut Value)) {
-        let mut value = self.provider();
-        change(&mut value);
-        self.set_provider(&value);
-    }
-
-    fn count(&self, event: &str) -> usize {
-        fs::read_to_string(self.root.path().join("calls"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|call| *call == event)
-            .count()
-    }
-
-    fn settings(&self) -> Value {
-        read_json(&self.operator.join("state.json"))
-    }
-
-    fn assert_app_config(&self, machine: &str, app_origin: Option<&str>) {
-        let path = self.root.path().join(machine).join("omb");
-        let canonical = app_origin.unwrap_or(CONTROL_ORIGIN);
-        assert_eq!(read_json(&path.join("runtime.json"))["sandbox"], true);
-        assert!(self.count(&format!("sandbox:load:{machine}")) >= 1);
-        assert_eq!(
-            read_json(&path.join("runtime.json"))["publicOrigin"],
-            canonical
-        );
-        let env = fs::read_to_string(path.join("home.env")).unwrap();
-        assert_eq!(env.lines().count(), 5);
-        let vars: std::collections::BTreeMap<_, _> = env
-            .lines()
-            .map(|line| line.split_once('=').unwrap())
-            .collect();
-        assert_eq!(vars["OMB_PUBLIC_URL"], canonical);
+    fn assert_app_config(&self, machine: &str, origin: Option<&str>) {
+        let (dir, canon) = (self.rp(machine).join("omb"), origin.unwrap_or(CONTROL));
+        let cfg = rjson(&dir.join("runtime.json"));
+        let loaded = self.count(&format!("sandbox:load:{machine}")) >= 1;
+        assert!(cfg["sandbox"] == true && cfg["publicOrigin"] == canon && loaded);
+        let env = fs::read_to_string(dir.join("home.env")).unwrap();
+        let vars: BTreeMap<_, _> = env.lines().map(|l| l.split_once('=').unwrap()).collect();
+        assert!(env.lines().count() == 5 && vars["OMB_PUBLIC_URL"] == canon);
         assert_eq!(vars["OMB_CLOUD_ADMIN_URL"], "https://admin.example.test");
-        assert_eq!(
-            vars.keys().copied().collect::<Vec<_>>(),
-            [
-                "OMB_CLOUD_ADMIN_URL",
-                "OMB_CLOUD_BOOTSTRAP_SECRET",
-                "OMB_CLOUD_MACHINE_ID",
-                "OMB_CLOUD_ROLE",
-                "OMB_PUBLIC_URL",
-            ]
-        );
+        let want: Vec<_> = "OMB_CLOUD_ADMIN_URL OMB_CLOUD_BOOTSTRAP_SECRET OMB_CLOUD_MACHINE_ID OMB_CLOUD_ROLE OMB_PUBLIC_URL".split(' ').collect();
+        assert_eq!(vars.keys().copied().collect::<Vec<_>>(), want);
     }
-
     fn bindings(&self) -> Value {
-        let machine = self.settings()["machine"]["incarnation"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let path = self.operator.join(format!("bindings-{machine}.json"));
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        read_json(&path)
+        let inc = self.st("/machine/incarnation");
+        let p = self.op(&format!("bindings-{}.json", inc.as_str().unwrap()));
+        assert_eq!(mode(&p), 0o600);
+        rjson(&p)
     }
-
     fn issue(&self) {
-        self.ok(&["bindings", "--approved-private-deployment", "--issue-key"]);
-        let bindings = self.bindings();
-        self.provider_change(|p| {
-            p["exportKey"] = bindings["EXPORT_KEY"].clone();
-            p["workerMachine"] = bindings["BOAT_MACHINE_ID"].clone();
-        });
+        self.ok("@bind");
+        let b = self.bindings();
+        self.pset(json!({"exportKey": b["EXPORT_KEY"], "workerMachine": b["BOAT_MACHINE_ID"]}));
     }
-
-    fn snapshot(&self, generation: u64, parent: Option<&Value>, marker: &str) -> Value {
-        let bytes = serde_json::to_vec(&json!({
-            "generation": generation, "parent": parent.map(|p| &p["sha256"]), "marker": marker,
-        }))
-        .unwrap();
-        fs::write(
-            self.root.path().join(format!("worker-{generation}")),
-            &bytes,
-        )
-        .unwrap();
-        let head = json!({
-            "generation": generation, "bytes": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes))
-        });
-        self.provider_change(|p| p["head"] = head.clone());
+    fn snapshot(&self, g: u64, parent: Option<&Value>, marker: &str) -> Value {
+        let p = parent.map(|v| &v["sha256"]);
+        let bytes =
+            serde_json::to_vec(&json!({"generation": g, "parent": p, "marker": marker})).unwrap();
+        fs::write(self.rp(&format!("worker-{g}")), &bytes).unwrap();
+        let head = json!({"generation": g, "bytes": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes))});
+        self.pset(json!({"head": head}));
         head
     }
-
-    fn start_fixture(&self) {
-        self.ok(&self.install_args("install"));
-        self.ok(&["start"]);
-        self.issue();
-    }
-
     fn pause_for_runtime_switch(&self) -> PathBuf {
-        self.start_fixture();
+        self.flow("ok: @inst | ok: start | issue");
         self.snapshot(1, None, "before-runtime-switch");
-        self.ok(&["pause"]);
-        self.ok(&["export", "--vault", self.vault()]);
-        self.provider_change(|p| p["reportCurrentPauseId"] = json!(true));
-        let next = self.programs.join("next-runtime");
-        let mut bytes = fs::read(&self.runtime).unwrap();
-        bytes.extend_from_slice(b"\n# Reviewed replacement fixture\n");
-        fs::write(&next, bytes).unwrap();
+        self.flow("ok: pause | ok: @exp | p: reportCurrentPauseId=true");
+        let next = self.rp("bin/next-runtime");
+        let mut b = fs::read(self.rp("bin/runtime")).unwrap();
+        b.extend_from_slice(b"\n# Reviewed replacement fixture\n");
+        fs::write(&next, b).unwrap();
         fs::set_permissions(&next, fs::Permissions::from_mode(0o700)).unwrap();
         next
     }
-
-    fn live_installation(&self) -> PathBuf {
-        let state = self.settings();
-        self.root
-            .path()
-            .join(state["machine"]["id"].as_str().unwrap())
-            .join("omb")
+    fn stage_bins(&self, rt: &Path, vault: &Path) {
+        let id = self.st("/machine/id");
+        let live = self.rp(id.as_str().unwrap()).join("omb");
+        fs::copy(rt, live.join("bin/omb-runtime")).unwrap();
+        fs::copy(vault, live.join("bin/omb-vault")).unwrap();
+        let (rs, vs) = (sha(rt), sha(vault));
+        let mf =
+            format!("{rs}  /home/user/omb/bin/omb-runtime\n{vs}  /home/user/omb/bin/omb-vault\n");
+        fs::write(live.join("binaries.sha256"), mf).unwrap();
     }
-
-    fn stage_runtime(&self, runtime: &Path) {
-        let live = self.live_installation();
-        fs::copy(runtime, live.join("bin/omb-runtime")).unwrap();
-        fs::write(
-            live.join("binaries.sha256"),
-            format!(
-                "{:x}  /home/user/omb/bin/omb-runtime\n{:x}  /home/user/omb/bin/omb-vault\n",
-                Sha256::digest(fs::read(runtime).unwrap()),
-                Sha256::digest(fs::read(&self.vault).unwrap())
-            ),
-        )
-        .unwrap();
-    }
-
-    fn confirm_runtime_args<'a>(&'a self, previous: &'a Path, next: &'a Path) -> [&'a str; 8] {
-        [
-            "confirm-runtime",
-            "--previous",
-            previous.to_str().unwrap(),
-            "--runtime",
-            next.to_str().unwrap(),
-            "--vault",
-            self.vault(),
-            "--confirm-switch",
-        ]
-    }
-
     fn prepare_renewal(&self) -> Value {
-        self.ok(&["renew-key", "prepare"]);
-        let path = self.operator.join("renewal-request.json");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        read_json(&path)
+        self.ok("renew-key prepare");
+        let p = self.op("renewal-request.json");
+        assert_eq!(mode(&p), 0o600);
+        rjson(&p)
     }
-
-    fn owner_boat(&self, args: &[&str]) -> Output {
-        Command::new(self.programs.join("boat"))
-            .args(["--org", "personal", "--no-update"])
-            .args(args)
-            .env("OMB_OPERATOR_FIXTURE", self.root.path())
+    fn owner_create_key(&self, req: &Value) -> Output {
+        let g = |k| req[k].as_str().unwrap();
+        let (n, s, a, t) = (g("name"), g("sandboxId"), g("actions"), g("ttl"));
+        let cmd = format!(
+            "--org personal --no-update api-key create {n} --sandbox {s} --actions {a} --ttl {t} --json"
+        );
+        let mut c = Command::new(self.rp("bin/boat"));
+        c.args(cmd.split_whitespace());
+        c.env("OMB_OPERATOR_FIXTURE", self.0.path())
             .output()
             .unwrap()
     }
-
-    fn owner_create_key(&self, request: &Value) -> Output {
-        self.owner_boat(&[
-            "api-key",
-            "create",
-            request["name"].as_str().unwrap(),
-            "--sandbox",
-            request["sandboxId"].as_str().unwrap(),
-            "--actions",
-            request["actions"].as_str().unwrap(),
-            "--ttl",
-            request["ttl"].as_str().unwrap(),
-            "--json",
-        ])
-    }
-
-    fn issue_candidate(&self, request: &Value) -> (PathBuf, Value) {
-        let output = self.owner_create_key(request);
-        assert!(output.status.success());
-        let key = serde_json::from_slice(&output.stdout).unwrap();
-        let path = self.root.path().join("owner-candidate.json");
-        private_json(&path, &key);
-        (path, key)
+    fn issue_candidate(&self, req: &Value) -> Value {
+        let out = self.owner_create_key(req);
+        assert!(out.status.success());
+        let key: Value = serde_json::from_slice(&out.stdout).unwrap();
+        pjson(&self.rp("owner-candidate.json"), &key);
+        key
     }
 }
 
 #[test]
-fn sandbox_install_verifies_assets_before_publication_and_retries_failed_load() {
+fn install_sandbox_port_and_start_receipt() {
     let lab = Lab::new();
-    let install = lab.install_args("install");
-    let host = lab.root.path().join("bx_sample1");
-    lab.provider_change(|p| p["corruptStagedSandbox"] = json!(true));
-    lab.fails(&install, "did not match the trusted asset");
+    let host = lab.rp("bx_sample1");
+    lab.flow("p: corruptStagedSandbox=true | err: @inst => did not match the trusted asset | cnt: sandbox:load:bx_sample1=0");
     assert!(!host.join("etc/apparmor.d/omb-home-narrow").exists());
     assert!(!host.join("etc/sudoers.d/omb-sandbox").exists());
-    assert_eq!(lab.count("sandbox:load:bx_sample1"), 0);
-
-    lab.provider_change(|p| {
-        p["corruptStagedSandbox"] = json!(false);
-        p["failSandboxLoad"] = json!(true);
-    });
-    lab.fails(&install, "could not load the pinned Home sandbox profiles");
-    lab.fails(&["start"], "installation or restore is incomplete");
+    lab.flow("p: corruptStagedSandbox=false failSandboxLoad=true | err: @inst => could not load the pinned Home sandbox profiles | err: start => installation or restore is incomplete");
     assert!(!host.join("omb/data").exists());
-
-    lab.provider_change(|p| p["failSandboxLoad"] = json!(false));
-    lab.ok(&install);
-    let config = host.join("omb/runtime.json");
-    assert_eq!(read_json(&config)["sandbox"], true);
-    for (path, mode) in [
-        ("etc/apparmor.d/omb-home-narrow", 0o644),
-        ("etc/mausbot/seccomp-omb-home.json", 0o644),
-        ("usr/local/libexec/omb-sandbox-check", 0o755),
-        ("etc/sudoers.d/omb-sandbox", 0o440),
-    ] {
-        assert_eq!(fs::metadata(host.join(path)).unwrap().mode() & 0o777, mode);
+    lab.flow("p: failSandboxLoad=false | ok: @inst");
+    let cfg = host.join("omb/runtime.json");
+    assert_eq!(rjson(&cfg)["sandbox"], true);
+    let modes = "etc/apparmor.d/omb-home-narrow=644 etc/mausbot/seccomp-omb-home.json=644 usr/local/libexec/omb-sandbox-check=755 etc/sudoers.d/omb-sandbox=440";
+    for pair in modes.split(' ') {
+        let (p, m) = pair.split_once('=').unwrap();
+        assert_eq!(mode(&host.join(p)), u32::from_str_radix(m, 8).unwrap());
     }
-    // Re-running install on an installed deployment leaves its setting alone.
-    let mut existing = read_json(&config);
-    existing.as_object_mut().unwrap().remove("sandbox");
-    private_json(&config, &existing);
-    lab.ok(&install);
-    assert_eq!(read_json(&config), existing);
-    assert_eq!(lab.count("sandbox:load:bx_sample1"), 2);
-    assert_eq!(lab.count("boat:new"), 1);
-}
+    patch_json(&cfg, "!sandbox");
+    let existing = rjson(&cfg);
+    lab.flow("ok: @inst | cnt: sandbox:load:bx_sample1=2 boat:new=1");
+    assert_eq!(rjson(&cfg), existing);
 
-fn signed_home() -> Lab {
-    let lab = Lab::with_app_origin();
-    lab.ok(&lab.install_args("install"));
-    lab.ok(&["start"]);
-    lab.issue();
-    lab.provider_change(|p| {
-        p["signedReports"] = json!({
-            "health": {"body": {
-                "v": 1, "version": "0.1.227", "at": 1798751234567_u64,
-                "bootedAt": 1798751200000_u64,
-                "system": {"disk": {"totalBytes": 1000, "freeBytes": 600}, "eventLogWritable": true},
-                "clock": {"v": 1, "errorMs": -2300, "measuredAt": 1798751234000_u64},
-                "cursor": "private-cursor", "truncated": false,
-                "incidents": [{"botId": "private-bot", "threadId": "private-thread"}],
-            }},
-            "box": {"body": {
-                "v": 1, "at": 1798751234568_u64, "box": "bwrap", "reason": null,
-                "checks": "4/5", "failed": ["private-check"], "boxed": 2,
-                "refused": {"egress": 0, "harness": 0},
-                "broker": {"on": true, "unbrokered": ["private-key-name"]},
-                "hardening": {"seccomp": "on", "hidepid": true, "denied": 1, "flyApiPrivate": true},
-            }},
-            "diagnose": {"body": {
-                "v": 1, "version": "0.1.227", "at": 1798751234570_u64,
-                "bootedAt": 1798751200000_u64, "incomplete": true, "reused": true, "tookMs": 8000,
-                "disk": {"detail": {
-                    "entries": 500, "tooDeep": 2, "unreadable": 1,
-                    "incomplete": true, "stoppedBy": "time", "tookMs": 8000,
-                    "buckets": [{"name": "private-bucket", "path": "/private/path"}],
-                }, "bots": {"shown": [{"id": "private-bot", "name": "private-name"}]}},
-                "memory": {"availableBytes": 2048, "totalBytes": 4096},
-                "failures": [{"code": "private-code"}],
-            }},
-        });
-    });
-    lab
-}
-
-fn health_json(output: Output) -> Value {
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-    serde_json::from_slice(&output.stdout).unwrap()
-}
-
-#[test]
-fn health_explains_isolation_without_echoing_report_text() {
-    let lab = signed_home();
-    for (reason, expected) in [
-        ("userns-refused", "userns-refused"),
-        ("private-off-reason", "unknown"),
-    ] {
-        lab.provider_change(|p| {
-            let report = &mut p["signedReports"]["box"]["body"];
-            report["box"] = json!("off");
-            report["reason"] = json!(reason);
-            report["checks"] = Value::Null;
-            report["failed"] = json!([]);
-        });
-        let report = health_json(lab.cli(&["health"]));
-        assert_eq!(report["isolation"]["reason"], expected);
-        assert!(report["isolation"]["checks"].is_null());
-        assert!(!report.to_string().contains("private-"));
-    }
-
-    for (failed, warnings) in [
-        (json!(["nested-userns-blocked"]), json!(1)),
-        (json!(["private-check"]), json!(0)),
-        (json!([]), Value::Null),
-        (json!(["hostname-private", "hostname-private"]), Value::Null),
-    ] {
-        lab.provider_change(|p| {
-            let report = &mut p["signedReports"]["box"]["body"];
-            report["box"] = json!("bwrap");
-            report["reason"] = Value::Null;
-            report["checks"] = json!("33/34");
-            report["failed"] = failed;
-        });
-        let report = health_json(lab.cli(&["health"]));
-        assert_eq!(report["isolation"]["checks"]["warnings"], warnings);
-        assert!(report["isolation"].get("reason").is_none());
-        let text = report.to_string();
-        assert!(!text.contains("private-") && !text.contains("nested-userns-blocked"));
-    }
-}
-
-#[test]
-fn health_reads_signed_stock_reports_without_writing_or_diagnosing_by_default() {
-    let lab = signed_home();
-    let calls_path = lab.root.path().join("calls");
-    let initial_calls = fs::read(&calls_path).unwrap().len();
-    let state_path = lab.operator.join("state.json");
-    let state = fs::read(&state_path).unwrap();
-    let mtime = fs::metadata(&state_path).unwrap().modified().unwrap();
-    let provider = lab.provider();
-    let expected = json!({
-        "v": 1, "status": "ok",
-        "health": {
-            "status": "ok", "disk": {"totalBytes": 1000, "freeBytes": 600}, "clock": {"errorMs": -2300},
-        },
-        "isolation": {
-            "status": "ok", "box": "bwrap", "checks": {"passed": 4, "total": 5, "warnings": 0},
-            "hardening": {"seccomp": "on", "hidepid": true},
-        },
-    });
-    assert_eq!(health_json(lab.cli(&["health"])), expected);
-    assert_eq!(health_json(lab.cli(&["health"])), expected);
-    assert_eq!(lab.count("https:/api/cloud/diagnose"), 0);
-
-    let diagnosed = health_json(lab.cli(&["health", "--diagnose"]));
-    assert_eq!(diagnosed["status"], "partial");
-    assert_eq!(diagnosed["health"], expected["health"]);
-    assert_eq!(diagnosed["isolation"], expected["isolation"]);
-    assert_eq!(
-        diagnosed["diagnose"],
-        json!({
-            "status": "ok", "incomplete": true, "reused": true, "tookMs": 8000,
-            "availableMemoryBytes": 2048, "walk": {"entries": 500, "tooDeep": 2, "unreadable": 1},
-        })
-    );
-    assert_eq!(lab.count("https:/api/cloud/diagnose"), 1);
-    assert_eq!(lab.provider(), provider);
-    assert_eq!(fs::read(&state_path).unwrap(), state);
-    assert_eq!(
-        fs::metadata(&state_path).unwrap().modified().unwrap(),
-        mtime
-    );
-    let calls = fs::read_to_string(calls_path).unwrap();
-    assert!(calls[initial_calls..].lines().all(|call| matches!(
-        call,
-        "boat:list"
-            | "boat:network"
-            | "https:/_omb/status"
-            | "https:/api/cloud/health"
-            | "https:/api/cloud/box"
-            | "https:/api/cloud/diagnose"
-    )));
-}
-
-#[test]
-fn health_rejects_malformed_and_interrupted_reports_without_exposing_them() {
-    let lab = signed_home();
-    let stock = lab.provider()["signedReports"].clone();
-    lab.provider_change(|p| {
-        p["signedReports"]["health"]["body"]["v"] = json!(2);
-        p["signedReports"]["box"]["body"]["box"] = json!("private-marker");
-        p["signedReports"]["diagnose"]["raw"] = json!("private oversized reply".repeat(9000));
-    });
-    assert_eq!(
-        health_json(lab.cli(&["health", "--diagnose"])),
-        json!({
-            "v": 1, "status": "unavailable", "health": {"status": "invalid_response"},
-            "isolation": {"status": "invalid_response"}, "diagnose": {"status": "unavailable"},
-        })
-    );
-
-    lab.provider_change(|p| {
-        p["signedReports"] = stock.clone();
-        p["signedReports"]["health"]["interrupted"] = json!(true);
-        p["signedReports"]["box"]["status"] = json!(302);
-        p["signedReports"]["box"]["raw"] = json!("https://private-redirect.example.test/");
-    });
-    assert_eq!(
-        health_json(lab.cli(&["health"])),
-        json!({
-            "v": 1, "status": "unavailable", "health": {"status": "unavailable"},
-            "isolation": {"status": "invalid_response"},
-        })
-    );
-
-    lab.provider_change(|p| {
-        p["signedReports"] = stock;
-        p["signedReports"]["health"]["body"]["clock"] = Value::Null;
-        p["signedReports"]["health"]["body"]["system"]["disk"] = Value::Null;
-        p["signedReports"]["box"] =
-            json!({"status": 503, "body": {"error": "busy", "text": "private"}});
-        p["signedReports"]["diagnose"]["body"]["bootedAt"] = json!(1798751200001_u64);
-    });
-    assert_eq!(
-        health_json(lab.cli(&["health", "--diagnose"])),
-        json!({
-            "v": 1, "status": "partial",
-            "health": {"status": "ok", "clock": null, "disk": null},
-            "isolation": {"status": "busy"}, "diagnose": {"status": "changed"},
-        })
-    );
-
-    lab.provider_change(|p| {
-        p["signedReports"]["health"] = json!({
-            "status": 401, "body": {"error": "stale_request", "clockErrorMs": -31000, "text": "private"},
-        });
-        p["signedReports"]["box"] = json!({"status": 401, "body": {"error": "private"}});
-    });
-    assert_eq!(
-        health_json(lab.cli(&["health"])),
-        json!({
-            "v": 1, "status": "unavailable", "health": {"status": "clock_skew", "errorMs": -31000},
-            "isolation": {"status": "refused"},
-        })
-    );
-
-    lab.provider_change(|p| {
-        p["signedReports"]["health"] = json!({"status": 500, "body": {"error": "down"}});
-        p["signedReports"]["box"] = json!({"status": 500, "body": {"error": "down"}});
-        p["signedReports"]["diagnose"] = json!({"status": 503, "body": {"error": "busy"}});
-    });
-    assert_eq!(
-        health_json(lab.cli(&["health", "--diagnose"])),
-        json!({
-            "v": 1, "status": "busy",
-            "health": {"status": "unavailable"},
-            "isolation": {"status": "unavailable"},
-            "diagnose": {"status": "busy"},
-        })
-    );
-}
-
-#[test]
-fn health_skips_an_offline_paused_retired_or_mismatched_runtime() {
-    let lab = signed_home();
-    let state_path = lab.operator.join("state.json");
-    let state = lab.settings();
-    let provider = lab.provider();
-    let cases = [
-        ("offline", "stopped"),
-        ("busy", "stopping"),
-        ("paused", "worker_paused"),
-        ("changed", "worker_replaced"),
-        ("changed", "boat_replaced"),
-        ("changed", "wrong_origin"),
-        ("changed", "fenced_locally"),
-        ("paused", "paused_locally"),
-        ("unavailable", "pending_activation"),
-        ("unavailable", "inbound_exception"),
-    ];
-    for (status, scenario) in cases {
-        let mut p = provider.clone();
-        let mut s = state.clone();
-        match scenario {
-            "stopped" | "stopping" => p["machines"][0]["state"] = json!(scenario),
-            "worker_paused" => p["paused"] = json!(true),
-            "worker_replaced" => p["boundMachine"] = json!("bx_other"),
-            "boat_replaced" => p["machines"][0]["id"] = json!("bx_other"),
-            "wrong_origin" => p["machines"][0]["subdomain"] = json!("other"),
-            "fenced_locally" => s["machine"]["phase"] = json!("fenced"),
-            "paused_locally" => s["maintenance"] = json!({"state": "requesting"}),
-            "pending_activation" => s["machine"]["activation"] = json!("pending"),
-            "inbound_exception" => p["machines"][0]["inboundAllow"] = json!(["192.0.2.1/32"]),
-            _ => unreachable!(),
-        }
-        lab.set_provider(&p);
-        private_json(&state_path, &s);
-        assert_eq!(
-            health_json(lab.cli(&["health", "--diagnose"])),
-            json!({"v": 1, "status": status}),
-            "{scenario}"
-        );
-    }
-    for path in ["health", "box", "diagnose"] {
-        assert_eq!(lab.count(&format!("https:/api/cloud/{path}")), 0);
-    }
-    let empty = Lab::uninitialized();
-    assert_eq!(
-        health_json(empty.cli(&["health"])),
-        json!({"v": 1, "status": "unavailable"})
-    );
-    assert_eq!(fs::read_dir(&empty.operator).unwrap().count(), 0);
-}
-
-#[test]
-fn health_discards_delayed_reports_if_the_home_is_replaced_or_paused_in_flight() {
-    for (kind, status) in [
-        ("health", "changed"),
-        ("diagnose", "paused"),
-        ("box", "unavailable"),
-    ] {
-        let lab = signed_home();
-        lab.provider_change(|p| p["signedReports"][kind]["wait"] = json!(true));
-        std::thread::scope(|scope| {
-            let check = scope.spawn(|| lab.cli(&["health", "--diagnose"]));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while lab.count(&format!("signed:waiting:{kind}")) == 0 {
-                assert!(std::time::Instant::now() < deadline, "report did not start");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            assert_eq!(
-                health_json(lab.cli(&["health"])),
-                json!({"v": 1, "status": "busy"})
-            );
-            lab.provider_change(|p| {
-                if status == "changed" {
-                    p["boundMachine"] = json!("bx_other");
-                } else if status == "paused" {
-                    p["paused"] = json!(true);
-                } else {
-                    p["machines"][0]["inboundAllow"] = json!(["192.0.2.1/32"]);
-                }
-            });
-            fs::write(lab.root.path().join("release-report"), []).unwrap();
-            assert_eq!(
-                health_json(check.join().unwrap()),
-                json!({"v": 1, "status": status})
-            );
-        });
-        assert_eq!(lab.count("https:/api/cloud/health"), 1);
-        assert_eq!(
-            lab.count("https:/api/cloud/box"),
-            usize::from(kind != "health")
-        );
-        assert_eq!(
-            lab.count("https:/api/cloud/diagnose"),
-            usize::from(kind != "health")
-        );
-    }
-
-    // A Home restart between health and isolation discards the mixed snapshot.
-    let lab = signed_home();
-    lab.provider_change(|p| p["signedReports"]["box"]["wait"] = json!(true));
-    std::thread::scope(|scope| {
-        let check = scope.spawn(|| lab.cli(&["health"]));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while lab.count("signed:waiting:box") == 0 {
-            assert!(std::time::Instant::now() < deadline, "box did not start");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        lab.provider_change(|p| {
-            p["signedReports"]["health"]["body"]["bootedAt"] = json!(1798751209999_u64);
-        });
-        fs::write(lab.root.path().join("release-report"), []).unwrap();
-        assert_eq!(
-            health_json(check.join().unwrap()),
-            json!({"v": 1, "status": "changed"})
-        );
-    });
-}
-
-#[test]
-fn confirm_runtime_records_same_machine_switch_replays_and_rolls_back() {
     let lab = Lab::new();
-    let next = lab.pause_for_runtime_switch();
-    let before = lab.settings();
-    let args = lab.confirm_runtime_args(&lab.runtime, &next);
-    lab.fails(&args, "live binary or manifest digest");
-    lab.stage_runtime(&next);
-
-    // The operator can lose the success reply after the atomic journal update.
-    lab.ok(&args);
-    let recorded = lab.settings();
-    let state_path = lab.operator.join("state.json");
-    let recorded_inode = fs::metadata(&state_path).unwrap().ino();
-    let mut expected = before.clone();
-    expected["machine"]["binaries"]["runtime_sha256"] =
-        json!(format!("{:x}", Sha256::digest(fs::read(&next).unwrap())));
-    expected["machine"]["runtime_switch"] = recorded["machine"]["runtime_switch"].clone();
-    assert_eq!(recorded, expected);
-    assert_eq!(lab.count("runtime:confirm-read"), 2);
-    lab.ok(&args);
-    assert_eq!(lab.count("runtime:confirm-read"), 3);
-    assert_eq!(fs::metadata(&state_path).unwrap().ino(), recorded_inode);
-    assert_eq!(lab.settings(), recorded);
-
-    let pause = lab.provider();
-    lab.provider_change(|p| p["pauseId"] = json!("f".repeat(32)));
-    lab.fails(&args, "recorded pause");
-    lab.set_provider(&pause);
-    assert_eq!(lab.settings(), recorded);
-
-    lab.fails(
-        &lab.install_args("install"),
-        "trusted binaries changed within an installation",
+    lab.flow(r#"p: wrongOrigin=true | err: @inst => unexpected Boat port origin | cnt: https:/=0 | p: wrongOrigin=false cookieMissing=true | err: @inst => did not set a private port cookie | cnt: runtime:start:bx_sample1=0 | p: cookieMissing=false /machines/0/!team | err: @inst => unexpected sandbox or owner | p: /machines/0/team=null | ok: @inst | p: execReceipts={"omb-runtime":{"fields":{"success":false}}} | err: start => Boat exec receipt did not confirm command success !fixture runtime startup diagnostic | st: /machine/phase=installed | cnt: https:/api/health=0 | p: execReceipts={} healthFailures=2"#);
+    let out = lab.ok("start");
+    assert!(out.stdout == b"Private Home readiness verified.\n" && out.stderr.is_empty());
+    lab.flow(
+        "st: /machine/phase=ready | cnt: boat:new=1 runtime:start:bx_sample1=2 https:/api/health=3",
     );
-    lab.ok(&[
-        "install",
-        "--runtime",
-        next.to_str().unwrap(),
-        "--vault",
-        lab.vault(),
-    ]);
-
-    lab.stage_runtime(&lab.runtime);
-    lab.fails(&args, "live binary or manifest digest");
-    assert_eq!(lab.settings(), recorded);
-    let rollback = lab.confirm_runtime_args(&next, &lab.runtime);
-    lab.ok(&rollback);
-    lab.ok(&rollback);
-    lab.ok(&lab.install_args("install"));
-    let mut rolled_back = lab.settings();
-    assert!(
-        rolled_back["machine"]
-            .as_object_mut()
-            .unwrap()
-            .remove("runtime_switch")
-            .is_some()
-    );
-    assert_eq!(rolled_back, before);
-    assert_eq!(lab.count("runtime:start:bx_sample1"), 1);
-    for event in [
-        "boat:resume",
-        "boat:stop",
-        "boat:scp",
-        "worker:activated",
-        "network:open",
-    ] {
-        assert_eq!(lab.count(event), 0);
-    }
-    assert_eq!(lab.count("https:/_omb/pause"), 1);
 }
 
 #[test]
-fn confirmed_runtime_and_custom_app_origin_survive_fenced_recovery() {
-    let lab = Lab::with_app_origin();
-    let next = lab.pause_for_runtime_switch();
-    let initial = lab.bindings();
-    lab.stage_runtime(&next);
-    let confirm = lab.confirm_runtime_args(&lab.runtime, &next);
-    lab.ok(&confirm);
-    lab.ok(&confirm);
-    lab.assert_app_config("bx_sample1", Some(APP_ORIGIN));
-    assert_eq!(lab.bindings(), initial);
-
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    let recover = [
-        "recover",
-        "--runtime",
-        next.to_str().unwrap(),
-        "--vault",
-        lab.vault(),
-    ];
-    lab.ok(&recover);
-    lab.ok(&recover);
-    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
-    assert_eq!(lab.count("boat:new"), 2);
-    assert!(lab.settings()["machine"].get("runtime_switch").is_none());
-    lab.ok(&["start"]);
-    lab.issue();
-    let replacement = lab.bindings();
-    assert_ne!(replacement["BOAT_MACHINE_ID"], initial["BOAT_MACHINE_ID"]);
-    for key in ["PUBLIC_ORIGIN", "BOOKMARK_ORIGIN", "OMB_CLOUD_MACHINE_ID"] {
-        assert_eq!(replacement[key], initial[key]);
-    }
-    lab.provider_change(|p| p["workerMachine"] = replacement["BOAT_MACHINE_ID"].clone());
-    lab.ok(&["activate", "--vault", lab.vault()]);
-}
-
-#[test]
-fn confirm_runtime_rejects_unconfirmed_stale_or_conflicting_evidence() {
+fn boat_limits_refusals_and_create_resume_safety() {
     let lab = Lab::new();
-    let next = lab.pause_for_runtime_switch();
-    let before = lab.settings();
-    let args = lab.confirm_runtime_args(&lab.runtime, &next);
-    let baseline = lab.provider();
-    lab.stage_runtime(&next);
-    let state_path = lab.operator.join("state.json");
-    let state_bytes = fs::read(&state_path).unwrap();
+    lab.flow(r#"p: /limits/ok=false | err: @inst => Boat limits refused | p: /limits/ok=null | err: @inst => Boat limits refused | p: /limits/ok="true" | err: @inst => Boat limits refused | p: /limits/!ok /limits/nextStartDollars=0.03 | err: @inst => cannot confirm | cnt: boat:new=0 | p: /limits/nextStartDollars=0 | ok: @inst | cnt: boat:new=1"#);
 
-    lab.fails(&args[..7], "--confirm-switch");
-    lab.fails(
-        &[&args[..], &["--unexpected"]].concat(),
-        "unexpected argument",
-    );
-    lab.fails(
-        &lab.confirm_runtime_args(&lab.runtime, &lab.runtime),
-        "runtime binaries must differ",
-    );
-    let wrong_previous = lab.programs.join("wrong-previous");
-    fs::write(&wrong_previous, b"#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&wrong_previous, fs::Permissions::from_mode(0o700)).unwrap();
-    lab.fails(
-        &lab.confirm_runtime_args(&wrong_previous, &next),
-        "previous runtime does not match",
-    );
-    let mut wrong_vault = args;
-    wrong_vault[6] = args[4];
-    lab.fails(&wrong_vault, "Vault does not match");
-    assert_eq!(lab.count("runtime:confirm-read"), 0);
-
-    for (field, bad, error) in [
-        ("reportCurrentPauseId", json!(false), "current pause ID"),
-        ("paused", json!(false), "recorded pause"),
-        ("pauseId", json!("f".repeat(32)), "recorded pause"),
-        ("statusBoatMachineId", json!("bx_sample2"), "recorded pause"),
-        ("statusGeneration", json!(2), "backup generation"),
-        (
-            "head",
-            json!({"generation":0, "sha256":"0".repeat(64), "bytes":1}),
-            "invalid backup receipt",
-        ),
-        (
-            "head",
-            json!({"generation":1, "sha256":"1".repeat(64), "bytes":1}),
-            "verified pin",
-        ),
-        ("duplicate", json!(true), "multiple sandboxes"),
-    ] {
-        let mut provider = baseline.clone();
-        provider[field] = bad;
-        lab.set_provider(&provider);
-        lab.fails(&args, error);
-        assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
-    }
-    for (field, bad, error) in [
-        ("state", json!("stopped"), "currently running"),
-        ("id", json!("bx_sample2"), "changed the bound sandbox ID"),
-        ("access", json!("member"), "unexpected sandbox or owner"),
-        ("inboundAllow", json!(["192.0.2.18"]), "inbound isolation"),
-    ] {
-        let mut provider = baseline.clone();
-        provider["machines"][0][field] = bad;
-        lab.set_provider(&provider);
-        lab.fails(&args, error);
-        assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
-    }
-    lab.set_provider(&baseline);
-    for (field, bad, error) in [
-        (
-            "transfer",
-            json!("192.0.2.18"),
-            "pending machine operations",
-        ),
-        ("resume_pending", json!(true), "pending machine operations"),
-        ("activation", json!("pending"), "pending machine operations"),
-        (
-            "renewal",
-            json!({"id":"AAAAAAAAAAA", "key":null, "phase":"pending"}),
-            "pending machine operations",
-        ),
-        ("phase", json!("fencing"), "ready Home"),
-    ] {
-        let mut changed = before.clone();
-        changed["machine"][field] = bad;
-        if field == "renewal" {
-            changed["version"] = json!(2);
-        }
-        private_json(&state_path, &changed);
-        lab.fails(&args, error);
-        assert_eq!(lab.settings(), changed);
-    }
-    private_json(&state_path, &before);
-    let archive = lab.operator.join("archives/1.ombv");
-    fs::write(archive, "changed encrypted artifact").unwrap();
-    lab.fails(&args, "payload does not match");
-    assert_eq!(lab.settings(), before);
-    assert_eq!(lab.count("runtime:confirm-read"), 0);
-}
-
-#[test]
-fn confirm_runtime_retries_after_interrupted_or_delayed_readback() {
     let lab = Lab::new();
-    let next = lab.pause_for_runtime_switch();
-    let before = lab.settings();
-    let good = lab.provider();
-    let args = lab.confirm_runtime_args(&lab.runtime, &next);
-    lab.stage_runtime(&next);
-    let live_vault = lab.live_installation().join("bin/omb-vault");
-    fs::write(&live_vault, "changed remote Vault").unwrap();
-    lab.fails(&args, "live binary or manifest digest");
-    fs::copy(&lab.vault, &live_vault).unwrap();
-
-    let manifest = lab.live_installation().join("binaries.sha256");
-    let expected_manifest = fs::read_to_string(&manifest).unwrap();
-    fs::write(&manifest, format!("{expected_manifest}\n")).unwrap();
-    lab.fails(&args, "live binary or manifest digest");
-    fs::write(&manifest, expected_manifest).unwrap();
-
-    for (receipt, error) in [
-        (json!({"status":1}), "Boat runtime command failed"),
-        (json!({"omit":["signal"]}), "invalid Boat exec receipt"),
-        (
-            json!({"fields":{"stdoutTruncated":true}}),
-            "truncated output",
-        ),
-        (
-            json!({"fields":{"stderrTruncated":true}}),
-            "truncated output",
-        ),
-        (
-            json!({"fields":{"stdout":"fixture diagnostic"}}),
-            "live binary or manifest digest",
-        ),
-        (
-            json!({"fields":{"stderr":"fixture diagnostic"}}),
-            "live binary or manifest digest",
-        ),
-    ] {
-        lab.provider_change(|p| p["execReceipts"] = json!({"sha256sum": receipt}));
-        let output = lab.fails(&args, error);
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture diagnostic"));
-        assert_eq!(lab.settings(), before);
+    lab.flow("p: deleteOnStop=true | err: @inst => did not confirm disk retention | p: deleteOnStop=false");
+    let bad_limits = r#"/limits/nextStartDollars=1|/limits/nextStartDollars=null|/limits/subscriptionRemainingSeconds=2099|/limits/planIncluded/vmHoursRemaining=0.58|/limits/planIncluded/vmHoursRemaining=11|/limits/planIncluded/periodEnd=unknown|/limits/keepGoing={"enabled":true,"mode":"wallet"}|/limits/keepGoing={"enabled":false,"mode":"invoice"}|/limits/keepGoing={"mode":"wallet"}|/limits/starts/minute={"limit":5,"used":3,"remaining":2}|/limits/starts/hour={"limit":50,"used":48,"remaining":2}|/limits/starts/day={"limit":100,"used":98,"remaining":2}|/limits/starts/day/remaining=13|/limits/starts/day=null|/limits/activeSandboxes=5|/limits/machineTypes/0/available=false|/limits/wallet/balanceDollars=-1|/limits/teamId=organization|/limits/teamRole=organization|periodSeconds=2099"#;
+    for p in bad_limits.split('|') {
+        lab.flow_r(&format!("p: {p} | err: @inst => cannot confirm"));
     }
+    lab.flow_r("p: quoteDelaySeconds=11 | err: @inst => quote expired before dispatch\np: failList=true | err: @inst => Boat label lookup failed");
+    lab.flow("cnt: boat:new=0 | p: noCreate=true | err2: @inst => outcome is unresolved | cnt: boat:new=1 boat:files=0");
 
-    lab.set_provider(&good);
-    lab.provider_change(|p| p["replacePauseDuringRuntimeRead"] = json!(true));
-    lab.fails(&args, "recorded pause");
-    assert_eq!(lab.settings(), before);
-    lab.set_provider(&good);
-    lab.ok(&args);
-}
-
-#[test]
-fn app_origin_requires_one_exact_https_dns_origin() {
-    let lab = Lab::uninitialized();
-    for origin in [
-        "",
-        "http://home.example.com",
-        "https://Home.example.com",
-        "https://home.example.com/",
-        "https://home.example.com/app",
-        "https://home.example.com:443",
-        "https://home.example.com?key=value",
-        "https://home.example.com#app",
-        "https://home.example.com.",
-        "https://home.example.com\n",
-        "https://home.example.com,https://other.example.com",
-        "https://user@home.example.com",
-        "https://*.example.com",
-        "https://127.0.0.1",
-        "https://[::1]",
-        "https://home",
-        "https://home.internal",
-        "https://home.invalid",
-        "https://home.test",
-        "https://home.boat.dev",
-        "https://home.workers.dev",
-        "https://home..example.com",
-        "https://-home.example.com",
-        "https://home-.example.com",
-        "https://home_alias.example.com",
-        "https://%68ome.example.com",
-        CONTROL_ORIGIN,
-    ] {
-        lab.init(Some(json!(origin)), Some("invalid appOrigin"));
-    }
-    let label = "a".repeat(63);
-    lab.init(
-        Some(json!(format!("https://{label}a.example.com"))),
-        Some("invalid appOrigin"),
-    );
-    lab.init(
-        Some(json!(format!(
-            "https://{label}.{label}.{label}.{}",
-            "b".repeat(62)
-        ))),
-        Some("invalid appOrigin"),
-    );
-    for value in [Value::Null, json!([APP_ORIGIN])] {
-        lab.init(Some(value), Some("invalid private JSON record"));
-    }
-    assert!(!lab.operator.join("state.json").exists());
-    assert_eq!(lab.count("boat:new"), 0);
-    lab.init(
-        Some(json!(format!(
-            "https://{label}.{label}.{label}.{}",
-            "b".repeat(61)
-        ))),
-        None,
-    );
-}
-
-#[test]
-fn journaled_app_origin_cannot_be_added_removed_or_replaced_by_init() {
-    let legacy = Lab::new();
-    let original = legacy.settings();
-    assert!(original["settings"].get("appOrigin").is_none());
-    legacy.init(None, None);
-    legacy.init(Some(json!(APP_ORIGIN)), Some("already belongs"));
-    assert_eq!(legacy.settings(), original);
-    legacy.start_fixture();
-    legacy.assert_app_config("bx_sample1", None);
-    let bindings = legacy.bindings();
-    assert_eq!(bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
-    assert!(bindings.get("BOOKMARK_ORIGIN").is_none());
-
-    let opted_in = Lab::with_app_origin();
-    let original = opted_in.settings();
-    opted_in.init(Some(json!(APP_ORIGIN)), None);
-    opted_in.init(None, Some("already belongs"));
-    opted_in.init(
-        Some(json!("https://other.example.com")),
-        Some("already belongs"),
-    );
-    assert_eq!(opted_in.settings(), original);
-}
-
-#[test]
-fn renewal_reconciles_an_external_same_machine_rollback() {
     let lab = Lab::new();
-    lab.start_fixture();
-    let pin = lab.snapshot(1, None, "before-maintenance");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["pause"]);
-    let paused = lab.settings();
-    let reconcile = ["pause", "--reconcile"];
-    let prepare = ["renew-key", "prepare"];
-    let mut receipt = json!({
-        "pauseId": paused["maintenance"]["pauseId"],
-        "boatMachineId": paused["machine"]["id"],
-        "generation": pin["generation"],
-        "sha256": pin["sha256"],
-    });
-    lab.fails(&prepare, "complete Home maintenance");
-    lab.fails(&reconcile, "same-machine rollback");
-    lab.provider_change(|p| {
-        p["paused"] = json!(false);
-        p["boundMachine"] = p["workerMachine"].clone();
-    });
-    lab.fails(&reconcile, "same-machine rollback");
-    for (field, invalid) in [
-        ("pauseId", json!("0".repeat(32))),
-        ("boatMachineId", json!("bx_other")),
-        ("generation", json!(2)),
-        ("sha256", json!("invalid")),
-    ] {
-        let valid = std::mem::replace(&mut receipt[field], invalid);
-        lab.provider_change(|p| p["statusReceipt"] = receipt.clone());
-        lab.fails(&reconcile, "same-machine rollback");
-        receipt[field] = valid;
-    }
-    assert_eq!(lab.settings()["maintenance"], paused["maintenance"]);
-    lab.provider_change(|p| {
-        p.as_object_mut().unwrap().remove("statusReceipt");
-        p["acceptedActivation"] = receipt;
-    });
-    lab.snapshot(2, Some(&pin), "after-rollback");
-    let pause_revision = lab.provider()["pauseRevision"].clone();
-    lab.ok(&reconcile);
-    lab.ok(&reconcile);
-    assert_eq!(lab.provider()["pauseRevision"], pause_revision);
-    assert_eq!(lab.count("worker:activated"), 0);
-    lab.prepare_renewal();
+    let ce = json!({"event": "error", "error": "No machine is ready", "code": "no_ready_machine", "status": 503});
+    lab.pset(json!({"noCreate": true, "createError": ce}));
+    lab.flow("err: @inst => Boat refused this start because no machine was ready | p: noCreate=false | ok: @inst | cnt: boat:new=2 | p: @stop0 resumeRefused=true | err: start => Boat refused this resume because no machine was ready | p: resumeRefused=false | ok: start | cnt: boat:resume=2");
 
-    lab.ok(&["pause"]);
-    lab.fails(&reconcile, "same-machine rollback");
-    lab.fails(&prepare, "complete Home maintenance");
-}
-
-#[test]
-fn renewal_commit_republishes_lost_bindings_from_the_confirmed_journal() {
-    let lab = Lab::with_app_origin();
-    lab.start_fixture();
-    let request = lab.prepare_renewal();
-    let (path, key) = lab.issue_candidate(&request);
-    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
-    let bindings_path = lab.operator.join(request["bindingsFile"].as_str().unwrap());
-    let saved = read_json(&bindings_path);
-    assert_eq!(saved["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
-    assert_eq!(saved["BOOKMARK_ORIGIN"], APP_ORIGIN);
-    let candidate = key["apiKey"]["id"].as_str().unwrap();
-    let commit = ["renew-key", "commit", "--deployed-key-id", candidate];
-
-    fs::remove_file(&bindings_path).unwrap();
-    lab.fails(&commit, "open private file");
-    assert_eq!(lab.count("key:revoke"), 0);
-    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
-    let mut stale = saved.clone();
-    stale.as_object_mut().unwrap().remove("BOOKMARK_ORIGIN");
-    private_json(&bindings_path, &stale);
-    lab.fails(&commit, "candidate binding file does not match");
-    assert_eq!(lab.count("key:revoke"), 0);
-    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
-    lab.provider_change(|p| p["denyKeyRevoke"] = json!(true));
-    lab.fails(&commit, "through the Boat owner");
-    assert_eq!(lab.settings()["machine"]["renewal"]["phase"], "committed");
-
-    fs::remove_file(&path).unwrap();
-    fs::remove_file(&bindings_path).unwrap();
-    lab.provider_change(|p| {
-        p["denyKeyRevoke"] = json!(false);
-        p["keys"][0]["revoked"] = json!(true);
-        p["paused"] = json!(true);
-    });
-    lab.fails(&commit, "same active sandbox");
-    assert!(!bindings_path.exists());
-    lab.provider_change(|p| p["paused"] = json!(false));
-    private_json(&bindings_path, &json!({"BOAT_MACHINE_ID": "bx_other"}));
-    lab.fails(&commit, "candidate binding file does not match");
-    fs::remove_file(&bindings_path).unwrap();
-    lab.ok(&commit);
-    lab.ok(&commit);
-    assert_eq!(lab.count("key:revoke"), 1);
-    assert_eq!(lab.count("key:create"), 2);
-    assert_eq!(read_json(&bindings_path), saved);
-    assert_eq!(
-        fs::metadata(&bindings_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        lab.settings()["machine"]["worker_key"]["key"]["id"],
-        candidate
-    );
-}
-
-#[test]
-fn expired_worker_key_renews_on_the_same_home_and_fences_the_promoted_key() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let old = lab.bindings();
-    let old_journal = lab.settings();
-    let vm_calls = [
-        "boat:new",
-        "boat:resume",
-        "boat:stop",
-        "runtime:start:bx_sample1",
-    ];
-    let before_renewal = vm_calls.map(|call| lab.count(call));
-    assert_eq!(old_journal["version"], 1);
-    lab.provider_change(|p| {
-        mark_stopped(&mut p["machines"][0]);
-        p["keys"][0]["metadata"]["expired"] = json!(true);
-    });
-    let request = lab.prepare_renewal();
-    assert_eq!(request, lab.prepare_renewal());
-    assert_eq!(request["sandboxId"], old["BOAT_MACHINE_ID"]);
-    assert_eq!(lab.settings()["version"], 2);
-    let (path, key) = lab.issue_candidate(&request);
-    let stage = ["renew-key", "stage", "--key-file", path.to_str().unwrap()];
-    let bindings_path = lab.operator.join(request["bindingsFile"].as_str().unwrap());
-    let tx_id = key["apiKey"]["id"].as_str().unwrap();
-    let commit = ["renew-key", "commit", "--deployed-key-id", tx_id];
-
-    // Interrupt publication after recording the staged key, then replay unchanged.
-    fs::create_dir(&bindings_path).unwrap();
-    let failure = lab.cli(&stage);
-    assert!(!failure.status.success());
-    assert_eq!(lab.settings()["machine"]["renewal"]["key"]["id"], tx_id);
-    fs::remove_dir(&bindings_path).unwrap();
-    lab.ok(&stage);
-    lab.ok(&stage);
-    assert_eq!(
-        fs::metadata(&bindings_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let new = read_json(&bindings_path);
-    let mut expected = old.clone();
-    expected["BOAT_API_KEY"] = key["secret"].clone();
-    assert_eq!(new, expected);
-    assert_eq!(lab.bindings(), old);
-    lab.fails(
-        &["renew-key", "commit", "--deployed-key-id", "other"],
-        "exact staged key ID",
-    );
-    let mut altered = new.clone();
-    altered["BOAT_MACHINE_ID"] = json!("bx_other");
-    private_json(&bindings_path, &altered);
-    lab.fails(&commit, "candidate binding file does not match");
-    lab.ok(&stage);
-    lab.provider_change(|p| p["statusBoatMachineId"] = json!("bx_other"));
-    lab.fails(&commit, "same active sandbox");
-    lab.provider_change(|p| {
-        p.as_object_mut().unwrap().remove("statusBoatMachineId");
-        p["paused"] = json!(true);
-    });
-    lab.fails(&commit, "same active sandbox");
-    assert_eq!(lab.count("key:revoke"), 0);
-
-    lab.provider_change(|p| {
-        p["paused"] = json!(false);
-        p["denyKeyRevoke"] = json!(true);
-    });
-    lab.fails(&commit, "through the Boat owner");
-    assert_eq!(lab.settings()["machine"]["renewal"]["phase"], "committed");
-    assert_eq!(
-        lab.settings()["machine"]["worker_key"],
-        old_journal["machine"]["worker_key"]
-    );
-    lab.fails(
-        &["renew-key", "abort", "--current-deployment-confirmed"],
-        "deployment was confirmed",
-    );
-    lab.provider_change(|p| {
-        p["denyKeyRevoke"] = json!(false);
-        p["lostKeyRevokeReply"] = json!(true);
-    });
-    lab.ok(&commit);
-    lab.ok(&commit);
-    assert_eq!(lab.count("key:revoke"), 2);
-    let state = lab.settings();
-    assert_eq!(state["machine"]["worker_key"]["key"]["id"], tx_id);
-    assert_eq!(state["home"], old_journal["home"]);
-    assert_eq!(state["machine"]["id"], old_journal["machine"]["id"]);
-    assert_eq!(vm_calls.map(|call| lab.count(call)), before_renewal);
-
-    let next = lab.prepare_renewal();
-    assert_ne!(next["name"], request["name"]);
-    let (path, key) = lab.issue_candidate(&next);
-    let next_id = key["apiKey"]["id"].as_str().unwrap();
-    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
-    lab.ok(&["renew-key", "commit", "--deployed-key-id", next_id]);
-    assert_eq!(lab.provider()["keys"][1]["revoked"], true);
-    assert!(lab.provider()["keys"][2]["revoked"].is_null());
-
-    lab.snapshot(1, None, "after-renewal");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    assert_eq!(lab.provider()["keys"][2]["revoked"], true);
-    let retirement = read_json(&lab.operator.join("key-retirement.json"));
-    assert_eq!(retirement["keyId"], next_id);
-    assert_eq!(retirement["name"], next["name"]);
-    lab.ok(&lab.install_args("recover"));
-}
-
-#[test]
-fn renewal_rejects_mismatched_scope_and_expiry_and_retries_abort() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let request = lab.prepare_renewal();
-    let (path, key) = lab.issue_candidate(&request);
-    let stage = ["renew-key", "stage", "--key-file", path.to_str().unwrap()];
-    let commit = [
-        "renew-key",
-        "commit",
-        "--deployed-key-id",
-        key["apiKey"]["id"].as_str().unwrap(),
-    ];
-
-    let mut altered = key.clone();
-    altered["apiKey"]["scope"]["sandboxes"] = json!(["bx_other"]);
-    private_json(&path, &altered);
-    lab.fails(&stage, "requested single-machine scope");
-    private_json(&path, &key);
-    lab.provider_change(|p| {
-        p["keys"][1]["metadata"]["scope"]["actions"][0] = json!("account.admin")
-    });
-    lab.fails(&stage, "requested single-machine scope");
-    for (expires, error) in [
-        (Value::Null, "finite expiry"),
-        (json!("2099-12-31T23:59:59Z"), "at most 30 days"),
-        (json!("2020-01-01T00:00:00Z"), "at most 30 days"),
-    ] {
-        lab.provider_change(|p| {
-            p["keys"][1]["metadata"] = key["apiKey"].clone();
-            p["keys"][1]["metadata"]["expiresAt"] = expires.clone();
-            p["keys"][1]["metadata"]["scope"]["expiresAt"] = expires;
-        });
-        lab.fails(&stage, error);
-    }
-    lab.provider_change(|p| p["keys"][1]["metadata"] = key["apiKey"].clone());
-    lab.ok(&stage);
-    lab.provider_change(|p| p["keys"][1]["metadata"]["expired"] = json!(true));
-    lab.fails(&commit, "does not match the live Boat key record");
-    lab.fails(&["renew-key", "abort"], "restore the previous bindings");
-    assert_eq!(lab.count("key:revoke"), 0);
-
-    lab.provider_change(|p| p["denyKeyRevoke"] = json!(true));
-    lab.fails(
-        &["renew-key", "abort", "--current-deployment-confirmed"],
-        "through the Boat owner",
-    );
-    lab.fails(&commit, "finish aborting");
-    lab.provider_change(|p| p["denyKeyRevoke"] = json!(false));
-    lab.ok(&["renew-key", "abort"]);
-    lab.ok(&["renew-key", "abort"]);
-    assert_eq!(lab.provider()["keys"][1]["revoked"], true);
-    assert!(lab.provider()["keys"][0]["revoked"].is_null());
-    assert_ne!(request["name"], lab.prepare_renewal()["name"]);
-}
-
-#[test]
-fn renewal_requires_the_exact_personal_key_in_the_catalog_free_inventory() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let initial = lab.settings();
-    let record = lab.provider()["keys"][0]["metadata"].clone();
-    let prepare = ["renew-key", "prepare"];
-    let request = lab.operator.join("renewal-request.json");
-    let visibility = "personal owner key visibility";
-
-    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
-    lab.fails(&prepare, visibility);
-    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(false));
-
-    let mut unrelated = record.clone();
-    unrelated["id"] = json!("00000000-0000-4000-8000-000000000099");
-    unrelated["name"] = json!("unrelated");
-    unrelated["scope"]["sandboxes"] = json!(["bx_other"]);
-    lab.provider_change(|p| p["keys"] = json!([{"metadata": unrelated}]));
-    lab.fails(&prepare, visibility);
-    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}, {"metadata": record}]));
-    lab.fails(&prepare, "multiple keys match");
-    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}]));
-
-    for (scenario, error) in [
-        ("empty-with-catalog", visibility),
-        ("team", "contradicts the personal owner context"),
-        ("incomplete-page", "incomplete page"),
-    ] {
-        lab.provider_change(|p| p["keyInventoryScenario"] = json!(scenario));
-        lab.fails(&prepare, error);
-    }
-    lab.provider_change(|p| {
-        p.as_object_mut().unwrap().remove("keyInventoryScenario");
-    });
-
-    for (field, invalid, error) in [
-        ("id", unrelated["id"].clone(), "different Worker key ID"),
-        (
-            "name",
-            unrelated["name"].clone(),
-            "requested single-machine scope",
-        ),
-        (
-            "scope",
-            unrelated["scope"].clone(),
-            "requested single-machine scope",
-        ),
-        (
-            "sandboxId",
-            json!("bx_other"),
-            "requested single-machine scope",
-        ),
-        (
-            "teamId",
-            json!("team_fixture"),
-            "contradicts the personal owner context",
-        ),
-        (
-            "keyLastFour",
-            json!("aabb"),
-            "does not match the live Boat key record",
-        ),
-    ] {
-        let mut bad = record.clone();
-        bad[field] = invalid;
-        lab.provider_change(|p| p["keys"][0]["metadata"] = bad);
-        lab.fails(&prepare, error);
-    }
-
-    assert_eq!(lab.settings(), initial);
-    assert!(!request.exists());
-    assert_eq!(lab.count("key:revoke"), 0);
-    lab.provider_change(|p| p["keys"] = json!([{"metadata": record}, {"metadata": unrelated}]));
-    lab.prepare_renewal();
-    assert!(request.exists());
-}
-
-#[test]
-fn owner_key_inventory_fixture_emits_only_public_metadata() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let public = lab.provider()["keys"][0]["metadata"].clone();
-    let marker = "synthetic private fixture field";
-    let mut extra = public.clone();
-    extra["secret"] = json!(marker);
-    extra["scope"]["secret"] = json!(marker);
-    extra["resources"]["secret"] = json!(marker);
-    let expected = json!({"apiKeys": [public]});
-    let list = ["api-key", "list", "--json"];
-
-    lab.provider_change(|p| p["keys"][0]["metadata"] = extra);
-    let output = lab.owner_boat(&list);
-    assert!(output.status.success());
-    assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap() == expected);
-
-    lab.provider_change(|p| p["keyInventoryScenario"] = json!({"apiKeys": [public]}));
-    let output = lab.owner_boat(&list);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-
-    let id = public["id"].as_str().unwrap();
-    let output = lab.owner_boat(&["api-key", "revoke", id, "--json"]);
-    assert!(output.status.success());
-    assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap() == json!({"ok": true}));
-}
-
-#[test]
-fn staged_abort_requires_owner_visibility_and_rejection_of_the_candidate_secret() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let request = lab.prepare_renewal();
-    let (path, key) = lab.issue_candidate(&request);
-    lab.ok(&["renew-key", "stage", "--key-file", path.to_str().unwrap()]);
-
-    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
-    lab.fails(
-        &["renew-key", "abort", "--current-deployment-confirmed"],
-        "personal owner key visibility",
-    );
-    assert_eq!(lab.count("key:revoke"), 0);
-    assert_eq!(
-        lab.settings()["machine"]["renewal"]["key"]["id"],
-        key["apiKey"]["id"]
-    );
-
-    let abort = ["renew-key", "abort"];
-    lab.provider_change(|p| {
-        p["restrictedKeyInventory"] = json!(false);
-        p["keys"][1]["hiddenFromInventory"] = json!(true);
-    });
-    lab.fails(&abort, "did not reject authentication");
-    assert_eq!(lab.count("key:revoke"), 0);
-    assert_eq!(lab.settings()["machine"]["renewal"]["phase"], "aborting");
-
-    lab.provider_change(|p| {
-        p["keys"][1]["hiddenFromInventory"] = json!(false);
-        p["keys"][0]["revoked"] = json!(true);
-        p["lostKeyRevokeReply"] = json!(true);
-    });
-    lab.ok(&abort);
-    lab.ok(&abort);
-    assert_eq!(lab.count("key:revoke"), 1);
-    assert_eq!(lab.provider()["keys"][1]["revoked"], true);
-    assert!(lab.settings()["machine"]["renewal"].is_null());
-}
-
-#[test]
-fn fencing_reconciles_an_unimported_candidate_after_the_owner_loses_the_create_reply() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let request = lab.prepare_renewal();
-    lab.provider_change(|p| p["lostKeyCreateReply"] = json!(true));
-    let output = lab.owner_create_key(&request);
-    assert!(!output.status.success() && output.stdout.is_empty());
-    assert_eq!(lab.prepare_renewal(), request);
-    assert_eq!(lab.provider()["keys"].as_array().unwrap().len(), 2);
-
-    let path = lab.operator.join("state.json");
-    let original = lab.settings();
-    let mut altered = original.clone();
-    altered["machine"]["renewal"]["id"] = json!("../invalid");
-    private_json(&path, &altered);
-    lab.fails(&["status"], "invalid private JSON record");
-    private_json(&path, &original);
-
-    lab.snapshot(1, None, "before-fence");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    let fence = ["fence", "--vault", lab.vault()];
-    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
-    lab.fails(&fence, "personal owner key visibility");
-    assert_eq!(lab.count("key:revoke"), 0);
-    lab.provider_change(|p| {
-        p["restrictedKeyInventory"] = json!(false);
-        p["denyKeyRevoke"] = json!(true);
-    });
-    lab.fails(&fence, "through the Boat owner");
-    assert_eq!(
-        read_json(&lab.operator.join("key-retirement.json"))["name"],
-        request["name"]
-    );
-    assert_eq!(lab.count("boat:stop"), 0);
-    let candidate = lab.provider()["keys"][1]["metadata"].clone();
-    lab.provider_change(|p| {
-        p["keys"][1]["metadata"]["id"] = json!("00000000-0000-4000-8000-000000000099");
-        p["denyKeyRevoke"] = json!(false);
-    });
-    lab.fails(&fence, "different Worker key ID");
-    assert_eq!(lab.count("key:revoke"), 1);
-    lab.provider_change(|p| {
-        p["keys"][1]["metadata"] = candidate;
-        p["lostKeyRevokeReply"] = json!(true);
-    });
-    lab.fails(&fence, "candidate retirement was not confirmed");
-    assert_eq!(lab.count("boat:stop"), 0);
-    assert!(lab.provider()["keys"][0]["revoked"].is_null());
-    assert_eq!(lab.provider()["keys"][1]["revoked"], true);
-    lab.provider_change(|p| p["lostKeyRevokeReply"] = json!(false));
-    lab.ok(&fence);
-    assert_eq!(lab.provider()["keys"][0]["revoked"], true);
-    assert_eq!(lab.provider()["keys"][1]["revoked"], true);
-    lab.provider_change(|p| p["keys"][1]["revoked"] = json!(false));
-    lab.fails(&lab.install_args("recover"), "old Worker key reappeared");
-    lab.provider_change(|p| p["keys"][1]["revoked"] = json!(true));
-    lab.ok(&lab.install_args("recover"));
-}
-
-#[test]
-fn omitted_unstaged_candidate_requires_an_exact_acknowledgment_after_denial() {
-    for action in ["fence", "abort"] {
+    let bad_ref = r#"{"ok":false,"error":"no_ready_machine","status":500};{"event":"error","code":"no_ready_machine"};{"event":"error","ok":true,"code":"no_ready_machine","status":503};{"ok":false,"error":"no_ready_machine","event":"ready","sandboxId":"bx_sample1"};{"ok":false,"error":"network happened after no_ready_machine text"}"#;
+    for row in bad_ref.split(';') {
         let lab = Lab::new();
-        lab.start_fixture();
-        let request = lab.prepare_renewal();
-        lab.provider_change(|p| p["lostKeyCreateReply"] = json!(true));
-        assert!(!lab.owner_create_key(&request).status.success());
-        let key_id = lab.provider()["keys"][1]["metadata"]["id"].clone();
-        lab.snapshot(1, None, "before-retirement");
-        lab.ok(&["export", "--vault", lab.vault()]);
-        let fence = ["fence", "--vault", lab.vault()];
-        let args = if action == "fence" {
-            fence.as_slice()
-        } else {
-            ["renew-key", "abort"].as_slice()
-        };
-        let recover = lab.install_args("recover");
-
-        if action == "abort" {
-            // A pre-upgrade abort can have an exact retirement record without
-            // a key secret or an ID stored in the renewal journal itself.
-            let mut state = lab.settings();
-            state["machine"]["renewal"]["phase"] = json!("aborting");
-            private_json(&lab.operator.join("state.json"), &state);
-            private_json(
-                &lab.operator.join("key-retirement.json"),
-                &json!({"keyId": key_id, "name": request["name"], "sandboxId": request["sandboxId"]}),
-            );
-            lab.provider_change(|p| p["keys"][1]["hiddenFromInventory"] = json!(true));
-        }
-        lab.provider_change(|p| p["denyRevokeAndHideId"] = key_id.clone());
-        for _ in 0..2 {
-            lab.fails(args, "candidate retirement was not confirmed");
-            assert_eq!(lab.settings()["machine"]["renewal"]["retiring_id"], key_id);
-            assert!(lab.settings()["machine"]["renewal"]["revoked_id"].is_null());
-        }
-        lab.fails(
-            &[
-                "renew-key",
-                "abort",
-                "--confirm-create-never-attempted",
-                request["name"].as_str().unwrap(),
-            ],
-            "candidate creation was recorded",
-        );
-        assert_eq!(lab.settings()["machine"]["renewal"]["retiring_id"], key_id);
-        lab.provider_change(|p| {
-            p.as_object_mut().unwrap().remove("denyRevokeAndHideId");
-            p["ambiguousRevokeId"] = key_id.clone();
-        });
-        lab.fails(args, "invalid Boat key revocation reply");
-        assert!(lab.provider()["keys"][1]["revoked"].is_null());
-        assert!(lab.provider()["keys"][0]["revoked"].is_null());
-        assert_eq!(lab.count("boat:stop"), 0);
-        lab.fails(&recover, "fence the old writer");
-        assert_eq!(lab.count("boat:new"), 1);
-
-        lab.provider_change(|p| {
-            p.as_object_mut().unwrap().remove("ambiguousRevokeId");
-            p["failKeyInventoryAfterRevokeId"] = key_id.clone();
-        });
-        lab.fails(args, "list scoped keys failed");
-        assert_eq!(lab.settings()["machine"]["renewal"]["revoked_id"], key_id);
-        assert_eq!(lab.count("key:revoke"), 4);
-        lab.provider_change(|p| p["failKeyInventory"] = json!(false));
-        lab.ok(args);
-        lab.ok(args);
-        assert!(lab.settings()["machine"]["renewal"].is_null());
-        assert_eq!(lab.provider()["keys"][1]["revoked"], true);
-        if action == "fence" {
-            assert_eq!(lab.count("key:revoke"), 5);
-            assert_eq!(lab.count("boat:stop"), 1);
-            lab.ok(&recover);
-            lab.ok(&recover);
-            assert_eq!(lab.count("boat:new"), 2);
-        } else {
-            assert_eq!(lab.count("key:revoke"), 4);
-            assert_eq!(lab.count("boat:stop"), 0);
-        }
+        lab.pset(json!({"noCreate": true, "createError": pval(row)}));
+        lab.flow("err: @inst => outcome is unresolved | p: noCreate=false | err: @inst => no second create was issued | cnt: boat:new=1");
     }
-}
 
-#[test]
-fn omitted_candidate_without_a_known_id_blocks_abort_and_fence() {
-    for action in ["abort", "fence"] {
-        let lab = Lab::new();
-        lab.start_fixture();
-        let request = lab.prepare_renewal();
-        let name = request["name"].as_str().unwrap();
-        lab.provider_change(|p| p["lostKeyCreateReply"] = json!(true));
-        assert!(!lab.owner_create_key(&request).status.success());
-        lab.provider_change(|p| p["keys"][1]["hiddenFromInventory"] = json!(true));
-        lab.snapshot(1, None, "before-retirement");
-        lab.ok(&["export", "--vault", lab.vault()]);
-        let fence = ["fence", "--vault", lab.vault()];
-        let abort = ["renew-key", "abort"];
-        let args = if action == "fence" {
-            fence.as_slice()
-        } else {
-            abort.as_slice()
-        };
-        let recover = lab.install_args("recover");
-
-        for _ in 0..2 {
-            lab.fails(args, "candidate creation is unresolved");
-            let state = lab.settings();
-            assert!(state["machine"]["renewal"]["id"].is_string());
-            assert!(state["machine"]["renewal"]["retiring_id"].is_null());
-            assert_eq!(state["machine"]["renewal"]["phase"], "pending");
-        }
-        lab.fails(&recover, "fence the old writer");
-        assert_eq!(lab.count("key:revoke"), 0);
-        assert_eq!(lab.count("boat:stop"), 0);
-        assert_eq!(lab.count("boat:new"), 1);
-        assert!(lab.provider()["keys"][1]["revoked"].is_null());
-
-        lab.provider_change(|p| p["keys"][1]["hiddenFromInventory"] = json!(false));
-        lab.fails(
-            &[
-                "renew-key",
-                "abort",
-                "--confirm-create-never-attempted",
-                name,
-            ],
-            "candidate creation was recorded",
-        );
-        lab.ok(args);
-        assert!(lab.settings()["machine"]["renewal"].is_null());
-        assert_eq!(lab.provider()["keys"][1]["revoked"], true);
-    }
-}
-
-#[test]
-fn never_attempted_creation_requires_exact_owner_confirmation() {
-    for fencing in [false, true] {
-        let lab = Lab::new();
-        lab.start_fixture();
-        let request = lab.prepare_renewal();
-        let name = request["name"].as_str().unwrap();
-        lab.snapshot(1, None, "before-retirement");
-        lab.ok(&["export", "--vault", lab.vault()]);
-        let fence = ["fence", "--vault", lab.vault()];
-        if fencing {
-            lab.fails(&fence, "candidate creation is unresolved");
-        } else {
-            lab.fails(&["renew-key", "abort"], "candidate creation is unresolved");
-        }
-        let confirm = [
-            "renew-key",
-            "abort",
-            "--confirm-create-never-attempted",
-            name,
-        ];
-        lab.fails(
-            &[
-                "renew-key",
-                "abort",
-                "--confirm-create-never-attempted",
-                "other",
-            ],
-            "confirm the exact journaled candidate name",
-        );
-        lab.provider_change(|p| p["restrictedKeyInventory"] = json!(true));
-        lab.fails(&confirm, "personal owner key visibility");
-        assert!(lab.settings()["machine"]["renewal"]["id"].is_string());
-        lab.provider_change(|p| p["restrictedKeyInventory"] = json!(false));
-        lab.ok(&confirm);
-        assert!(lab.settings()["machine"]["renewal"].is_null());
-        lab.fails(&confirm, "no Worker key renewal is pending");
-        assert_eq!(lab.count("key:create"), 1);
-        assert_eq!(lab.count("key:revoke"), 0);
-        assert_eq!(lab.count("boat:stop"), 0);
-        if fencing {
-            lab.ok(&fence);
-            assert_eq!(lab.count("boat:stop"), 1);
-        }
-    }
-}
-
-#[test]
-fn legacy_interrupted_fence_requires_exact_owner_readback_and_a_completed_stop() {
     let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "retained");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["pause"]);
-    let mut legacy = lab.settings();
-    let key = lab.provider()["keys"][0]["metadata"].clone();
-    let retirement = lab.operator.join("key-retirement.json");
-    let saved = json!({
-        "keyId": key["id"], "name": key["name"], "sandboxId": legacy["machine"]["id"],
-    });
-    private_json(&retirement, &saved);
-    let fence = ["fence", "--vault", lab.vault()];
-    let recover = lab.install_args("recover");
-    lab.provider_change(|p| {
-        mark_stopped(&mut p["machines"][0]);
-        p["keys"][0]["revoked"] = json!(true);
-    });
-    lab.fails(&fence, "personal owner key visibility");
-    assert_eq!(lab.settings()["machine"]["phase"], "ready");
-
-    legacy["machine"]["phase"] = json!("fencing");
-    private_json(&lab.operator.join("state.json"), &legacy);
-    lab.provider_change(|p| p["machines"][0]["stop"]["status"] = json!("pending"));
-    lab.fails(&fence, "personal owner key visibility");
-    assert_eq!(lab.count("key:usage"), 0);
-    lab.provider_change(|p| {
-        mark_stopped(&mut p["machines"][0]);
-        p["restrictedKeyInventory"] = json!(true);
-    });
-    lab.fails(&fence, "read exact key usage failed");
-    lab.provider_change(|p| p["restrictedKeyInventory"] = json!(false));
-
-    let mut wrong = saved.clone();
-    wrong["sandboxId"] = json!("bx_other");
-    private_json(&retirement, &wrong);
-    lab.fails(&fence, "does not match the journaled key and sandbox");
-    private_json(&retirement, &saved);
-    lab.provider_change(|p| p["keys"][0]["metadata"]["scope"]["sandboxes"] = json!(["bx_other"]));
-    lab.fails(&fence, "requested single-machine scope");
-    lab.provider_change(|p| {
-        p["keys"][0]["metadata"] = key.clone();
-        p["keys"][0]["hiddenFromInventory"] = json!(true);
-        p["keys"][0]["revoked"] = json!(false);
-    });
-    lab.fails(&fence, "did not reject authentication");
-    lab.provider_change(|p| p["keys"][0]["metadata"]["expired"] = json!(true));
-    lab.fails(&fence, "did not reject authentication");
-    lab.fails(&recover, "fence the old writer");
-    assert_eq!(lab.count("boat:new"), 1);
-    lab.provider_change(|p| {
-        p["keys"][0]["revoked"] = json!(true);
-        p["failKeyInventoryAfterUsage"] = json!(true);
-    });
-    lab.fails(&fence, "list scoped keys failed");
-    assert!(lab.settings()["machine"]["fence_keys"].is_null());
-    lab.provider_change(|p| {
-        p["failKeyInventoryAfterUsage"] = json!(false);
-        p["failKeyInventory"] = json!(false);
-        p["machines"][0]["state"] = json!("running");
-    });
-    lab.fails(&fence, "personal owner key visibility");
-    assert_eq!(lab.count("boat:stop"), 0);
-    lab.provider_change(|p| mark_stopped(&mut p["machines"][0]));
-
-    lab.ok(&fence);
-    lab.ok(&fence);
-    assert_eq!(lab.settings()["machine"]["phase"], "fenced");
-    assert_eq!(lab.count("key:revoke"), 0);
-    assert_eq!(lab.count("boat:stop"), 0);
-    lab.ok(&recover);
-    lab.ok(&recover);
-    assert_eq!(lab.count("boat:new"), 2);
-}
-
-#[test]
-fn legacy_key_retirement_allows_one_retained_stop_after_an_unaccepted_stop() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "retained");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["pause"]);
-    let mut legacy = lab.settings();
-    legacy["machine"]["phase"] = json!("fencing");
-    let key = lab.provider()["keys"][0]["metadata"].clone();
-    private_json(&lab.operator.join("state.json"), &legacy);
-    private_json(
-        &lab.operator.join("key-retirement.json"),
-        &json!({"keyId": key["id"], "name": key["name"], "sandboxId": legacy["machine"]["id"]}),
-    );
-    let fence = ["fence", "--vault", lab.vault()];
-    let recover = lab.install_args("recover");
-    lab.provider_change(|p| {
-        p["keys"][0]["hiddenFromInventory"] = json!(true);
-        p["machines"][0]["stop"] = json!({"status": "pending"});
-    });
-    lab.fails(&fence, "personal owner key visibility");
-    lab.provider_change(|p| p["machines"][0]["stop"] = Value::Null);
-    lab.fails(&fence, "did not reject authentication");
-    lab.provider_change(|p| {
-        p["keys"][0]["revoked"] = json!(true);
-        p["deleteOnStop"] = json!(true);
-    });
-    lab.fails(&fence, "retention");
-    assert_eq!(lab.count("boat:stop"), 0);
-    assert_eq!(lab.count("key:revoke"), 0);
-
-    lab.provider_change(|p| {
-        p["deleteOnStop"] = json!(false);
-        p["pendingStop"] = json!(true);
-        p["hideStopReadback"] = json!(true);
-        p["lostStopReply"] = json!(true);
-    });
-    for _ in 0..2 {
-        lab.fails(&fence, "completed Boat snapshot is unconfirmed");
-        lab.fails(&recover, "fence the old writer");
-    }
-    assert_eq!(lab.count("boat:stop"), 1);
-    assert_eq!(lab.count("key:revoke"), 0);
-    assert_eq!(lab.count("boat:new"), 1);
-    lab.provider_change(|p| {
-        p["hideStopReadback"] = json!(false);
-        p["machines"][0]["stop"]["status"] = json!("completed");
-        p["machines"][0]["snapshotAvailable"] = json!(true);
-    });
-    lab.ok(&fence);
-    lab.ok(&fence);
-    lab.ok(&recover);
-    lab.ok(&recover);
-    assert_eq!(lab.count("boat:stop"), 1);
-    assert_eq!(lab.count("key:revoke"), 0);
-    assert_eq!(lab.count("boat:new"), 2);
-}
-
-#[test]
-fn fence_stop_retry_requires_a_new_terminal_receipt_after_an_ambiguous_dispatch() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "retained");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    let fence = ["fence", "--vault", lab.vault()];
-    lab.provider_change(|p| {
-        p["machines"][0]["stop"] = json!({"status": "failed", "id": "stop_aaaaaaaaaaaaaaaa"});
-        p["denyStop"] = json!(true);
-    });
-    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
-    lab.provider_change(|p| p["denyStop"] = json!(false));
-    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
-    lab.provider_change(|p| {
-        p["machines"][0]["stop"] = json!({"status": "pending", "id": "stop_bbbbbbbbbbbbbbbb"});
-    });
-    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
-    assert_eq!(lab.count("boat:stop"), 1);
-    assert_eq!(lab.count("key:revoke"), 1);
-
-    lab.provider_change(|p| p["machines"][0]["stop"]["status"] = json!("failed"));
-    lab.ok(&fence);
-    lab.ok(&fence);
-    assert_eq!(lab.count("key:revoke"), 1);
-    assert_eq!(lab.count("boat:stop"), 2);
-}
-
-#[test]
-fn fencing_with_an_empty_readback_requires_independent_retirement_evidence() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "before-fence");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    let fence = ["fence", "--vault", lab.vault()];
-    lab.provider_change(|p| {
-        p["keys"][0]["metadata"]["expired"] = json!(true);
-        p["denyKeyRevoke"] = json!(true);
-        p["hideInventoryAfterDeniedRevoke"] = json!(true);
-    });
-    lab.fails(&fence, "did not reject authentication");
-    lab.fails(&fence, "did not reject authentication");
-    assert_eq!(lab.count("key:revoke"), 1);
-    assert_eq!(lab.count("boat:stop"), 0);
-    assert_eq!(lab.settings()["machine"]["phase"], "fencing");
-
-    lab.provider_change(|p| {
-        p["keys"][0]["metadata"]["expired"] = json!(false);
-        p["restrictedKeyInventory"] = json!(false);
-        p["denyKeyRevoke"] = json!(false);
-        p["lostKeyRevokeReply"] = json!(true);
-        p["pendingStop"] = json!(true);
-    });
-    lab.fails(&fence, "stop or completed Boat snapshot is unconfirmed");
-    assert_eq!(lab.count("key:revoke"), 2);
-    assert_eq!(lab.count("boat:stop"), 1);
-    lab.provider_change(|p| {
-        mark_stopped(&mut p["machines"][0]);
-        p["restrictedKeyInventory"] = json!(true);
-        p["keys"][0]["revoked"] = json!(false);
-    });
-    lab.fails(&fence, "did not reject authentication");
-    lab.provider_change(|p| p["keys"][0]["revoked"] = json!(true));
-    lab.ok(&fence);
-    lab.ok(&fence);
-    assert_eq!(lab.count("key:revoke"), 2);
-    assert_eq!(lab.count("boat:stop"), 1);
-}
-
-#[test]
-fn cli_limits_needs_no_api_envelope_but_rejects_explicit_failures() {
-    let lab = Lab::new();
-    let install = lab.install_args("install");
-    for bad in [json!(false), Value::Null, json!("true")] {
-        lab.provider_change(|p| p["limits"]["ok"] = bad);
-        lab.fails(&install, "Boat limits refused");
-    }
-    lab.provider_change(|p| {
-        p["limits"].as_object_mut().unwrap().remove("ok");
-        p["limits"]["nextStartDollars"] = json!(0.03);
-    });
-    lab.fails(&install, "cannot confirm");
-    assert_eq!(lab.count("boat:new"), 0);
-    lab.provider_change(|p| p["limits"]["nextStartDollars"] = json!(0));
-    lab.ok(&install);
-    assert_eq!(lab.count("boat:new"), 1);
-}
-
-#[test]
-fn refused_limits_and_ambiguous_lookup_never_issue_create() {
-    let lab = Lab::new();
-    let install = lab.install_args("install");
-    lab.provider_change(|p| p["deleteOnStop"] = json!(true));
-    lab.fails(&install, "did not confirm disk retention");
-    lab.provider_change(|p| p["deleteOnStop"] = json!(false));
-    for (path, bad) in [
-        ("/nextStartDollars", json!(1)),
-        ("/nextStartDollars", Value::Null),
-        ("/subscriptionRemainingSeconds", json!(2099)),
-        ("/planIncluded/vmHoursRemaining", json!(0.58)),
-        ("/planIncluded/vmHoursRemaining", json!(11)),
-        ("/planIncluded/periodEnd", json!("unknown")),
-        ("/keepGoing", json!({"enabled": true, "mode": "wallet"})),
-        ("/keepGoing", json!({"enabled": false, "mode": "invoice"})),
-        ("/keepGoing", json!({"mode": "wallet"})),
-        (
-            "/starts/minute",
-            json!({"limit": 5, "used": 3, "remaining": 2}),
-        ),
-        (
-            "/starts/hour",
-            json!({"limit": 50, "used": 48, "remaining": 2}),
-        ),
-        (
-            "/starts/day",
-            json!({"limit": 100, "used": 98, "remaining": 2}),
-        ),
-        ("/starts/day/remaining", json!(13)),
-        ("/starts/day", Value::Null),
-        ("/activeSandboxes", json!(5)),
-        ("/machineTypes/0/available", json!(false)),
-        ("/wallet/balanceDollars", json!(-1)),
-    ] {
-        let prior = lab.provider();
-        lab.provider_change(|p| *p["limits"].pointer_mut(path).unwrap() = bad);
-        lab.fails(&install, "cannot confirm");
-        lab.set_provider(&prior);
-    }
-    for field in ["teamId", "teamRole"] {
-        let prior = lab.provider();
-        lab.provider_change(|p| p["limits"][field] = json!("organization"));
-        lab.fails(&install, "cannot confirm");
-        lab.set_provider(&prior);
-    }
-    lab.provider_change(|p| p["periodSeconds"] = json!(2099));
-    lab.fails(&install, "cannot confirm");
-    lab.provider_change(|p| {
-        p.as_object_mut().unwrap().remove("periodSeconds");
-    });
-    lab.provider_change(|p| p["quoteDelaySeconds"] = json!(11));
-    lab.fails(&install, "quote expired before dispatch");
-    lab.provider_change(|p| {
-        p.as_object_mut().unwrap().remove("quoteDelaySeconds");
-    });
-    lab.provider_change(|p| p["failList"] = json!(true));
-    lab.fails(&install, "Boat label lookup failed");
-    assert_eq!(lab.count("boat:new"), 0);
-
-    lab.provider_change(|p| {
-        p["failList"] = json!(false);
-        p["noCreate"] = json!(true);
-    });
-    lab.fails(&install, "outcome is unresolved");
-    lab.fails(&install, "outcome is unresolved");
-    assert_eq!(lab.count("boat:new"), 1);
-    assert_eq!(lab.count("boat:files"), 0);
-}
-
-#[test]
-fn authoritative_fail_fast_refusals_permit_only_an_explicit_fresh_retry() {
-    let lab = Lab::new();
-    let install = lab.install_args("install");
-    lab.provider_change(|p| {
-        p["noCreate"] = json!(true);
-        p["createError"] = json!({
-            "event": "error", "error": "No machine is ready", "code": "no_ready_machine", "status": 503
-        });
-    });
-    lab.fails(
-        &install,
-        "Boat refused this start because no machine was ready",
-    );
-    assert_eq!(lab.count("boat:new"), 1);
-    lab.provider_change(|p| p["noCreate"] = json!(false));
-    lab.ok(&install);
-    assert_eq!(lab.count("boat:new"), 2);
-
-    lab.provider_change(|p| {
-        mark_stopped(&mut p["machines"][0]);
-        p["resumeRefused"] = json!(true);
-    });
-    lab.fails(
-        &["start"],
-        "Boat refused this resume because no machine was ready",
-    );
-    assert_eq!(lab.count("boat:resume"), 1);
-    lab.provider_change(|p| p["resumeRefused"] = json!(false));
-    lab.ok(&["start"]);
-    assert_eq!(lab.count("boat:resume"), 2);
-}
-
-#[test]
-fn malformed_or_conflicting_refusals_do_not_clear_create_intent() {
-    for reply in [
-        json!({"ok":false,"error":"no_ready_machine","status":500}),
-        json!({"event":"error","code":"no_ready_machine"}),
-        json!({"event":"error","ok":true,"code":"no_ready_machine","status":503}),
-        json!({"ok":false,"error":"no_ready_machine","event":"ready","sandboxId":"bx_sample1"}),
-        json!({"ok":false,"error":"network happened after no_ready_machine text"}),
-    ] {
-        let lab = Lab::new();
-        let install = lab.install_args("install");
-        lab.provider_change(|p| {
-            p["noCreate"] = json!(true);
-            p["createError"] = reply;
-        });
-        lab.fails(&install, "outcome is unresolved");
-        lab.provider_change(|p| p["noCreate"] = json!(false));
-        lab.fails(&install, "no second create was issued");
-        assert_eq!(lab.count("boat:new"), 1);
-    }
-}
-
-#[test]
-fn lost_create_receipt_reuses_only_exact_labels_and_respects_holds() {
-    let lab = Lab::new();
-    lab.provider_change(|p| {
-        p["lostCreateReply"] = json!(true);
-        p["duplicate"] = json!(true);
-    });
-    let install = lab.install_args("install");
-    lab.fails(&install, "multiple sandboxes");
-    assert_eq!(lab.count("boat:files"), 0);
-    lab.provider_change(|p| p["duplicate"] = json!(false));
-    lab.ok(&install);
-    lab.ok(&install);
-    assert_eq!(lab.count("boat:new"), 1);
-    assert_eq!(lab.count("runtime:start:bx_sample1"), 0);
-
-    let keep = lab.root.path().join(".local/state/boat-clean");
+    lab.flow("p: lostCreateReply=true duplicate=true | err: @inst => multiple sandboxes | cnt: boat:files=0 | p: duplicate=false | ok2: @inst | cnt: boat:new=1 runtime:start:bx_sample1=0");
+    let keep = lab.rp(".local/state/boat-clean");
     fs::create_dir_all(&keep).unwrap();
     fs::write(keep.join("keep"), "bx_sample1\n").unwrap();
-    lab.fails(&["start"], "sandbox is held");
-    assert_eq!(lab.count("runtime:start:bx_sample1"), 0);
-
+    lab.flow("err: start => sandbox is held | cnt: runtime:start:bx_sample1=0");
     fs::write(keep.join("keep"), "").unwrap();
-    lab.provider_change(|p| {
-        mark_stopped(&mut p["machines"][0]);
-        p["resumeUnresolved"] = json!(true);
-    });
-    lab.provider_change(|p| p["limits"]["nextStartDollars"] = json!(0.03));
-    lab.fails(&["start"], "cannot confirm");
-    assert_eq!(lab.count("boat:resume"), 0);
-    lab.provider_change(|p| p["limits"]["nextStartDollars"] = json!(0));
-    lab.fails(&["start"], "not ready");
-    lab.fails(&["start"], "resume outcome is unresolved");
-    assert_eq!(lab.count("boat:resume"), 1);
-    lab.provider_change(|p| p["machines"][0]["state"] = json!("ready"));
-    lab.ok(&["start"]);
-    assert_eq!(lab.count("runtime:start:bx_sample1"), 1);
+    lab.flow("p: @stop0 resumeUnresolved=true /limits/nextStartDollars=0.03 | err: start => cannot confirm | cnt: boat:resume=0 | p: /limits/nextStartDollars=0 | err: start => not ready | err: start => resume outcome is unresolved | cnt: boat:resume=1 | p: /machines/0/state=ready | ok: start | cnt: runtime:start:bx_sample1=1");
 }
 
 #[test]
-fn boat_only_scp_exception_closes_on_failure_and_preserves_unrelated_entries() {
+fn scp_exception_and_scoped_key_import() {
     let lab = Lab::new();
-    let install = lab.install_args("install");
-    lab.provider_change(|p| p["denyFilePut"] = json!(true));
-    lab.fails(&install, "file upload is blocked");
-
-    let transfer = [
-        install.as_slice(),
-        &["--transfer-source-ipv4", "192.0.2.24"],
-    ]
-    .concat();
-    lab.provider_change(|p| p["denyScp"] = json!(true));
-    lab.fails(&transfer, "SCP failed");
-    assert_eq!(lab.provider()["machines"][0]["inboundAllow"], json!([]));
-    assert_eq!(lab.count("network:close"), 1);
-
-    lab.provider_change(|p| p["denyClose"] = json!(true));
-    lab.fails(&transfer, "closure of the temporary inbound exception");
-    assert_eq!(
-        lab.provider()["machines"][0]["inboundAllow"],
-        json!(["192.0.2.24/32"])
-    );
-    lab.fails(&["start"], "incomplete");
-    lab.provider_change(|p| {
-        p["denyClose"] = json!(false);
-        p["machines"][0]["inboundAllow"] = json!(["192.0.2.25/32"]);
-    });
-    lab.fails(&transfer, "contains unrelated entries");
-    assert_eq!(lab.count("network:close"), 1);
-
-    lab.provider_change(|p| {
-        p["machines"][0]["inboundAllow"] = json!(["192.0.2.24/32"]);
-        p["denyScp"] = json!(false);
-    });
-    lab.ok(&transfer);
-    lab.ok(&["start"]);
-    assert_eq!(lab.count("boat:new"), 1);
-    assert_eq!(lab.count("network:close"), 3);
-    assert_eq!(lab.provider()["machines"][0]["inboundAllow"], json!([]));
+    lab.flow(r#"p: denyFilePut=true | err: @inst => file upload is blocked | p: denyScp=true | err: @inst --transfer-source-ipv4 192.0.2.24 => SCP failed | pr: /machines/0/inboundAllow=[] | cnt: network:close=1 | p: denyClose=true | err: @inst --transfer-source-ipv4 192.0.2.24 => closure of the temporary inbound exception | pr: /machines/0/inboundAllow=["192.0.2.24/32"] | err: start => incomplete | p: denyClose=false /machines/0/inboundAllow=["192.0.2.25/32"] | err: @inst --transfer-source-ipv4 192.0.2.24 => contains unrelated entries | cnt: network:close=1 | p: /machines/0/inboundAllow=["192.0.2.24/32"] denyScp=false | ok: @inst --transfer-source-ipv4 192.0.2.24 | ok: start | cnt: boat:new=1 network:close=3 | pr: /machines/0/inboundAllow=[] | err: bindings => require approved | ok: bindings --approved-private-deployment | p: denyKeyCreate=true | err: @bind => requires a Boat owner sign-in"#);
+    let req = rjson(&lab.op("key-request.json"));
+    let acts: Vec<_> = req["actions"].as_str().unwrap().split(',').collect();
+    let sc = json!({"apiKey": {"name": req["name"], "id": "12345678-9abc-4def-8123-456789abcdef", "keyPrefix": "boat_live", "keyLastFour": "0001", "credentialLane": "scoped-v1", "teamId": null, "sandboxId": null, "scope": {"restriction": "limited", "sandboxes": [req["sandboxId"]], "environments": [], "actions": acts}}, "secret": "boat_live_synthetic_key_0001"});
+    let file = lab.rp("owner-key.json");
+    let imp = "bindings --approved-private-deployment --key-file $D/owner-key.json";
+    pjson(&file, &sc);
+    lab.err(imp, "did not list");
+    lab.pset(json!({"keys": [{"metadata": sc["apiKey"]}]}));
+    for spec in [
+        "/apiKey/id=12345678-9ABC-4DEF-8123-456789ABCDEF",
+        r#"/apiKey/scope/environments=["unrelated"]"#,
+    ] {
+        pjson(&file, &sc);
+        patch_json(&file, spec);
+        lab.err(imp, "single-machine scope");
+    }
+    pjson(&file, &sc);
+    lab.flow(&format!("p: broadImportedSecret=true | err: {imp} => account-level key records | p: broadImportedSecret=false"));
+    let out = lab.ok(imp);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("boat_live"));
+    assert_eq!(lab.bindings()["BOAT_MACHINE_ID"], req["sandboxId"]);
 }
 
 #[test]
-fn private_port_needs_a_provider_cookie_and_matching_personal_sandbox() {
-    let lab = Lab::new();
-    let install = lab.install_args("install");
-    lab.provider_change(|p| p["wrongOrigin"] = json!(true));
-    lab.fails(&install, "unexpected Boat port origin");
-    assert_eq!(lab.count("https:/"), 0);
+fn app_origin_validation_and_immutability() {
+    let lab = Lab::uninitialized();
+    let lbl = "a".repeat(63);
+    let bad = "|http://home.example.com|https://Home.example.com|https://home.example.com/|https://home.example.com/app|https://home.example.com:443|https://home.example.com?key=value|https://home.example.com#app|https://home.example.com.|https://home.example.com\n|https://home.example.com,https://other.example.com|https://user@home.example.com|https://*.example.com|https://127.0.0.1|https://[::1]|https://home|https://home.internal|https://home.invalid|https://home.test|https://home.boat.dev|https://home.workers.dev|https://home..example.com|https://-home.example.com|https://home-.example.com|https://home_alias.example.com|https://%68ome.example.com|https://xn--a.example.com";
+    let l64 = format!("https://{lbl}a.example.com");
+    let l254 = format!("https://{lbl}.{lbl}.{lbl}.{}", "b".repeat(62));
+    let l253 = format!("https://{lbl}.{lbl}.{lbl}.{}", "b".repeat(61));
+    for o in bad.split('|').chain([CONTROL, &l64, &l254]) {
+        lab.init(Some(json!(o)), Some("invalid appOrigin"));
+    }
+    for v in [Value::Null, json!([APP])] {
+        lab.init(Some(v), Some("invalid private JSON record"));
+    }
+    assert!(!lab.op("state.json").exists() && lab.count("boat:new") == 0);
+    lab.init(Some(json!(l253)), None);
+    Lab::uninitialized().init(Some(json!("https://xn--bcher-kva.example.com")), None);
 
-    lab.provider_change(|p| {
-        p["wrongOrigin"] = json!(false);
-        p["cookieMissing"] = json!(true);
-    });
-    lab.fails(&install, "did not set a private port cookie");
-    assert_eq!(lab.count("runtime:start:bx_sample1"), 0);
-    lab.provider_change(|p| {
-        p["cookieMissing"] = json!(false);
-        p["machines"][0].as_object_mut().unwrap().remove("team");
-    });
-    lab.fails(&install, "unexpected sandbox or owner");
-    lab.provider_change(|p| p["machines"][0]["team"] = Value::Null);
-    lab.ok(&install);
-    lab.provider_change(|p| p["healthFailures"] = json!(2));
-    lab.ok(&["start"]);
-    assert_eq!(lab.count("boat:new"), 1);
-    assert_eq!(lab.count("runtime:start:bx_sample1"), 1);
-    assert_eq!(lab.count("https:/api/health"), 3);
+    let legacy = Lab::new();
+    let orig = legacy.state();
+    assert!(orig["settings"].get("appOrigin").is_none());
+    legacy.init(None, None);
+    legacy.init(Some(json!(APP)), Some("already belongs"));
+    assert_eq!(legacy.state(), orig);
+    legacy.flow("ok: @inst | ok: start | issue");
+    legacy.assert_app_config("bx_sample1", None);
+    let b = legacy.bindings();
+    assert!(b["PUBLIC_ORIGIN"] == CONTROL && b.get("BOOKMARK_ORIGIN").is_none());
+
+    let opted = Lab::with_app();
+    let orig = opted.state();
+    opted.init(Some(json!(APP)), None);
+    for v in [None, Some(json!("https://other.example.com"))] {
+        opted.init(v, Some("already belongs"));
+    }
+    assert_eq!(opted.state(), orig);
 }
 
 #[test]
-fn scoped_key_import_requires_owner_readback_and_live_single_machine_access() {
-    let lab = Lab::new();
-    lab.ok(&lab.install_args("install"));
-    lab.ok(&["start"]);
-    lab.fails(&["bindings"], "require approved");
-    lab.ok(&["bindings", "--approved-private-deployment"]);
-    let request = read_json(&lab.operator.join("key-request.json"));
-    lab.provider_change(|p| p["denyKeyCreate"] = json!(true));
-    lab.fails(
-        &["bindings", "--approved-private-deployment", "--issue-key"],
-        "requires a Boat owner sign-in",
-    );
+fn health_reports_isolation_gating_and_races() {
+    let lab = Lab::signed();
+    let (cp, sp) = (lab.rp("calls"), lab.op("state.json"));
+    let (n0, sb) = (fs::read(&cp).unwrap().len(), fs::read(&sp).unwrap());
+    let (prov, mtime) = (lab.prov(), fs::metadata(&sp).unwrap().modified().unwrap());
+    let exp = json!({"v": 1, "status": "ok", "health": {"status": "ok", "disk": {"totalBytes": 1000, "freeBytes": 600}, "clock": {"errorMs": -2300}},
+        "isolation": {"status": "ok", "box": "bwrap", "checks": {"passed": 4, "total": 5, "warnings": 0}, "hardening": {"seccomp": "on", "hidepid": true}}});
+    assert!(lab.health("health") == exp && lab.health("health") == exp);
+    lab.flow("cnt: https:/api/cloud/diagnose=0");
+    let diag = lab.health("health --diagnose");
+    let exp_d = json!({"status": "ok", "incomplete": true, "reused": true, "tookMs": 8000, "availableMemoryBytes": 2048, "walk": {"entries": 500, "tooDeep": 2, "unreadable": 1}});
+    assert!(diag["status"] == "partial" && diag["health"] == exp["health"]);
+    assert!(diag["isolation"] == exp["isolation"] && diag["diagnose"] == exp_d);
+    lab.flow("cnt: https:/api/cloud/diagnose=1");
+    assert!(lab.prov() == prov && fs::read(&sp).unwrap() == sb);
+    assert_eq!(fs::metadata(&sp).unwrap().modified().unwrap(), mtime);
+    let ro = "boat:list boat:network https:/_omb/status https:/api/cloud/health https:/api/cloud/box https:/api/cloud/diagnose";
+    let calls = fs::read_to_string(&cp).unwrap();
+    assert!(calls[n0..].lines().all(|c| ro.split(' ').any(|a| a == c)));
 
-    let mut scoped = json!({
-        "apiKey": {
-            "name": request["name"], "id": "12345678-9abc-4def-8123-456789abcdef", "keyPrefix": "boat_live",
-            "keyLastFour": "0001", "credentialLane": "scoped-v1", "teamId": null, "sandboxId": null, "scope": {
-                "restriction": "limited", "sandboxes": [request["sandboxId"]],
-                "environments": [],
-                "actions": request["actions"].as_str().unwrap().split(',').collect::<Vec<_>>(),
-            },
-        },
-        "secret": "boat_live_synthetic_key_0001",
-    });
-    let file = lab.root.path().join("owner-key.json");
-    private_json(&file, &scoped);
-    let args = [
-        "bindings",
-        "--approved-private-deployment",
-        "--key-file",
-        file.to_str().unwrap(),
+    let stock = lab.pr("/signedReports");
+    let rcases = [
+        ("userns-refused", "userns-refused"),
+        ("private-off-reason", "unknown"),
     ];
-    lab.fails(&args, "did not list");
-    lab.provider_change(|p| p["keys"] = json!([{"metadata": scoped["apiKey"]}]));
-    scoped["apiKey"]["id"] = json!("12345678-9ABC-4DEF-8123-456789ABCDEF");
-    private_json(&file, &scoped);
-    lab.fails(&args, "single-machine scope");
-    scoped["apiKey"]["id"] = lab.provider()["keys"][0]["metadata"]["id"].clone();
-    scoped["apiKey"]["scope"]["environments"] = json!(["unrelated"]);
-    private_json(&file, &scoped);
-    lab.fails(&args, "single-machine scope");
-    scoped["apiKey"] = lab.provider()["keys"][0]["metadata"].clone();
-    private_json(&file, &scoped);
-    lab.provider_change(|p| p["broadImportedSecret"] = json!(true));
-    lab.fails(&args, "account-level key records");
-    lab.provider_change(|p| p["broadImportedSecret"] = json!(false));
-    let result = lab.ok(&args);
-    assert!(!String::from_utf8_lossy(&result.stdout).contains("boat_live"));
-    assert_eq!(lab.bindings()["BOAT_MACHINE_ID"], request["sandboxId"]);
+    for (reason, want) in rcases {
+        lab.flow(&format!("p: /signedReports/box/body/box=off /signedReports/box/body/reason={reason} /signedReports/box/body/checks=null /signedReports/box/body/failed=[]"));
+        let r = lab.health("health");
+        assert!(r["isolation"]["reason"] == want && r["isolation"]["checks"].is_null());
+        assert!(!r.to_string().contains("private-"));
+    }
+    let wcases = r#"["nested-userns-blocked"]|1;["private-check"]|0;[]|null;["hostname-private","hostname-private"]|null"#;
+    for row in wcases.split(';') {
+        let (f, w) = row.split_once('|').unwrap();
+        lab.flow(&format!("p: /signedReports/box/body/box=bwrap /signedReports/box/body/reason=null /signedReports/box/body/checks=33/34 /signedReports/box/body/failed={f}"));
+        let r = lab.health("health");
+        let t = r.to_string();
+        assert_eq!(r["isolation"]["checks"]["warnings"], pval(w));
+        assert!(
+            r["isolation"].get("reason").is_none()
+                && !t.contains("private-")
+                && !t.contains("nested-userns-blocked")
+        );
+    }
+
+    let err_cases = json!([
+        ["health --diagnose", {"/signedReports/health/body/v": 2, "/signedReports/box/body/box": "private-marker", "/signedReports/diagnose/raw": "private oversized reply".repeat(9000)}, {"v": 1, "status": "unavailable", "health": {"status": "invalid_response"}, "isolation": {"status": "invalid_response"}, "diagnose": {"status": "unavailable"}}],
+        ["health", {"/signedReports/health/interrupted": true, "/signedReports/box/status": 302, "/signedReports/box/raw": "https://private-redirect.example.test/"}, {"v": 1, "status": "unavailable", "health": {"status": "unavailable"}, "isolation": {"status": "invalid_response"}}],
+        ["health --diagnose", {"/signedReports/health/body/clock": null, "/signedReports/health/body/system/disk": null, "/signedReports/box": {"status": 503, "body": {"error": "busy", "text": "private"}}, "/signedReports/diagnose/body/bootedAt": 1798751200001_u64}, {"v": 1, "status": "partial", "health": {"status": "ok", "clock": null, "disk": null}, "isolation": {"status": "busy"}, "diagnose": {"status": "changed"}}],
+        ["health", {"/signedReports/health": {"status": 401, "body": {"error": "stale_request", "clockErrorMs": -31000, "text": "private"}}, "/signedReports/box": {"status": 401, "body": {"error": "private"}}}, {"v": 1, "status": "unavailable", "health": {"status": "clock_skew", "errorMs": -31000}, "isolation": {"status": "refused"}}],
+        ["health --diagnose", {"/signedReports/health": {"status": 500, "body": {"error": "down"}}, "/signedReports/box": {"status": 500, "body": {"error": "down"}}, "/signedReports/diagnose": {"status": 503, "body": {"error": "busy"}}}, {"v": 1, "status": "busy", "health": {"status": "unavailable"}, "isolation": {"status": "unavailable"}, "diagnose": {"status": "busy"}}],
+    ]);
+    for row in err_cases.as_array().unwrap() {
+        lab.pset(json!({"signedReports": stock}));
+        lab.pset(row[1].clone());
+        assert_eq!(lab.health(row[0].as_str().unwrap()), row[2]);
+    }
+
+    let lab = Lab::signed();
+    let gates = r#"p:/machines/0/state=stopped|offline;p:/machines/0/state=stopping|busy;p:paused=true|paused;p:boundMachine=bx_other|changed;p:/machines/0/id=bx_other|changed;p:/machines/0/subdomain=other|changed;s:/machine/phase=fenced|changed;s:maintenance={"state":"requesting"}|paused;s:/machine/activation=pending|unavailable;p:/machines/0/inboundAllow=["192.0.2.1/32"]|unavailable"#;
+    for row in gates.split(';') {
+        let (k, rest) = row.split_once(':').unwrap();
+        let (p, st) = rest.split_once('|').unwrap();
+        lab.flow_r(&format!("{k}: {p} | hlth: health --diagnose => {st}"));
+    }
+    lab.flow("cnt: https:/api/cloud/health=0 https:/api/cloud/box=0 https:/api/cloud/diagnose=0");
+    let empty = Lab::uninitialized();
+    empty.flow("hlth: health => unavailable");
+    assert_eq!(fs::read_dir(empty.rp("operator")).unwrap().count(), 0);
+
+    let races = r#"health|health --diagnose|boundMachine=bx_other|changed;diagnose|health --diagnose|paused=true|paused;box|health --diagnose|/machines/0/inboundAllow=["192.0.2.1/32"]|unavailable;box|health|/signedReports/health/body/bootedAt=1798751209999|changed"#;
+    for row in races.split(';') {
+        let p: Vec<_> = row.split('|').collect();
+        let (kind, cmd, patch, want) = (p[0], p[1], p[2], p[3]);
+        let lab = Lab::signed();
+        lab.flow(&format!("p: /signedReports/{kind}/wait=true"));
+        std::thread::scope(|s| {
+            let h = s.spawn(|| lab.health(cmd));
+            let dl = Instant::now() + Duration::from_secs(3);
+            while lab.count(&format!("signed:waiting:{kind}")) == 0 {
+                assert!(Instant::now() < dl, "report did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if cmd.contains("--diagnose") {
+                lab.flow("hlth: health => busy");
+            }
+            lab.flow(&format!("p: {patch}"));
+            fs::write(lab.rp("release-report"), []).unwrap();
+            assert_eq!(h.join().unwrap(), json!({"v": 1, "status": want}));
+        });
+        if cmd.contains("--diagnose") {
+            let n = usize::from(kind != "health");
+            let c = format!(
+                "cnt: https:/api/cloud/health=1 https:/api/cloud/box={n} https:/api/cloud/diagnose={n}"
+            );
+            lab.flow(&c);
+        }
+    }
 }
 
 #[test]
-fn export_checks_ciphertext_and_never_replaces_a_newer_pin() {
+fn confirm_runtime_switch_rollback_vault_upgrade_and_recovery() {
     let lab = Lab::new();
-    lab.start_fixture();
-    let export = ["export", "--vault", lab.vault()];
-    let first = lab.snapshot(1, None, "one");
-    lab.ok(&export);
-    let second = lab.snapshot(2, Some(&first), "two");
-    fs::write(lab.root.path().join("worker-2"), "truncated").unwrap();
-    lab.fails(&export, "does not match the independent pin");
-    assert_eq!(read_json(&lab.operator.join("head.json")), first);
+    let (next, vault, rt) = (
+        lab.pause_for_runtime_switch(),
+        lab.rp("bin/vault"),
+        lab.rp("bin/runtime"),
+    );
+    let before = lab.state();
+    lab.err("@cfm", "live binary or manifest digest");
+    lab.stage_bins(&next, &vault);
+    lab.ok("@cfm");
+    let rec = lab.state();
+    let ino = fs::metadata(lab.op("state.json")).unwrap().ino();
+    let mut exp = before.clone();
+    exp["machine"]["binaries"]["runtime_sha256"] = json!(sha(&next));
+    exp["machine"]["runtime_switch"] = rec["machine"]["runtime_switch"].clone();
+    assert!(rec == exp && lab.count("runtime:confirm-read") == 2);
+    lab.ok("@cfm");
+    assert_eq!(fs::metadata(lab.op("state.json")).unwrap().ino(), ino);
+    assert!(lab.count("runtime:confirm-read") == 3 && lab.state() == rec);
 
-    lab.snapshot(2, Some(&first), "two");
-    lab.ok(&export);
-    lab.ok(&export);
-    lab.provider_change(|p| p["head"] = first.clone());
-    lab.fails(&export, "regressed");
-    assert_eq!(read_json(&lab.operator.join("head.json")), second);
-    assert_eq!(read_json(&lab.operator.join("pins/1.json")), first);
+    lab.flow_r("p: pauseId=ffffffffffffffffffffffffffffffff | err: @cfm => recorded pause");
+    lab.flow("err: @inst => trusted binaries changed within an installation | ok: install --runtime $D/bin/next-runtime --vault $V");
+    lab.stage_bins(&rt, &vault);
+    lab.err("@cfm", "live binary or manifest digest");
+    assert_eq!(lab.state(), rec);
+    lab.flow("ok2: confirm-runtime --previous $D/bin/next-runtime --runtime $R --vault $V --confirm-switch | ok: @inst | cnt: runtime:start:bx_sample1=1 boat:resume=0 boat:stop=0 boat:scp=0 worker:activated=0 network:open=0 https:/_omb/pause=1");
+    let mut rolled = lab.state();
+    let obj = rolled["machine"].as_object_mut().unwrap();
+    assert!(obj.remove("runtime_switch").is_some() && rolled == before);
+
+    let nv = lab.rp("next-vault/vault");
+    fs::create_dir(nv.parent().unwrap()).unwrap();
+    let mut vb = fs::read(&vault).unwrap();
+    vb.extend_from_slice(b"\n# upgraded vault\n");
+    fs::write(&nv, &vb).unwrap();
+    fs::set_permissions(&nv, fs::Permissions::from_mode(0o755)).unwrap();
+    lab.stage_bins(&next, &nv);
+    lab.flow("err: confirm-runtime --previous $R --runtime $D/bin/next-runtime --vault $D/next-vault/vault --confirm-switch => Vault does not match the recorded executable | ok2: confirm-runtime --previous $R --runtime $D/bin/next-runtime --previous-vault $V --vault $D/next-vault/vault --confirm-switch");
+    assert_eq!(lab.st("/machine/binaries/runtime_sha256"), sha(&next));
+    assert_eq!(lab.st("/machine/binaries/vault_sha256"), sha(&nv));
+
+    let lab = Lab::with_app();
+    let (next, vault) = (lab.pause_for_runtime_switch(), lab.rp("bin/vault"));
+    let init = lab.bindings();
+    lab.stage_bins(&next, &vault);
+    lab.flow("ok2: @cfm");
+    lab.assert_app_config("bx_sample1", Some(APP));
+    assert_eq!(lab.bindings(), init);
+    lab.flow("ok: @fnc | ok2: recover --runtime $D/bin/next-runtime --vault $V | cnt: boat:new=2 | st: /machine/runtime_switch?absent | ok: start | issue");
+    lab.assert_app_config("bx_sample2", Some(APP));
+    let repl = lab.bindings();
+    assert_ne!(repl["BOAT_MACHINE_ID"], init["BOAT_MACHINE_ID"]);
+    let same = "PUBLIC_ORIGIN BOOKMARK_ORIGIN OMB_CLOUD_MACHINE_ID";
+    assert!(same.split(' ').all(|k| repl[k] == init[k]));
+    lab.pset(json!({"workerMachine": repl["BOAT_MACHINE_ID"]}));
+    lab.ok("@act");
 }
 
 #[test]
-fn replacement_is_fenced_restored_and_activated_against_deployed_identity() {
-    let lab = Lab::with_app_origin();
-    lab.provider_change(|p| p["legacyKeyIds"] = json!(true));
-    lab.start_fixture();
-    let first_bindings = lab.bindings();
-    lab.assert_app_config("bx_sample1", Some(APP_ORIGIN));
-    assert_eq!(first_bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
-    assert_eq!(first_bindings["BOOKMARK_ORIGIN"], APP_ORIGIN);
-    let first_pin = lab.snapshot(1, None, "captured-one");
-    let export = ["export", "--vault", lab.vault()];
-    lab.ok(&export);
-    let recover = lab.install_args("recover");
-    let fence = ["fence", "--vault", lab.vault()];
-    lab.fails(&recover, "fence the old writer");
-    lab.provider_change(|p| p["draining"] = json!(true));
-    lab.fails(&fence, "HTTP 409");
-    let second_pin = lab.snapshot(2, Some(&first_pin), "last-accepted-write");
-    lab.provider_change(|p| p["draining"] = json!(false));
-    lab.fails(&fence, "final head");
-    assert_eq!(lab.count("key:revoke"), 0);
-    lab.ok(&export);
+fn confirm_runtime_rejects_stale_conflicting_and_interrupted_evidence() {
+    let lab = Lab::new();
+    let (next, vault) = (lab.pause_for_runtime_switch(), lab.rp("bin/vault"));
+    let (before, base) = (lab.state(), lab.prov());
+    lab.stage_bins(&next, &vault);
+    let wp = lab.rp("bin/wrong-previous");
+    fs::write(&wp, b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&wp, fs::Permissions::from_mode(0o700)).unwrap();
+    lab.flow("err: confirm-runtime --previous $R --runtime $D/bin/next-runtime --vault $V => --confirm-switch | err: @cfm --unexpected => unexpected argument | err: confirm-runtime --previous $R --runtime $R --vault $V --confirm-switch => runtime binaries must differ | err: confirm-runtime --previous $D/bin/wrong-previous --runtime $D/bin/next-runtime --vault $V --confirm-switch => previous runtime does not match | err: confirm-runtime --previous $R --runtime $D/bin/next-runtime --vault $D/bin/next-runtime --confirm-switch => Vault does not match | cnt: runtime:confirm-read=0");
+    let cfm_faults = r#"p:reportCurrentPauseId=false|current pause ID;p:paused=false|recorded pause;p:pauseId=ffffffffffffffffffffffffffffffff|recorded pause;p:statusBoatMachineId=bx_sample2|recorded pause;p:statusGeneration=2|backup generation;p:head={"generation":0,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":1}|invalid backup receipt;p:head={"generation":1,"sha256":"1111111111111111111111111111111111111111111111111111111111111111","bytes":1}|verified pin;p:duplicate=true|multiple sandboxes;p:/machines/0/state=stopped|currently running;p:/machines/0/id=bx_sample2|changed the bound sandbox ID;p:/machines/0/access=member|unexpected sandbox or owner;p:/machines/0/inboundAllow=["192.0.2.18"]|inbound isolation;s:/machine/transfer=192.0.2.18|pending machine operations;s:/machine/resume_pending=true|pending machine operations;s:/machine/activation=pending|pending machine operations;s:/machine/renewal={"id":"AAAAAAAAAAA","key":null,"phase":"pending"} version=2|pending machine operations;s:/machine/phase=fencing|ready Home"#;
+    for row in cfm_faults.split(';') {
+        let (k, rest) = row.split_once(':').unwrap();
+        let (p, msg) = rest.split_once('|').unwrap();
+        lab.flow_r(&format!("{k}: {p} | err: @cfm => {msg}"));
+    }
+    let arc = lab.op("archives/1.ombv");
+    let orig_arc = fs::read(&arc).unwrap();
+    fs::write(&arc, "changed encrypted artifact").unwrap();
+    lab.flow("err: @cfm => payload does not match | cnt: runtime:confirm-read=0");
+    assert_eq!(lab.state(), before);
+    fs::write(&arc, orig_arc).unwrap();
 
-    lab.provider_change(|p| p["denyKeyRevoke"] = json!(true));
-    lab.fails(&fence, "through the Boat owner");
-    assert_eq!(lab.count("boat:stop"), 0);
-    lab.fails(&recover, "fence the old writer");
-    lab.provider_change(|p| p["keys"][0]["revoked"] = json!(true));
-    lab.ok(&fence);
-    lab.ok(&fence);
-    assert_eq!(lab.provider()["machines"][0]["state"], "stopped");
-    assert_eq!(lab.count("boat:stop"), 1);
-    let fenced = lab.settings();
-    let conflicting = [
-        recover.as_slice(),
-        &["--app-origin", "https://other.example.com"],
-    ]
-    .concat();
-    lab.fails(&conflicting, "does not match the journaled appOrigin");
-    assert_eq!(lab.settings(), fenced);
-    assert_eq!(lab.count("boat:new"), 1);
+    let live = lab.rp(lab.st("/machine/id").as_str().unwrap()).join("omb");
+    let (lv, mf) = (live.join("bin/omb-vault"), live.join("binaries.sha256"));
+    let orig_mf = fs::read_to_string(&mf).unwrap();
+    fs::write(&lv, "changed remote Vault").unwrap();
+    lab.err("@cfm", "live binary or manifest digest");
+    fs::copy(&vault, &lv).unwrap();
+    fs::write(&mf, format!("{orig_mf}\n")).unwrap();
+    lab.err("@cfm", "live binary or manifest digest");
+    fs::write(&mf, orig_mf).unwrap();
+    let rc_faults = json!([[{"status": 1}, "Boat runtime command failed"], [{"omit": ["signal"]}, "invalid Boat exec receipt"], [{"fields": {"stdoutTruncated": true}}, "truncated output"], [{"fields": {"stderrTruncated": true}}, "truncated output"], [{"fields": {"stdout": "fixture diagnostic"}}, "live binary or manifest digest"], [{"fields": {"stderr": "fixture diagnostic"}}, "live binary or manifest digest"]]);
+    for row in rc_faults.as_array().unwrap() {
+        lab.pset(json!({"execReceipts": {"sha256sum": row[0]}}));
+        let msg = format!("{} !fixture diagnostic", row[1].as_str().unwrap());
+        lab.err("@cfm", &msg);
+        assert_eq!(lab.state(), before);
+    }
+    lab.set_prov(&base);
+    lab.flow_r("p: replacePauseDuringRuntimeRead=true | err: @cfm => recorded pause");
+    lab.ok("@cfm");
+}
 
-    lab.provider_change(|p| p["failRestore"] = json!(true));
-    lab.fails(&recover, "restore did not publish");
-    lab.fails(&["start"], "incomplete");
-    lab.provider_change(|p| {
-        p["failRestore"] = json!(false);
-        p["denyFilePut"] = json!(true);
-        p["failPublish"] = json!(true);
-    });
-    let transfer = [
-        recover.as_slice(),
-        &["--transfer-source-ipv4", "192.0.2.24"],
-    ]
-    .concat();
-    lab.fails(&transfer, "publication is unresolved");
-    lab.fails(&["start"], "incomplete");
-    lab.provider_change(|p| {
-        p["failPublish"] = json!(false);
-        p["lostPublishReply"] = json!(true);
-    });
-    lab.ok(&transfer);
-    lab.ok(&recover);
-    assert_eq!(lab.count("vault:restore:bx_sample2"), 2);
-    assert_eq!(lab.count("vault:publish:bx_sample2"), 1);
-    assert_eq!(lab.count("boat:new"), 2);
-    assert_eq!(lab.count("runtime:start:bx_sample2"), 0);
-    let replacement = lab.root.path().join("bx_sample2/omb");
-    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
+#[test]
+fn renewal_lifecycle_and_bindings_republication() {
+    let lab = Lab::ready();
+    let (old, old_st) = (lab.bindings(), lab.state());
+    let vm = "boat:new boat:resume boat:stop runtime:start:bx_sample1";
+    let vm0: Vec<_> = vm.split(' ').map(|c| lab.count(c)).collect();
+    assert_eq!(old_st["version"], 1);
+    lab.flow("p: @stop0 /keys/0/metadata/expired=true");
+    let req = lab.prepare_renewal();
+    assert!(req == lab.prepare_renewal() && lab.st("/version") == 2);
+    assert_eq!(req["sandboxId"], old["BOAT_MACHINE_ID"]);
+    let key = lab.issue_candidate(&req);
+    let bp = lab.op(req["bindingsFile"].as_str().unwrap());
+    let tx = key["apiKey"]["id"].as_str().unwrap();
+    let cm = format!("renew-key commit --deployed-key-id {tx}");
+    fs::create_dir(&bp).unwrap();
+    assert!(!lab.run("@stg").status.success() && lab.st("/machine/renewal/key/id") == tx);
+    fs::remove_dir(&bp).unwrap();
+    lab.flow("ok2: @stg");
+    let mut exp = old.clone();
+    exp["BOAT_API_KEY"] = key["secret"].clone();
+    assert!(mode(&bp) == 0o600 && rjson(&bp) == exp && lab.bindings() == old);
+    patch_json(&bp, "BOAT_MACHINE_ID=bx_other");
+    let s1 = format!(
+        "err: renew-key commit --deployed-key-id other => exact staged key ID | err: {cm} => candidate binding file does not match | ok: @stg | p: statusBoatMachineId=bx_other | err: {cm} => same active sandbox | p: !statusBoatMachineId paused=true | err: {cm} => same active sandbox | cnt: key:revoke=0 | p: paused=false denyKeyRevoke=true | err: {cm} => through the Boat owner | st: /machine/renewal/phase=committed"
+    );
+    lab.flow(&s1);
     assert_eq!(
-        fs::read_to_string(replacement.join("data/marker")).unwrap(),
+        lab.st("/machine/worker_key"),
+        old_st["machine"]["worker_key"]
+    );
+    let s2 = format!(
+        "err: @ab_c => deployment was confirmed | p: denyKeyRevoke=false lostKeyRevokeReply=true | ok2: {cm} | cnt: key:revoke=2 | st: /machine/worker_key/key/id={tx}"
+    );
+    lab.flow(&s2);
+    assert!(lab.st("/home") == old_st["home"] && lab.st("/machine/id") == old_st["machine"]["id"]);
+    assert_eq!(vm.split(' ').map(|c| lab.count(c)).collect::<Vec<_>>(), vm0);
+
+    let next = lab.prepare_renewal();
+    assert_ne!(next["name"], req["name"]);
+    let k2 = lab.issue_candidate(&next);
+    let id2 = k2["apiKey"]["id"].as_str().unwrap();
+    lab.flow(&format!("ok: @stg | ok: renew-key commit --deployed-key-id {id2} | pr: /keys/1/revoked=true /keys/2/revoked=null"));
+    lab.snapshot(1, None, "after-renewal");
+    lab.flow("ok: @exp | ok: @fnc | pr: /keys/2/revoked=true | ok: @rec");
+    let ret = rjson(&lab.op("key-retirement.json"));
+    assert!(ret["keyId"] == id2 && ret["name"] == next["name"]);
+
+    let lab = Lab::with_app();
+    lab.flow("ok: @inst | ok: start | issue");
+    let req = lab.prepare_renewal();
+    let key = lab.issue_candidate(&req);
+    lab.ok("@stg");
+    let bp = lab.op(req["bindingsFile"].as_str().unwrap());
+    let saved = rjson(&bp);
+    assert!(saved["PUBLIC_ORIGIN"] == CONTROL && saved["BOOKMARK_ORIGIN"] == APP);
+    let cand = key["apiKey"]["id"].as_str().unwrap();
+    let cm = format!("renew-key commit --deployed-key-id {cand}");
+    fs::remove_file(&bp).unwrap();
+    lab.flow(&format!(
+        "err: {cm} => open private file | cnt: key:revoke=0 | ok: @stg"
+    ));
+    patch_json(&bp, "!BOOKMARK_ORIGIN");
+    let s3 = format!(
+        "err: {cm} => candidate binding file does not match | cnt: key:revoke=0 | ok: @stg | p: denyKeyRevoke=true | err: {cm} => through the Boat owner | st: /machine/renewal/phase=committed"
+    );
+    lab.flow(&s3);
+    fs::remove_file(lab.rp("owner-candidate.json")).unwrap();
+    fs::remove_file(&bp).unwrap();
+    lab.flow(&format!(
+        "p: denyKeyRevoke=false /keys/0/revoked=true paused=true | err: {cm} => same active sandbox"
+    ));
+    assert!(!bp.exists());
+    lab.flow("p: paused=false");
+    pjson(&bp, &json!({"BOAT_MACHINE_ID": "bx_other"}));
+    lab.err(&cm, "candidate binding file does not match");
+    fs::remove_file(&bp).unwrap();
+    lab.flow(&format!(
+        "ok2: {cm} | cnt: key:revoke=1 key:create=2 | st: /machine/worker_key/key/id={cand}"
+    ));
+    assert!(rjson(&bp) == saved && mode(&bp) == 0o600);
+}
+
+#[test]
+fn renewal_inventory_scope_expiry_and_rollback() {
+    let lab = Lab::ready();
+    let (init_st, rec) = (lab.state(), lab.pr("/keys/0/metadata"));
+    let req_path = lab.op("renewal-request.json");
+    let mut unrel = rec.clone();
+    unrel["id"] = json!("00000000-0000-4000-8000-000000000099");
+    (unrel["name"], unrel["scope"]["sandboxes"]) = (json!("unrelated"), json!(["bx_other"]));
+    let inv_cases = r#"restrictedKeyInventory=true|personal owner key visibility;keyInventoryScenario=empty-with-catalog|personal owner key visibility;keyInventoryScenario=team|contradicts the personal owner context;keyInventoryScenario=incomplete-page|incomplete page;/keys/0/metadata/id=00000000-0000-4000-8000-000000000099|different Worker key ID;/keys/0/metadata/name=unrelated|requested single-machine scope;/keys/0/metadata/sandboxId=bx_other|requested single-machine scope;/keys/0/metadata/teamId=team_fixture|contradicts the personal owner context;/keys/0/metadata/keyLastFour=aabb|does not match the live Boat key record;/keys/0/metadata/scope/sandboxes=["bx_other"]|requested single-machine scope"#;
+    for row in inv_cases.split(';') {
+        let (p, msg) = row.split_once('|').unwrap();
+        lab.flow_r(&format!("p: {p} | err: renew-key prepare => {msg}"));
+    }
+    lab.pset(json!({"keys": [{"metadata": unrel}]}));
+    lab.err("renew-key prepare", "personal owner key visibility");
+    lab.pset(json!({"keys": [{"metadata": rec}, {"metadata": rec}]}));
+    lab.err("renew-key prepare", "multiple keys match");
+    assert!(lab.state() == init_st && !req_path.exists() && lab.count("key:revoke") == 0);
+    lab.pset(json!({"keys": [{"metadata": rec}, {"metadata": unrel}]}));
+
+    let req = lab.prepare_renewal();
+    assert!(req_path.exists());
+    let key = lab.issue_candidate(&req);
+    let cid = key["apiKey"]["id"].as_str().unwrap();
+    let cm = format!("renew-key commit --deployed-key-id {cid}");
+    let cf = lab.rp("owner-candidate.json");
+    patch_json(&cf, r#"/apiKey/scope/sandboxes=["bx_other"]"#);
+    lab.err("@stg", "requested single-machine scope");
+    pjson(&cf, &key);
+    let stg_cases = "/keys/2/metadata/scope/actions/0=account.admin|requested single-machine scope;/keys/2/metadata/expiresAt=null /keys/2/metadata/scope/expiresAt=null|finite expiry;/keys/2/metadata/expiresAt=2099-12-31T23:59:59Z /keys/2/metadata/scope/expiresAt=2099-12-31T23:59:59Z|at most 30 days;/keys/2/metadata/expiresAt=2020-01-01T00:00:00Z /keys/2/metadata/scope/expiresAt=2020-01-01T00:00:00Z|at most 30 days";
+    for row in stg_cases.split(';') {
+        let (p, msg) = row.split_once('|').unwrap();
+        lab.flow_r(&format!("p: {p} | err: @stg => {msg}"));
+    }
+    let created = utc_plus_hours(0);
+    let exp_base = utc_plus_hours(30 * 24);
+    let exp_plus_1us = exp_base.replace('Z', ".000001Z");
+    let exp_plus_2us = exp_base.replace('Z', ".000002Z");
+    for (e, se) in [(&exp_plus_1us, &exp_plus_1us), (&exp_base, &exp_plus_2us)] {
+        lab.flow_r(&format!(
+            "p: /keys/2/metadata/createdAt={created} /keys/2/metadata/expiresAt={e} /keys/2/metadata/scope/expiresAt={se} | err: @stg => at most 30 days"
+        ));
+    }
+    let pub_lab = Lab::ready();
+    let public = pub_lab.pr("/keys/0/metadata");
+    let mut extra = public.clone();
+    extra["secret"] = json!("synthetic private fixture field");
+    extra["scope"]["secret"] = json!("synthetic private fixture field");
+    extra["resources"]["secret"] = json!("synthetic private fixture field");
+    pub_lab.pset(json!({"/keys/0/metadata": extra}));
+    let boat_cmd = |args: &[&str]| {
+        Command::new(pub_lab.rp("bin/boat"))
+            .args(["--org", "personal", "--no-update"])
+            .args(args)
+            .env("OMB_OPERATOR_FIXTURE", pub_lab.0.path())
+            .output()
+            .unwrap()
+    };
+    let out = boat_cmd(&["api-key", "list", "--json"]);
+    assert!(
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout).unwrap()
+                == json!({"apiKeys": [public]})
+    );
+    pub_lab.pset(json!({"keyInventoryScenario": {"apiKeys": [public]}}));
+    let out = boat_cmd(&["api-key", "list", "--json"]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let out = boat_cmd(&[
+        "api-key",
+        "revoke",
+        public["id"].as_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout).unwrap() == json!({"ok": true})
+    );
+    let ab = format!(
+        "ok: @stg | p: /keys/2/metadata/expired=true | err: {cm} => does not match the live Boat key record | err: renew-key abort => restore the previous bindings | cnt: key:revoke=0 | p: denyKeyRevoke=true | err: @ab_c => through the Boat owner | err: {cm} => finish aborting | p: denyKeyRevoke=false | ok2: renew-key abort | pr: /keys/2/revoked=true /keys/0/revoked=null"
+    );
+    lab.flow(&ab);
+    assert_ne!(req["name"], lab.prepare_renewal()["name"]);
+
+    let (lab, pin) = Lab::exported("before-maintenance");
+    lab.ok("pause");
+    let paused = lab.state();
+    let rc = json!({"pauseId": paused["maintenance"]["pauseId"], "boatMachineId": paused["machine"]["id"], "generation": pin["generation"], "sha256": pin["sha256"]});
+    lab.flow("err: renew-key prepare => complete Home maintenance | err: pause --reconcile => same-machine rollback");
+    lab.pset(json!({"paused": false, "boundMachine": lab.pr("/workerMachine")}));
+    lab.err("pause --reconcile", "same-machine rollback");
+    for patch in "pauseId=00000000000000000000000000000000|boatMachineId=bx_other|generation=2|sha256=invalid".split('|') {
+        let mut m = rc.clone();
+        apply_spec(&mut m, patch);
+        lab.pset(json!({"statusReceipt": m}));
+        lab.err("pause --reconcile", "same-machine rollback");
+    }
+    assert_eq!(lab.st("/maintenance"), paused["maintenance"]);
+    lab.pset(json!({"!statusReceipt": null, "acceptedActivation": rc}));
+    lab.snapshot(2, Some(&pin), "after-rollback");
+    let rev = lab.pr("/pauseRevision");
+    lab.flow("ok2: pause --reconcile | cnt: worker:activated=0");
+    assert_eq!(lab.pr("/pauseRevision"), rev);
+    lab.prepare_renewal();
+    lab.flow("ok: pause | err: pause --reconcile => same-machine rollback | err: renew-key prepare => complete Home maintenance");
+}
+
+#[test]
+fn renewal_abort_and_unimported_candidate_reconciliation() {
+    let lab = Lab::ready();
+    let req = lab.prepare_renewal();
+    let key = lab.issue_candidate(&req);
+    let kid = key["apiKey"]["id"].as_str().unwrap();
+    let s = format!(
+        "ok: @stg | p: restrictedKeyInventory=true | err: @ab_c => personal owner key visibility | cnt: key:revoke=0 | st: /machine/renewal/key/id={kid} | p: restrictedKeyInventory=false /keys/1/hiddenFromInventory=true | err: renew-key abort => did not reject authentication | cnt: key:revoke=0 | st: /machine/renewal/phase=aborting | p: /keys/1/hiddenFromInventory=false /keys/0/revoked=true lostKeyRevokeReply=true | ok2: renew-key abort | cnt: key:revoke=1 | pr: /keys/1/revoked=true | st: /machine/renewal=null"
+    );
+    lab.flow(&s);
+
+    let lab = Lab::ready();
+    let req = lab.prepare_renewal();
+    lab.flow("p: lostKeyCreateReply=true");
+    let out = lab.owner_create_key(&req);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(lab.prepare_renewal() == req && lab.pr("/keys").as_array().unwrap().len() == 2);
+    lab.flow_r("s: /machine/renewal/id=../invalid | err: status => invalid private JSON record");
+    lab.snapshot(1, None, "before-fence");
+    lab.flow("ok: @exp | p: restrictedKeyInventory=true | err: @fnc => personal owner key visibility | cnt: key:revoke=0 | p: restrictedKeyInventory=false denyKeyRevoke=true | err: @fnc => through the Boat owner | cnt: boat:stop=0");
+    assert_eq!(rjson(&lab.op("key-retirement.json"))["name"], req["name"]);
+    let cand = lab.pr("/keys/1/metadata");
+    lab.flow("p: /keys/1/metadata/id=00000000-0000-4000-8000-000000000099 denyKeyRevoke=false | err: @fnc => different Worker key ID | cnt: key:revoke=1");
+    lab.pset(json!({"/keys/1/metadata": cand, "lostKeyRevokeReply": true}));
+    lab.flow("err: @fnc => candidate retirement was not confirmed | cnt: boat:stop=0 | pr: /keys/0/revoked=null /keys/1/revoked=true | p: lostKeyRevokeReply=false | ok: @fnc | pr: /keys/0/revoked=true /keys/1/revoked=true | p: /keys/1/revoked=false | err: @rec => old Worker key reappeared | p: /keys/1/revoked=true | ok: @rec");
+}
+
+#[test]
+fn renewal_omitted_and_never_attempted_candidates() {
+    for act in ["@fnc", "renew-key abort"] {
+        let fencing = act == "@fnc";
+        let (lab, _) = Lab::exported("before-retirement");
+        let req = lab.prepare_renewal();
+        let name = req["name"].as_str().unwrap();
+        lab.flow("p: lostKeyCreateReply=true");
+        assert!(!lab.owner_create_key(&req).status.success());
+        let kid = lab.pr("/keys/1/metadata/id");
+        let ks = kid.as_str().unwrap();
+        if !fencing {
+            let ret = json!({"keyId": kid, "name": name, "sandboxId": req["sandboxId"]});
+            pjson(&lab.op("key-retirement.json"), &ret);
+            lab.flow("s: /machine/renewal/phase=aborting | p: /keys/1/hiddenFromInventory=true");
+        }
+        let s1 = format!(
+            "p: denyRevokeAndHideId={ks} | err2: {act} => candidate retirement was not confirmed | st: /machine/renewal/retiring_id={ks} /machine/renewal/revoked_id=null | err: renew-key abort --confirm-create-never-attempted {name} => candidate creation was recorded | st: /machine/renewal/retiring_id={ks} | p: !denyRevokeAndHideId ambiguousRevokeId={ks} | err: {act} => invalid Boat key revocation reply | pr: /keys/1/revoked=null /keys/0/revoked=null | err: @rec => fence the old writer | cnt: boat:stop=0 boat:new=1 | p: !ambiguousRevokeId failKeyInventoryAfterRevokeId={ks} | err: {act} => list scoped keys failed | st: /machine/renewal/revoked_id={ks} | cnt: key:revoke=4 | p: failKeyInventory=false | ok2: {act} | st: /machine/renewal=null | pr: /keys/1/revoked=true"
+        );
+        lab.flow(&s1);
+        if fencing {
+            lab.flow("cnt: key:revoke=5 boat:stop=1 | ok2: @rec | cnt: boat:new=2");
+        } else {
+            lab.flow("cnt: key:revoke=4 boat:stop=0");
+        }
+
+        let (lab, _) = Lab::exported("before-retirement");
+        let req = lab.prepare_renewal();
+        let name = req["name"].as_str().unwrap();
+        lab.flow("p: lostKeyCreateReply=true");
+        assert!(!lab.owner_create_key(&req).status.success());
+        let s2 = format!(
+            "p: /keys/1/hiddenFromInventory=true | err2: {act} => candidate creation is unresolved | st: /machine/renewal/id?str /machine/renewal/retiring_id=null /machine/renewal/phase=pending | err: @rec => fence the old writer | cnt: key:revoke=0 boat:stop=0 boat:new=1 | pr: /keys/1/revoked=null | p: /keys/1/hiddenFromInventory=false | err: renew-key abort --confirm-create-never-attempted {name} => candidate creation was recorded | ok: {act} | st: /machine/renewal=null | pr: /keys/1/revoked=true"
+        );
+        lab.flow(&s2);
+
+        let (lab, _) = Lab::exported("before-retirement");
+        let req = lab.prepare_renewal();
+        let name = req["name"].as_str().unwrap();
+        let s3 = format!(
+            "err: {act} => candidate creation is unresolved | err: renew-key abort --confirm-create-never-attempted other => confirm the exact journaled candidate name | p: restrictedKeyInventory=true | err: renew-key abort --confirm-create-never-attempted {name} => personal owner key visibility | st: /machine/renewal/id?str | p: restrictedKeyInventory=false | ok: renew-key abort --confirm-create-never-attempted {name} | st: /machine/renewal=null | err: renew-key abort --confirm-create-never-attempted {name} => no Worker key renewal is pending | cnt: key:create=1 key:revoke=0 boat:stop=0"
+        );
+        lab.flow(&s3);
+        if fencing {
+            lab.flow("ok: @fnc | cnt: boat:stop=1");
+        }
+    }
+}
+
+#[test]
+fn legacy_fence_retirement_and_ambiguous_stops() {
+    let (lab, _) = Lab::exported("retained");
+    lab.ok("pause");
+    let (key, ret) = (lab.pr("/keys/0/metadata"), lab.op("key-retirement.json"));
+    let saved =
+        json!({"keyId": key["id"], "name": key["name"], "sandboxId": lab.st("/machine/id")});
+    pjson(&ret, &saved);
+    lab.flow("p: @stop0 /keys/0/revoked=true | err: @fnc => personal owner key visibility | st: /machine/phase=ready | s: /machine/phase=fencing | p: /machines/0/stop/status=pending | err: @fnc => personal owner key visibility | cnt: key:usage=0 | p: @stop0 restrictedKeyInventory=true | err: @fnc => read exact key usage failed | p: restrictedKeyInventory=false");
+    patch_json(&ret, "sandboxId=bx_other");
+    lab.err("@fnc", "does not match the journaled key and sandbox");
+    pjson(&ret, &saved);
+    lab.flow(r#"p: /keys/0/metadata/scope/sandboxes=["bx_other"] | err: @fnc => requested single-machine scope"#);
+    lab.pset(json!({"/keys/0/metadata": key, "/keys/0/hiddenFromInventory": true, "/keys/0/revoked": false}));
+    lab.flow("err: @fnc => did not reject authentication | p: /keys/0/metadata/expired=true | err: @fnc => did not reject authentication | err: @rec => fence the old writer | cnt: boat:new=1 | p: /keys/0/revoked=true failKeyInventoryAfterUsage=true | err: @fnc => list scoped keys failed | st: /machine/fence_keys=null | p: failKeyInventoryAfterUsage=false failKeyInventory=false /machines/0/state=running | err: @fnc => personal owner key visibility | cnt: boat:stop=0 | p: @stop0 | ok2: @fnc | st: /machine/phase=fenced | cnt: key:revoke=0 boat:stop=0 | ok2: @rec | cnt: boat:new=2");
+
+    let (lab, _) = Lab::exported("retained");
+    lab.ok("pause");
+    let key = lab.pr("/keys/0/metadata");
+    let rec = json!({"keyId": key["id"], "name": key["name"], "sandboxId": lab.st("/machine/id")});
+    pjson(&lab.op("key-retirement.json"), &rec);
+    lab.flow(r#"s: /machine/phase=fencing | p: /keys/0/hiddenFromInventory=true /machines/0/stop={"status":"pending"} | err: @fnc => personal owner key visibility | p: /machines/0/stop=null | err: @fnc => did not reject authentication | p: /keys/0/revoked=true deleteOnStop=true | err: @fnc => retention | cnt: boat:stop=0 key:revoke=0 | p: deleteOnStop=false pendingStop=true hideStopReadback=true lostStopReply=true | err: @fnc => completed Boat snapshot is unconfirmed | err: @rec => fence the old writer | err: @fnc => completed Boat snapshot is unconfirmed | err: @rec => fence the old writer | cnt: boat:stop=1 key:revoke=0 boat:new=1 | p: hideStopReadback=false /machines/0/stop/status=completed /machines/0/snapshotAvailable=true | ok2: @fnc | ok2: @rec | cnt: boat:stop=1 key:revoke=0 boat:new=2"#);
+
+    let (lab, _) = Lab::exported("retained");
+    lab.flow(r#"p: /machines/0/stop={"status":"failed","id":"stop_aaaaaaaaaaaaaaaa"} denyStop=true | err: @fnc => completed Boat snapshot is unconfirmed | p: denyStop=false | err: @fnc => completed Boat snapshot is unconfirmed | p: /machines/0/stop={"status":"pending","id":"stop_bbbbbbbbbbbbbbbb"} | err: @fnc => completed Boat snapshot is unconfirmed | cnt: boat:stop=1 key:revoke=1 | p: /machines/0/stop/status=failed | ok2: @fnc | cnt: key:revoke=1 boat:stop=2"#);
+
+    let (lab, _) = Lab::exported("before-fence");
+    lab.flow("p: /keys/0/metadata/expired=true denyKeyRevoke=true hideInventoryAfterDeniedRevoke=true | err2: @fnc => did not reject authentication | st: /machine/phase=fencing | cnt: key:revoke=1 boat:stop=0 | p: /keys/0/metadata/expired=false restrictedKeyInventory=false denyKeyRevoke=false lostKeyRevokeReply=true pendingStop=true | err: @fnc => stop or completed Boat snapshot is unconfirmed | cnt: key:revoke=2 boat:stop=1 | p: @stop0 restrictedKeyInventory=true /keys/0/revoked=false | err: @fnc => did not reject authentication | p: /keys/0/revoked=true | ok2: @fnc | cnt: key:revoke=2 boat:stop=1");
+}
+
+#[test]
+fn export_stop_validation_and_loss_proof() {
+    let (lab, first) = Lab::exported("one");
+    let second = lab.snapshot(2, Some(&first), "two");
+    fs::write(lab.rp("worker-2"), "truncated").unwrap();
+    lab.err("@exp", "does not match the independent pin");
+    assert_eq!(rjson(&lab.op("head.json")), first);
+    lab.snapshot(2, Some(&first), "two");
+    lab.flow("ok2: @exp");
+    lab.pset(json!({"head": first}));
+    lab.err("@exp", "regressed");
+    assert!(rjson(&lab.op("head.json")) == second && rjson(&lab.op("pins/1.json")) == first);
+
+    let (lab, _) = Lab::exported("synthetic-write");
+    lab.flow("p: pendingStop=true | err: @fnc => completed Boat snapshot is unconfirmed");
+    let bad_stops = r#"/machines/0/snapshotAvailable=false|/machines/0/stop={"status":"pending"}|/machines/0/stop={"status":"failing"}|/machines/0/stop={"status":"unknown"}|/machines/0/stop={"status":"completed","forced":true}|/machines/0/stop=null|/machines/0/stoppedAt=null|/machines/0/archiveAfter=2026-03-01T04:40:00Z|/machines/0/dataExpiredAt=2026-03-01T04:40:00Z"#;
+    for patch in bad_stops.split('|') {
+        lab.flow(&format!("p: @stop0 /machines/0/dataExpiredAt=null {patch} | err: @fnc => completed Boat snapshot is unconfirmed | err: @rec => fence the old writer | cnt: boat:new=1"));
+    }
+    lab.flow("p: @stop0 /machines/0/dataExpiredAt=null | ok: @fnc | p: /limits/canStart=false | err: @rec => cannot confirm a zero-dollar personal start");
+    lab.flow_r("err: @rec --app-origin $A => select --app-origin before a replacement is planned | cnt: boat:new=1");
+    lab.flow("p: /limits/canStart=true | ok2: @rec | st: /settings/appOrigin?absent | cnt: boat:new=2 boat:stop=1");
+    lab.assert_app_config("bx_sample2", None);
+
+    let (lab, _) = Lab::exported("last-accepted-write");
+    lab.flow("p: /machines/0/state=error /machines/0/missing=true | err: @fnc => missing sandbox is insufficient | cnt: key:revoke=0");
+    let pf = lab.rp("loss.json");
+    let mut proof = json!({"machineId": "bx_other", "providerReference": "synthetic-ticket", "writerPermanentlyUnavailable": true});
+    pjson(&pf, &proof);
+    lab.err("@fnc --loss-proof $D/loss.json", "does not establish");
+    proof["machineId"] = json!("bx_sample1");
+    pjson(&pf, &proof);
+    lab.flow("ok: @fnc --loss-proof $D/loss.json | cnt: boat:stop=0 | ok: @rec");
+    let marker = fs::read_to_string(lab.rp("bx_sample2/omb/data/marker")).unwrap();
+    assert_eq!(marker, "last-accepted-write");
+}
+
+#[test]
+fn replacement_recovery_and_app_origin_opt_in() {
+    let lab = Lab::with_app();
+    lab.flow("p: legacyKeyIds=true | ok: @inst | ok: start | issue");
+    let b1 = lab.bindings();
+    lab.assert_app_config("bx_sample1", Some(APP));
+    assert!(b1["PUBLIC_ORIGIN"] == CONTROL && b1["BOOKMARK_ORIGIN"] == APP);
+    let p1 = lab.snapshot(1, None, "captured-one");
+    lab.flow(
+        "ok: @exp | err: @rec => fence the old writer | p: draining=true | err: @fnc => HTTP 409",
+    );
+    let p2 = lab.snapshot(2, Some(&p1), "last-accepted-write");
+    lab.flow("p: draining=false | err: @fnc => final head | cnt: key:revoke=0 | ok: @exp | p: denyKeyRevoke=true | err: @fnc => through the Boat owner | cnt: boat:stop=0 | err: @rec => fence the old writer | p: /keys/0/revoked=true | ok2: @fnc | pr: /machines/0/state=stopped | cnt: boat:stop=1");
+    lab.flow_r("err: @rec --app-origin https://other.example.com => does not match the journaled appOrigin | cnt: boat:new=1");
+    lab.flow("p: failRestore=true | err: @rec => restore did not publish | err: start => incomplete | p: failRestore=false denyFilePut=true failPublish=true | err: @rec --transfer-source-ipv4 192.0.2.24 => publication is unresolved | err: start => incomplete | p: failPublish=false lostPublishReply=true | ok: @rec --transfer-source-ipv4 192.0.2.24 | ok: @rec | cnt: vault:restore:bx_sample2=2 vault:publish:bx_sample2=1 boat:new=2 runtime:start:bx_sample2=0");
+    let repl = lab.rp("bx_sample2/omb");
+    lab.assert_app_config("bx_sample2", Some(APP));
+    assert_eq!(
+        fs::read_to_string(repl.join("data/marker")).unwrap(),
         "last-accepted-write"
     );
-    assert_eq!(read_json(&lab.operator.join("head.json")), second_pin);
-    for generation in 1..=2 {
-        let path = replacement.join(format!("runtime-state/chain/{generation}.ombv"));
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::read(path).unwrap(),
-            fs::read(lab.root.path().join(format!("worker-{generation}"))).unwrap(),
-        );
+    assert_eq!(rjson(&lab.op("head.json")), p2);
+    for g in 1..=2 {
+        let p = repl.join(format!("runtime-state/chain/{g}.ombv"));
+        assert_eq!(mode(&p), 0o600);
+        let w = lab.rp(&format!("worker-{g}"));
+        assert_eq!(fs::read(&p).unwrap(), fs::read(w).unwrap());
     }
+    lab.flow("ok: start | ok: @bind");
+    let b2 = lab.bindings();
+    assert_eq!(b2["BOAT_PORT_AUTH"], "synthetic-cookie:gen17");
+    let diff = "BOAT_MACHINE_ID BOAT_API_KEY RUNTIME_TOKEN";
+    let same = "OMB_CLOUD_MACHINE_ID OMB_CLOUD_BOOTSTRAP_SECRET OWNER_KEY EXPORT_KEY PUBLIC_ORIGIN BOOKMARK_ORIGIN";
+    assert!(diff.split(' ').all(|k| b1[k] != b2[k]) && same.split(' ').all(|k| b1[k] == b2[k]));
+    lab.flow("err: @act => HTTP 409 | pr: /paused=true");
+    lab.pset(json!({"workerMachine": b2["BOAT_MACHINE_ID"]}));
+    lab.flow("ok: @act | pr: /paused=false");
+    let p3 = lab.snapshot(3, Some(&p2), "on-replacement");
+    lab.flow("ok: @exp | ok: pause --refresh");
+    lab.pset(json!({"paused": false, "acceptedActivation": {"pauseId": lab.st("/maintenance/pauseId"), "boatMachineId": b2["BOAT_MACHINE_ID"], "generation": p3["generation"], "sha256": p3["sha256"]}}));
+    lab.ok("pause --reconcile");
+    assert_eq!(lab.prepare_renewal()["sandboxId"], b2["BOAT_MACHINE_ID"]);
 
-    lab.ok(&["start"]);
-    lab.ok(&["bindings", "--approved-private-deployment", "--issue-key"]);
-    let second_bindings = lab.bindings();
-    assert_eq!(second_bindings["BOAT_PORT_AUTH"], "synthetic-cookie:gen17");
-    for field in ["BOAT_MACHINE_ID", "BOAT_API_KEY", "RUNTIME_TOKEN"] {
-        assert_ne!(first_bindings[field], second_bindings[field]);
-    }
-    for field in [
-        "OMB_CLOUD_MACHINE_ID",
-        "OMB_CLOUD_BOOTSTRAP_SECRET",
-        "OWNER_KEY",
-        "EXPORT_KEY",
-        "PUBLIC_ORIGIN",
-        "BOOKMARK_ORIGIN",
-    ] {
-        assert_eq!(first_bindings[field], second_bindings[field]);
-    }
-    let activate = ["activate", "--vault", lab.vault()];
-    lab.fails(&activate, "HTTP 409");
-    assert_eq!(lab.provider()["paused"], true);
-    lab.provider_change(|p| p["workerMachine"] = second_bindings["BOAT_MACHINE_ID"].clone());
-    lab.ok(&activate);
-    assert_eq!(lab.provider()["paused"], false);
-
-    let maintenance_pin = lab.snapshot(3, Some(&second_pin), "on-replacement");
-    lab.ok(&export);
-    lab.ok(&["pause", "--refresh"]);
-    let pause = lab.settings()["maintenance"]["pauseId"].clone();
-    lab.provider_change(|p| {
-        p["paused"] = json!(false);
-        p["acceptedActivation"] = json!({
-            "pauseId": pause,
-            "boatMachineId": second_bindings["BOAT_MACHINE_ID"],
-            "generation": maintenance_pin["generation"],
-            "sha256": maintenance_pin["sha256"],
-        });
-    });
-    lab.ok(&["pause", "--reconcile"]);
-    assert_eq!(
-        lab.prepare_renewal()["sandboxId"],
-        second_bindings["BOAT_MACHINE_ID"]
-    );
-}
-
-#[test]
-fn fenced_recovery_records_app_origin_before_install_and_reuses_it_on_retry() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let original = lab.settings();
-    let recover = lab.install_args("recover");
-    let opt_in = [recover.as_slice(), &["--app-origin", APP_ORIGIN]].concat();
-    lab.fails(&opt_in, "fence the old writer");
-    assert_eq!(lab.settings(), original);
-
+    let lab = Lab::ready();
+    lab.flow_r("err: @rec --app-origin $A => fence the old writer");
     let pin = lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    let fenced = lab.settings();
-    let invalid = [
-        recover.as_slice(),
-        &["--app-origin", "https://invalid.test"],
-    ]
-    .concat();
-    lab.fails(&invalid, "invalid appOrigin");
-    lab.provider_change(|p| p["hideStopReadback"] = json!(true));
-    lab.fails(&opt_in, "old writer fence is unconfirmed");
-    lab.provider_change(|p| p["hideStopReadback"] = json!(false));
-    let archive = lab.operator.join("archives/1.ombv");
-    let ciphertext = fs::read(&archive).unwrap();
-    fs::write(&archive, b"corrupted synthetic archive").unwrap();
-    lab.fails(
-        &opt_in,
-        "encrypted head payload does not match the independent pin",
+    lab.flow("ok: @exp | ok: @fnc");
+    let fenced = lab.state();
+    lab.flow_r("err: @rec --app-origin https://invalid.test => invalid appOrigin\np: hideStopReadback=true | err: @rec --app-origin $A => old writer fence is unconfirmed");
+    let arc = lab.op("archives/1.ombv");
+    let ct = fs::read(&arc).unwrap();
+    fs::write(&arc, b"corrupted synthetic archive").unwrap();
+    lab.err(
+        "@rec --app-origin $A",
+        "encrypted head payload does not match",
     );
-    fs::write(&archive, ciphertext).unwrap();
-    assert_eq!(lab.settings(), fenced);
-    assert_eq!(lab.count("boat:new"), 1);
-
-    lab.provider_change(|p| p["limits"]["canStart"] = json!(false));
-    lab.fails(&opt_in, "cannot confirm a zero-dollar personal start");
-    let planned = lab.settings();
+    fs::write(&arc, ct).unwrap();
+    assert!(lab.state() == fenced && lab.count("boat:new") == 1);
+    lab.flow("p: /limits/canStart=false | err: @rec --app-origin $A => cannot confirm a zero-dollar personal start");
+    let pl = lab.state();
+    let mut exp_s = fenced["settings"].clone();
+    exp_s["appOrigin"] = json!(APP);
     assert_ne!(
-        planned["machine"]["incarnation"],
+        pl["machine"]["incarnation"],
         fenced["machine"]["incarnation"]
     );
-    assert_eq!(planned["machine"]["phase"], "planned");
-    assert_eq!(planned["machine"]["restore"], pin);
-    let mut expected = fenced["settings"].clone();
-    expected["appOrigin"] = json!(APP_ORIGIN);
-    assert_eq!(planned["settings"], expected);
-    for field in ["home", "maintenance", "fenced"] {
-        assert_eq!(planned[field], fenced[field]);
-    }
-    assert_eq!(lab.count("boat:new"), 1);
-
-    let conflict = [
-        recover.as_slice(),
-        &["--app-origin", "https://other.example.com"],
-    ]
-    .concat();
-    lab.fails(&conflict, "does not match the journaled appOrigin");
-    assert_eq!(lab.settings(), planned);
-    lab.provider_change(|p| {
-        p["limits"]["canStart"] = json!(true);
-        p["failRestore"] = json!(true);
-    });
-    lab.fails(&opt_in, "restore did not publish");
-    lab.provider_change(|p| p["failRestore"] = json!(false));
-    lab.ok(&recover);
-    lab.ok(&opt_in);
-    lab.assert_app_config("bx_sample2", Some(APP_ORIGIN));
-    assert_eq!(
-        lab.settings()["machine"]["incarnation"],
-        planned["machine"]["incarnation"]
-    );
-    assert_eq!(lab.count("boat:new"), 2);
-    lab.ok(&["start"]);
-    lab.ok(&["bindings", "--approved-private-deployment", "--issue-key"]);
-    let bindings = lab.bindings();
-    assert_eq!(bindings["PUBLIC_ORIGIN"], CONTROL_ORIGIN);
-    assert_eq!(bindings["BOOKMARK_ORIGIN"], APP_ORIGIN);
-    lab.provider_change(|p| p["workerMachine"] = bindings["BOAT_MACHINE_ID"].clone());
-    lab.ok(&["activate", "--vault", lab.vault()]);
-}
-
-#[test]
-fn pending_conflicting_and_snapshotless_stops_never_authorize_replacement() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    let fence = ["fence", "--vault", lab.vault()];
-    lab.provider_change(|p| p["pendingStop"] = json!(true));
-    lab.fails(&fence, "completed Boat snapshot is unconfirmed");
-
-    for (field, bad) in [
-        ("snapshotAvailable", json!(false)),
-        ("stop", json!({"status":"pending"})),
-        ("stop", json!({"status":"failing"})),
-        ("stop", json!({"status":"unknown"})),
-        ("stop", json!({"status":"completed","forced":true})),
-        ("stop", Value::Null),
-        ("stoppedAt", Value::Null),
-        ("archiveAfter", json!("2026-03-01T04:40:00Z")),
-        ("dataExpiredAt", json!("2026-03-01T04:40:00Z")),
-    ] {
-        lab.provider_change(|p| {
-            let machine = &mut p["machines"][0];
-            mark_stopped(machine);
-            machine["dataExpiredAt"] = Value::Null;
-            machine[field] = bad;
-        });
-        lab.fails(&fence, "completed Boat snapshot is unconfirmed");
-        lab.fails(&lab.install_args("recover"), "fence the old writer");
-        assert_eq!(lab.count("boat:new"), 1);
-    }
-
-    lab.provider_change(|p| {
-        let machine = &mut p["machines"][0];
-        mark_stopped(machine);
-        machine["dataExpiredAt"] = Value::Null;
-    });
-    lab.ok(&fence);
-    let recover = lab.install_args("recover");
-    lab.provider_change(|p| p["limits"]["canStart"] = json!(false));
-    lab.fails(&recover, "cannot confirm a zero-dollar personal start");
-    let planned = lab.settings();
-    let late = [recover.as_slice(), &["--app-origin", APP_ORIGIN]].concat();
-    lab.fails(&late, "select --app-origin before a replacement is planned");
-    assert_eq!(lab.settings(), planned);
-    assert_eq!(lab.count("boat:new"), 1);
-    lab.provider_change(|p| p["limits"]["canStart"] = json!(true));
-    lab.ok(&recover);
-    lab.ok(&recover);
-    lab.assert_app_config("bx_sample2", None);
-    assert!(lab.settings()["settings"].get("appOrigin").is_none());
-    assert_eq!(lab.count("boat:new"), 2);
-    assert_eq!(lab.count("boat:stop"), 1);
-}
-
-#[test]
-fn recovery_requires_a_complete_successful_exec_receipt_and_matching_vault_digest() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    let recover = lab.install_args("recover");
-    let runtime = lab.root.path().join("bx_sample2/omb");
-    let staged_vault = runtime.join("restore-stage/omb-vault");
-    let trusted_vault = fs::read(&lab.vault).unwrap();
-    let raw_digest = format!(
-        "{:x}  /home/user/omb/restore-stage/omb-vault",
-        Sha256::digest(&trusted_vault)
-    );
-    lab.provider_change(|p| p["corruptStagedVault"] = json!(true));
-    lab.fails(&recover, "root-owned Vault executable does not match");
-    assert_ne!(fs::read(&staged_vault).unwrap(), trusted_vault);
-    lab.provider_change(|p| p["corruptStagedVault"] = json!(false));
-
-    let invalid = "invalid Boat exec receipt";
-    let failed = "Boat exec receipt did not confirm command success";
-    let truncated = "Boat exec receipt shows truncated output";
-    for (reply, message) in [
-        (json!({"raw": "{fixture diagnostic"}), invalid),
-        (json!({"raw": raw_digest}), invalid),
-        (json!({"omit": ["success"]}), invalid),
-        (json!({"omit": ["signal"]}), invalid),
-        (
-            json!({"fields": {"stdout": ["fixture diagnostic"]}}),
-            invalid,
-        ),
-        (json!({"fields": {"exitCode": null}}), invalid),
-        (json!({"fields": {"success": false}}), failed),
-        (json!({"fields": {"exitCode": 7}}), failed),
-        (json!({"fields": {"timedOut": true}}), failed),
-        (json!({"fields": {"launcherFailed": true}}), failed),
-        (json!({"fields": {"oomKilled": true}}), failed),
-        (json!({"fields": {"signal": "SIGTERM"}}), failed),
-        (json!({"fields": {"stdoutTruncated": true}}), truncated),
-        (json!({"fields": {"stderrTruncated": true}}), truncated),
-        (
-            json!({"fields": {"stdout": "a".repeat(1025)}}),
-            "Boat command reply exceeded its receipt limit",
-        ),
-        (json!({"status": 1}), "Boat runtime command failed"),
-    ] {
-        lab.provider_change(|p| p["execReceipts"] = json!({"sudo sha256sum": reply}));
-        let output = lab.fails(&recover, message);
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture diagnostic"));
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture diagnostic"));
-        assert_eq!(fs::read(&staged_vault).unwrap(), trusted_vault);
-        assert!(lab.settings()["machine"]["restore_parent"].is_null());
-        assert!(!runtime.join("data").exists());
-    }
-    assert_eq!(lab.count("vault:restore:bx_sample2"), 0);
-    assert_eq!(lab.count("vault:publish:bx_sample2"), 0);
-    lab.fails(&["start"], "incomplete");
-
-    lab.provider_change(|p| {
-        p["execReceipts"] = json!({
-            "sudo sha256sum": {"fields": {"stderr": "a".repeat(1025)}}
-        });
-    });
-    lab.ok(&recover);
-    assert_eq!(lab.count("boat:new"), 2);
-    assert_eq!(lab.count("vault:restore:bx_sample2"), 1);
-    assert_eq!(lab.count("vault:publish:bx_sample2"), 1);
-}
-
-#[test]
-fn runtime_start_requires_a_successful_exec_receipt_and_accepts_output() {
-    let lab = Lab::new();
-    lab.ok(&lab.install_args("install"));
-    lab.provider_change(|p| {
-        p["execReceipts"] = json!({"omb-runtime": {"fields": {"success": false}}});
-    });
-    let output = lab.fails(
-        &["start"],
-        "Boat exec receipt did not confirm command success",
-    );
+    assert!(pl["settings"] == exp_s && pl["machine"]["phase"] == "planned");
     assert!(
-        !String::from_utf8_lossy(&output.stderr).contains("fixture runtime startup diagnostic")
+        pl["machine"]["restore"] == pin
+            && "home maintenance fenced"
+                .split(' ')
+                .all(|k| pl[k] == fenced[k])
     );
-    assert_eq!(lab.settings()["machine"]["phase"], "installed");
-    assert_eq!(lab.count("https:/api/health"), 0);
-
-    lab.provider_change(|p| p["execReceipts"] = json!({}));
-    let output = lab.ok(&["start"]);
-    assert_eq!(output.stdout, b"Private Home readiness verified.\n");
-    assert!(output.stderr.is_empty());
-    assert_eq!(lab.settings()["machine"]["phase"], "ready");
-    assert_eq!(lab.count("https:/api/health"), 1);
+    lab.flow_r("cnt: boat:new=1 | err: @rec --app-origin https://other.example.com => does not match the journaled appOrigin");
+    lab.flow("p: /limits/canStart=true failRestore=true | err: @rec --app-origin $A => restore did not publish | p: failRestore=false | ok: @rec | ok: @rec --app-origin $A | cnt: boat:new=2 | ok: start | ok: @bind");
+    lab.assert_app_config("bx_sample2", Some(APP));
+    let b = lab.bindings();
+    assert_eq!(lab.st("/machine/incarnation"), pl["machine"]["incarnation"]);
+    assert!(b["PUBLIC_ORIGIN"] == CONTROL && b["BOOKMARK_ORIGIN"] == APP);
+    lab.pset(json!({"workerMachine": b["BOAT_MACHINE_ID"]}));
+    lab.ok("@act");
 }
 
 #[test]
-fn lost_restore_reply_reconciles_the_verified_stage_before_publication() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    let recover = lab.install_args("recover");
-    lab.provider_change(|p| p["lostRestoreReply"] = json!(true));
-    lab.fails(
-        &recover,
-        "could not reconcile the root-owned restore staging path",
+fn recovery_exec_receipts_and_stage_reconciliation() {
+    let (lab, _) = Lab::fenced("synthetic-write");
+    let (rt, vault) = (lab.rp("bx_sample2/omb"), lab.rp("bin/vault"));
+    let (staged, trusted) = (
+        rt.join("restore-stage/omb-vault"),
+        fs::read(&vault).unwrap(),
     );
-    let runtime = lab.root.path().join("bx_sample2/omb");
-    assert!(!runtime.join("data").exists());
-    lab.fails(&["start"], "incomplete");
-    lab.provider_change(|p| {
-        p["lostRestoreReply"] = json!(false);
-        p["hideRestoredTree"] = json!(false);
-    });
+    let raw = format!("{}  /home/user/omb/restore-stage/omb-vault", sha(&vault));
+    lab.flow(
+        "p: corruptStagedVault=true | err: @rec => root-owned Vault executable does not match",
+    );
+    assert_ne!(fs::read(&staged).unwrap(), trusted);
+    lab.flow("p: corruptStagedVault=false");
+    let inv = "invalid Boat exec receipt";
+    let fail = "Boat exec receipt did not confirm command success";
+    let trunc = "Boat exec receipt shows truncated output";
+    let cases = json!([
+        [{"raw": "{fixture diagnostic"}, inv], [{"raw": raw}, inv], [{"omit": ["success"]}, inv], [{"omit": ["signal"]}, inv],
+        [{"fields": {"stdout": ["fixture diagnostic"]}}, inv], [{"fields": {"exitCode": null}}, inv],
+        [{"fields": {"success": false}}, fail], [{"fields": {"exitCode": 7}}, fail], [{"fields": {"timedOut": true}}, fail],
+        [{"fields": {"launcherFailed": true}}, fail], [{"fields": {"oomKilled": true}}, fail], [{"fields": {"signal": "SIGTERM"}}, fail],
+        [{"fields": {"stdoutTruncated": true}}, trunc], [{"fields": {"stderrTruncated": true}}, trunc],
+        [{"fields": {"stdout": "a".repeat(1025)}}, "Boat command reply exceeded its receipt limit"], [{"status": 1}, "Boat runtime command failed"],
+    ]);
+    for row in cases.as_array().unwrap() {
+        lab.pset(json!({"execReceipts": {"sudo sha256sum": row[0]}}));
+        let msg = format!("{} !fixture diagnostic", row[1].as_str().unwrap());
+        lab.err("@rec", &msg);
+        assert!(fs::read(&staged).unwrap() == trusted && !rt.join("data").exists());
+        assert!(lab.st("/machine/restore_parent").is_null());
+    }
+    lab.flow(
+        "cnt: vault:restore:bx_sample2=0 vault:publish:bx_sample2=0 | err: start => incomplete",
+    );
+    lab.pset(json!({"execReceipts": {"sudo sha256sum": {"fields": {"stderr": "a".repeat(1025)}}}}));
+    lab.flow("ok: @rec | cnt: boat:new=2 vault:restore:bx_sample2=1 vault:publish:bx_sample2=1");
 
-    let stage = runtime.join("restore-stage");
-    let original = runtime.join("original-stage");
-    fs::rename(&stage, &original).unwrap();
+    let (lab, _) = Lab::fenced("synthetic-write");
+    let rt = lab.rp("bx_sample2/omb");
+    lab.flow("p: lostRestoreReply=true | err: @rec => could not reconcile the root-owned restore staging path | err: start => incomplete | p: lostRestoreReply=false hideRestoredTree=false");
+    assert!(!rt.join("data").exists());
+    let (stage, orig) = (rt.join("restore-stage"), rt.join("original-stage"));
+    fs::rename(&stage, &orig).unwrap();
     fs::create_dir(&stage).unwrap();
-    lab.fails(
-        &recover,
-        "staging directory changed since the pinned restore intent",
-    );
-    assert_eq!(lab.count("vault:restore:bx_sample2"), 1);
-    assert_eq!(lab.count("vault:publish:bx_sample2"), 0);
-    fs::rename(&stage, runtime.join("different-stage")).unwrap();
-    fs::rename(&original, &stage).unwrap();
-
-    lab.provider_change(|p| p["failPublish"] = json!(true));
-    lab.fails(&recover, "restore publication is unresolved");
-    let data = stage.join("data");
-    let verified = stage.join("verified-data");
-    fs::rename(&data, &verified).unwrap();
+    lab.flow("err: @rec => staging directory changed since the pinned restore intent | cnt: vault:restore:bx_sample2=1 vault:publish:bx_sample2=0");
+    fs::rename(&stage, rt.join("different-stage")).unwrap();
+    fs::rename(&orig, &stage).unwrap();
+    lab.flow("p: failPublish=true | err: @rec => restore publication is unresolved");
+    let (data, ver) = (stage.join("data"), stage.join("verified-data"));
+    fs::rename(&data, &ver).unwrap();
     fs::create_dir(&data).unwrap();
-    lab.fails(
-        &recover,
-        "staged data identity differs from the verified restore",
-    );
-    assert!(!runtime.join("data").exists());
-    assert_eq!(lab.count("vault:publish:bx_sample2"), 0);
+    lab.flow("err: @rec => staged data identity differs from the verified restore | cnt: vault:publish:bx_sample2=0");
+    assert!(!rt.join("data").exists());
     fs::rename(&data, stage.join("different-data")).unwrap();
-    fs::rename(&verified, &data).unwrap();
-    lab.provider_change(|p| p["failPublish"] = json!(false));
-
-    lab.ok(&recover);
-    lab.ok(&recover);
-    assert_eq!(lab.count("vault:restore:bx_sample2"), 1);
-    assert_eq!(lab.count("vault:publish:bx_sample2"), 1);
-    assert_eq!(
-        fs::read_to_string(runtime.join("data/marker")).unwrap(),
-        "synthetic-write"
-    );
+    fs::rename(&ver, &data).unwrap();
+    lab.flow("p: failPublish=false | ok2: @rec | cnt: vault:restore:bx_sample2=1 vault:publish:bx_sample2=1");
+    let marker = fs::read_to_string(rt.join("data/marker")).unwrap();
+    assert_eq!(marker, "synthetic-write");
 }
 
 #[test]
-fn lost_activation_reply_reconciles_the_receipt_after_worker_progress() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    let first = lab.snapshot(1, None, "synthetic-write");
-    let export = ["export", "--vault", lab.vault()];
-    lab.ok(&export);
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    lab.ok(&lab.install_args("recover"));
-    lab.ok(&["start"]);
-    lab.issue();
-
-    let activate = ["activate", "--vault", lab.vault()];
-    lab.provider_change(|p| p["lostActivationReply"] = json!(true));
-    lab.fails(&activate, "private HTTPS request failed");
-    lab.provider_change(|p| {
-        p["lostActivationReply"] = json!(false);
-        mark_stopped(&mut p["machines"][1]);
-    });
+fn pause_and_activation_reconciliation() {
+    let (lab, first) = Lab::recovered();
+    lab.flow("p: lostActivationReply=true | err: @act => private HTTPS request failed | p: lostActivationReply=false @stop1");
     lab.snapshot(2, Some(&first), "worker-advanced");
-    lab.ok(&export);
-    assert_eq!(lab.settings()["machine"]["activation"], "pending");
-
-    let committed = lab.provider();
-    let receipt = &committed["acceptedActivation"];
-    for (field, wrong) in [
-        ("boatMachineId", json!("bx_other")),
-        ("pauseId", json!("f0000000000000000000000000000001")),
-        ("generation", json!(2)),
-        ("sha256", json!("a".repeat(64))),
-    ] {
-        let mut mismatched = receipt.clone();
-        mismatched[field] = wrong;
-        lab.provider_change(|p| p["statusReceipt"] = mismatched);
-        lab.fails(&activate, "status did not confirm the saved activation");
-        assert_eq!(lab.settings()["machine"]["activation"], "pending");
-        lab.set_provider(&committed);
+    lab.flow("ok: @exp | st: /machine/activation=pending");
+    let committed = lab.prov();
+    for patch in "boatMachineId=bx_other|pauseId=f0000000000000000000000000000001|generation=2|sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".split('|') {
+        let mut m = committed["acceptedActivation"].clone();
+        apply_spec(&mut m, patch);
+        lab.pset(json!({"statusReceipt": m}));
+        lab.flow("err: @act => status did not confirm the saved activation | st: /machine/activation=pending");
+        lab.set_prov(&committed);
     }
-    for (field, wrong) in [
-        ("omitStatusReceipt", json!(true)),
-        ("statusReceipt", Value::Null),
-        ("statusGeneration", json!(0)),
-        ("omitStatusBoatMachineId", json!(true)),
-        ("statusBoatMachineId", Value::Null),
-        ("statusBoatMachineId", json!("bx_other")),
-    ] {
-        lab.provider_change(|p| p[field] = wrong);
-        lab.fails(&activate, "status did not confirm the saved activation");
-        assert_eq!(lab.settings()["machine"]["activation"], "pending");
-        lab.set_provider(&committed);
+    let bad_st = "omitStatusReceipt=true statusReceipt=null statusGeneration=0 omitStatusBoatMachineId=true statusBoatMachineId=null statusBoatMachineId=bx_other";
+    for p in bad_st.split(' ') {
+        lab.flow_r(&format!(
+            "p: {p} | err: @act => status did not confirm the saved activation"
+        ));
     }
+    lab.flow("ok2: @act | st: /machine/activation=confirmed | cnt: https:/_omb/activate=1 worker:activated=1");
 
-    lab.ok(&activate);
-    lab.ok(&activate);
-    assert_eq!(lab.settings()["machine"]["activation"], "confirmed");
-    assert_eq!(lab.count("https:/_omb/activate"), 1);
-    assert_eq!(lab.count("worker:activated"), 1);
+    let (lab, _) = Lab::recovered();
+    lab.flow("p: dropActivationRequest=true | err: @act => private HTTPS request failed | pr: /paused=true | st: /machine/activation=pending | p: dropActivationRequest=false | ok: @act | st: /machine/activation=confirmed | cnt: https:/_omb/activate=2 https:/_omb/pause=1 worker:activated=1");
+
+    let (lab, _) = Lab::recovered();
+    lab.flow("p: allowMissingPauseId=true lostActivationReply=true | err: @act => private HTTPS request failed");
+    lab.flow_r("s: /machine/activation_request/pauseId=f0000000000000000000000000000001 | err: @act => does not match the recorded pause | cnt: https:/_omb/activate=1");
+    lab.pset(json!({"paused": true, "pauseRevision": 2, "pauseId": "00000000000000000000000000000002", "statusReceipt": lab.pr("/acceptedActivation"), "lostActivationReply": false}));
+    lab.flow("err: @act => HTTP 503 | pr: /paused=true | st: /machine/activation=pending | cnt: worker:activated=1 | err: pause => activation is unresolved | cnt: https:/_omb/pause=1 | ok: pause --refresh | ok: @act | pr: /paused=false | cnt: worker:activated=2");
+    assert_eq!(lab.pr("/acceptedActivation/pauseId"), lab.pr("/pauseId"));
+    lab.flow("p: paused=true pauseRevision=4 pauseId=00000000000000000000000000000004 | err: @act => status did not confirm the saved activation | pr: /paused=true | cnt: https:/_omb/activate=3 worker:activated=2");
+
+    let (lab, _) = Lab::exported("synthetic-write");
+    lab.flow("p: lostPauseReply=true | err: pause => private HTTPS request failed | p: lostPauseReply=false invalidPauseId=true | err: pause => invalid Worker pause ID | p: invalidPauseId=false | ok2: pause | cnt: https:/_omb/pause=3");
+    let pause = lab.pr("/pauseId");
+    lab.flow("ok: @fnc | ok: @rec | ok: start | issue | ok: @act | err: pause => already confirmed activation | cnt: https:/_omb/pause=3");
+    assert_eq!(lab.pr("/acceptedActivation/pauseId"), pause);
+
+    let (lab, _) = Lab::exported("synthetic-write");
+    lab.flow("p: lostPauseReply=true | err: pause => private HTTPS request failed | p: lostPauseReply=false paused=false | err: pause => pause outcome is unresolved while the Worker is active | err: @fnc => pause outcome is unresolved while the Worker is active | cnt: https:/_omb/pause=1 key:revoke=0 boat:stop=0");
+
+    let (lab, _) = Lab::fenced("synthetic-write");
+    lab.flow("s: !maintenance | err: @rec => record a Worker pause | cnt: boat:new=1 | ok: pause | ok: @rec | ok: start | issue | s: /machine/activation=pending /machine/!activation_request | err: @act => legacy activation | cnt: https:/_omb/activate=0 | ok: pause --refresh | ok: @act");
 }
 
 #[test]
-fn pending_activation_can_retry_while_the_original_pause_is_current() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    lab.ok(&lab.install_args("recover"));
-    lab.ok(&["start"]);
-    lab.issue();
-
-    let activate = ["activate", "--vault", lab.vault()];
-    lab.provider_change(|p| p["dropActivationRequest"] = json!(true));
-    lab.fails(&activate, "private HTTPS request failed");
-    assert_eq!(lab.provider()["paused"], true);
-    assert_eq!(lab.settings()["machine"]["activation"], "pending");
-
-    lab.provider_change(|p| p["dropActivationRequest"] = json!(false));
-    lab.ok(&activate);
-    assert_eq!(lab.settings()["machine"]["activation"], "confirmed");
-    assert_eq!(lab.count("https:/_omb/activate"), 2);
-    assert_eq!(lab.count("https:/_omb/pause"), 1);
-    assert_eq!(lab.count("worker:activated"), 1);
-}
-
-#[test]
-fn delayed_activation_cannot_clear_a_newer_pause() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    lab.ok(&lab.install_args("recover"));
-    lab.ok(&["start"]);
-    lab.issue();
-
-    let activate = ["activate", "--vault", lab.vault()];
-    lab.provider_change(|p| {
-        p["allowMissingPauseId"] = json!(true);
-        p["lostActivationReply"] = json!(true);
-    });
-    lab.fails(&activate, "private HTTPS request failed");
-    let recorded = lab.settings();
-    let mut conflicting = recorded.clone();
-    conflicting["machine"]["activation_request"]["pauseId"] =
-        json!("f0000000000000000000000000000001");
-    private_json(&lab.operator.join("state.json"), &conflicting);
-    lab.fails(&activate, "does not match the recorded pause");
-    assert_eq!(lab.count("https:/_omb/activate"), 1);
-    private_json(&lab.operator.join("state.json"), &recorded);
-
-    lab.provider_change(|p| {
-        p["paused"] = json!(true);
-        p["pauseRevision"] = json!(2);
-        p["pauseId"] = json!("00000000000000000000000000000002");
-        p["statusReceipt"] = p["acceptedActivation"].clone();
-        p["lostActivationReply"] = json!(false);
-    });
-    lab.fails(&activate, "HTTP 503");
-    assert_eq!(lab.provider()["paused"], true);
-    assert_eq!(lab.settings()["machine"]["activation"], "pending");
-    assert_eq!(lab.count("worker:activated"), 1);
-    lab.fails(&["pause"], "activation is unresolved");
-    assert_eq!(lab.count("https:/_omb/pause"), 1);
-
-    lab.ok(&["pause", "--refresh"]);
-    lab.ok(&activate);
-    assert_eq!(lab.provider()["paused"], false);
-    assert_eq!(
-        lab.provider()["acceptedActivation"]["pauseId"],
-        lab.provider()["pauseId"]
-    );
-    assert_eq!(lab.count("worker:activated"), 2);
-    lab.provider_change(|p| {
-        p["paused"] = json!(true);
-        p["pauseRevision"] = json!(4);
-        p["pauseId"] = json!("00000000000000000000000000000004");
-    });
-    lab.fails(&activate, "status did not confirm the saved activation");
-    assert_eq!(lab.provider()["paused"], true);
-    assert_eq!(lab.count("https:/_omb/activate"), 3);
-    assert_eq!(lab.count("worker:activated"), 2);
-}
-
-#[test]
-fn interrupted_pause_receipt_is_reacquired_before_fencing_and_reused_on_retry() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.provider_change(|p| p["lostPauseReply"] = json!(true));
-    lab.fails(&["pause"], "private HTTPS request failed");
-
-    lab.provider_change(|p| {
-        p["lostPauseReply"] = json!(false);
-        p["invalidPauseId"] = json!(true);
-    });
-    lab.fails(&["pause"], "invalid Worker pause ID");
-    lab.provider_change(|p| p["invalidPauseId"] = json!(false));
-    lab.ok(&["pause"]);
-    lab.ok(&["pause"]);
-    let pause = lab.provider()["pauseId"].clone();
-    assert_eq!(lab.count("https:/_omb/pause"), 3);
-
-    lab.ok(&["fence", "--vault", lab.vault()]);
-    lab.ok(&lab.install_args("recover"));
-    lab.ok(&["start"]);
-    lab.issue();
-    lab.ok(&["activate", "--vault", lab.vault()]);
-    lab.fails(&["pause"], "already confirmed activation");
-    assert_eq!(lab.count("https:/_omb/pause"), 3);
-    assert_eq!(lab.provider()["acceptedActivation"]["pauseId"], pause);
-}
-
-#[test]
-fn lost_pause_reply_does_not_repause_an_active_worker() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.provider_change(|p| p["lostPauseReply"] = json!(true));
-    lab.fails(&["pause"], "private HTTPS request failed");
-
-    lab.provider_change(|p| {
-        p["lostPauseReply"] = json!(false);
-        p["paused"] = json!(false);
-    });
-    lab.fails(
-        &["pause"],
-        "pause outcome is unresolved while the Worker is active",
-    );
-    lab.fails(
-        &["fence", "--vault", lab.vault()],
-        "pause outcome is unresolved while the Worker is active",
-    );
-    assert_eq!(lab.count("https:/_omb/pause"), 1);
-    assert_eq!(lab.count("key:revoke"), 0);
-    assert_eq!(lab.count("boat:stop"), 0);
-}
-
-#[test]
-fn old_fenced_journal_requires_a_fresh_pause_receipt() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "synthetic-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.ok(&["fence", "--vault", lab.vault()]);
-
-    let mut legacy = lab.settings();
-    legacy.as_object_mut().unwrap().remove("maintenance");
-    private_json(&lab.operator.join("state.json"), &legacy);
-    lab.fails(&lab.install_args("recover"), "record a Worker pause");
-    assert_eq!(lab.count("boat:new"), 1);
-    lab.ok(&["pause"]);
-    lab.ok(&lab.install_args("recover"));
-    lab.ok(&["start"]);
-    lab.issue();
-
-    let mut legacy = lab.settings();
-    legacy["machine"]["activation"] = json!("pending");
-    legacy["machine"]
-        .as_object_mut()
-        .unwrap()
-        .remove("activation_request");
-    private_json(&lab.operator.join("state.json"), &legacy);
-    let activate = ["activate", "--vault", lab.vault()];
-    lab.fails(&activate, "legacy activation");
-    assert_eq!(lab.count("https:/_omb/activate"), 0);
-    lab.ok(&["pause", "--refresh"]);
-    lab.ok(&activate);
-}
-
-#[test]
-fn missing_writer_requires_explicit_matching_permanent_loss_evidence() {
-    let lab = Lab::new();
-    lab.start_fixture();
-    lab.snapshot(1, None, "last-accepted-write");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    lab.provider_change(|p| {
-        p["machines"][0]["state"] = json!("error");
-        p["machines"][0]["missing"] = json!(true);
-    });
-    let args = ["fence", "--vault", lab.vault()];
-    lab.fails(&args, "missing sandbox is insufficient");
-    assert_eq!(lab.count("key:revoke"), 0);
-
-    let proof_file = lab.root.path().join("loss.json");
-    let mut proof = json!({
-        "machineId": "bx_other", "providerReference": "synthetic-ticket",
-        "writerPermanentlyUnavailable": true,
-    });
-    private_json(&proof_file, &proof);
-    let args = [
-        "fence",
-        "--vault",
-        lab.vault(),
-        "--loss-proof",
-        proof_file.to_str().unwrap(),
-    ];
-    lab.fails(&args, "does not establish");
-    proof["machineId"] = json!("bx_sample1");
-    private_json(&proof_file, &proof);
-    lab.ok(&args);
-    assert_eq!(lab.count("boat:stop"), 0);
-    lab.ok(&lab.install_args("recover"));
-    assert_eq!(
-        fs::read_to_string(lab.root.path().join("bx_sample2/omb/data/marker")).unwrap(),
-        "last-accepted-write"
-    );
-}
-
-fn summary(output: Output, success: bool) -> Value {
-    assert_eq!(
-        output.status.code(),
-        Some(if success { 0 } else { 1 }),
-        "{output:?}"
-    );
-    assert!(output.stderr.is_empty());
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(text.lines().count(), 1);
-    for marker in [
-        "private-",
-        "https:",
-        "boat_live",
-        "synthetic",
-        "pauseId",
-        "exportKey",
-        "vault.key",
-    ] {
-        assert!(!text.contains(marker));
-    }
-    let report: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(report["v"], 1);
-    assert_eq!(report["ok"], success);
-    report
-}
-
-#[test]
-fn check_monitors_awake_and_asleep_without_wake_or_writes() {
-    let lab = signed_home();
-    let before = lab.settings();
-    let calls = lab.root.path().join("calls");
+fn check_monitoring_expiry_chain_audit_and_fail_closed() {
+    let lab = Lab::signed();
+    let (before, calls) = (lab.state(), lab.rp("calls"));
     fs::write(&calls, "").unwrap();
-    let awake = summary(lab.cli(&["check"]), true);
-    assert_eq!(awake["home"]["diskFreePercent"], 60.0);
-    assert_eq!(awake["home"]["isolation"]["box"], "bwrap");
-    assert_eq!(awake["worker"]["machineMatches"], true);
-    assert_eq!(awake["worker"]["lastHomeWake"]["receivedAt"], 456);
-    assert_eq!(awake["worker"]["resumeRequests"], 3);
-    assert_eq!(awake["key"]["status"], "ok");
-    for state in ["stopped", "archived"] {
-        lab.provider_change(|p| {
-            mark_stopped(&mut p["machines"][0]);
-            p["machines"][0]["state"] = json!(state);
-        });
+    lab.flow("chk: ok check => /home/diskFreePercent=60.0 /home/isolation/box=bwrap /worker/machineMatches=true /worker/lastHomeWake/receivedAt=456 /worker/resumeRequests=3 /key/status=ok");
+    let ro = "boat:list boat:network boat:api-key key:list https:/_omb/status";
+    for st in ["stopped", "archived"] {
         fs::write(&calls, "").unwrap();
-        let asleep = summary(lab.cli(&["check"]), true);
-        assert_eq!(asleep["home"], json!({"status":"asleep"}));
-        assert!(
-            fs::read_to_string(&calls)
-                .unwrap()
-                .lines()
-                .all(|c| matches!(
-                    c,
-                    "boat:list"
-                        | "boat:network"
-                        | "boat:api-key"
-                        | "key:list"
-                        | "https:/_omb/status"
-                ))
-        );
+        lab.flow(&format!(
+            "p: @stop0 /machines/0/state={st} | chk: ok check => /home/status=asleep"
+        ));
+        let c = fs::read_to_string(&calls).unwrap();
+        assert!(c.lines().all(|l| ro.split(' ').any(|r| r == l)));
     }
-    lab.provider_change(|p| p["machines"][0]["inboundAllow"] = json!(["0.0.0.0/0"]));
-    assert_eq!(
-        summary(lab.cli(&["check"]), false)["errors"],
-        json!(["boat_network"])
+    lab.flow(
+        r#"p: /machines/0/inboundAllow=["0.0.0.0/0"] | chk: err check => /errors=["boat_network"]"#,
     );
-    assert_eq!(lab.settings(), before);
-}
+    assert_eq!(lab.state(), before);
 
-#[test]
-fn check_warns_on_scoped_key_expiry_and_rejects_mismatches() {
-    let lab = signed_home();
-    lab.provider_change(|p| {
-        mark_stopped(&mut p["machines"][0]);
-        let key = &mut p["keys"][0]["metadata"];
-        let expires = time::OffsetDateTime::now_utc() + time::Duration::hours(35);
-        let date = format!(
-            "{:04}-{:02}-{:02}T{:02}:00:00Z",
-            expires.year(),
-            expires.month() as u8,
-            expires.day(),
-            expires.hour()
-        );
-        key["expiresAt"] = json!(date);
-        key["scope"]["expiresAt"] = json!(date);
-    });
-    let warning = summary(lab.cli(&["check"]), false);
-    assert_eq!(warning["warnings"], json!(["expiring_soon"]));
-    assert_eq!(warning["key"]["daysRemaining"], 2);
-    summary(lab.cli(&["check", "--warn-key-days", "1"]), true);
-    lab.provider_change(|p| p["keys"][0]["metadata"]["expired"] = json!(true));
-    assert_eq!(
-        summary(lab.cli(&["check"]), false)["key"]["status"],
-        "expired"
+    let lab = Lab::signed();
+    let d = utc_plus_hours(35);
+    let s = format!(
+        r#"p: @stop0 /keys/0/metadata/expiresAt={d} /keys/0/metadata/scope/expiresAt={d} | chk: err check => /warnings=["expiring_soon"] /key/daysRemaining=2 | chk: ok check --warn-key-days 1 => /ok=true | p: /keys/0/metadata/expired=true | chk: err check => /key/status=expired | p: /keys/0/metadata/scope/actions=[] statusBoatMachineId=https://private-marker | chk: err check => /errors=["worker_mismatch","key_unavailable"]"#
     );
-    lab.provider_change(|p| {
-        p["keys"][0]["metadata"]["scope"]["actions"] = json!([]);
-        p["statusBoatMachineId"] = json!("https://private-marker");
-    });
-    assert_eq!(
-        summary(lab.cli(&["check"]), false)["errors"],
-        json!(["worker_mismatch", "key_unavailable"])
-    );
-}
+    lab.flow(&s);
 
-#[test]
-fn check_audits_remote_chain_in_isolation_and_never_promotes_a_pin() {
-    let lab = signed_home();
-    lab.provider_change(|p| mark_stopped(&mut p["machines"][0]));
+    let lab = Lab::signed();
+    lab.flow("p: @stop0");
     let pin = lab.snapshot(1, None, "one");
-    lab.ok(&["export", "--vault", lab.vault()]);
-    let audit = || lab.cli(&["check", "--verify-backup", "--vault", lab.vault()]);
-    let verified = summary(audit(), true);
-    assert_eq!(verified["backup"]["localPin"], "current");
+    lab.flow("ok: @exp | chk: ok @audit => /backup/localPin=current");
     lab.snapshot(2, Some(&pin), "two");
-    assert_eq!(summary(audit(), false)["backup"]["localPin"], "behind");
-    fs::write(lab.root.path().join("worker-1"), "corrupt").unwrap();
-    assert_eq!(summary(audit(), false)["backup"]["status"], "failed");
-    assert_eq!(read_json(&lab.operator.join("head.json")), pin);
-    assert!(!lab.operator.join("archives/2.ombv").exists());
-    assert!(!lab.operator.join("pins/2.json").exists());
-    assert_eq!(lab.count("https:/api/cloud/health"), 0);
-}
+    lab.flow("chk: err @audit => /backup/localPin=behind");
+    fs::write(lab.rp("worker-1"), "corrupt").unwrap();
+    lab.flow("chk: err @audit => /backup/status=failed | cnt: https:/api/cloud/health=0");
+    assert_eq!(rjson(&lab.op("head.json")), pin);
+    assert!(!lab.op("archives/2.ombv").exists() && !lab.op("pins/2.json").exists());
 
-const UPGRADE: &str = "ghcr.io/milind-soni/openmausbot-cloud-home:next";
-
-fn upgrade_lab() -> Lab {
-    let lab = signed_home();
+    let lab = Lab::signed();
+    lab.flow(r#"p: omitStatusCounters=true | chk: err check => /worker/reachable=false /errors=["worker_unavailable"] | p: omitStatusCounters=false paused=true | chk: err check => /warnings=["worker_paused"] | p: paused=false statusBoatMachineId=bx_wrong | chk: err @audit => /worker/machineMatches=false | cnt: https:/api/cloud/health=0 https:/_omb/export/head=0 | p: @stop0 !statusBoatMachineId"#);
     lab.snapshot(1, None, "initial");
-    lab.provider_change(|p| p["reportCurrentPauseId"] = json!(true));
-    let path = lab.root.path().join("bx_sample1/omb/runtime.json");
-    let mut config = read_json(&path);
-    config["filesMount"] = json!(true);
-    private_json(&path, &config);
-    fs::write(lab.root.path().join("calls"), "").unwrap();
-    lab
-}
-
-impl Lab {
-    fn upgrade(&self, success: bool) -> Value {
-        summary(
-            self.cli(&[
-                "upgrade-image",
-                "--image",
-                UPGRADE,
-                "--vault",
-                self.vault(),
-                "--confirm-upgrade",
-            ]),
-            success,
-        )
-    }
+    lab.flow("chk: err @audit => /backup/status=failed");
+    assert!(!lab.op("head.json").exists());
+    fs::remove_file(lab.op("operator.lock")).unwrap();
+    summary(lab.run("check"), false);
+    assert!(!lab.op("operator.lock").exists());
 }
 
 #[test]
-fn upgrade_requires_stock_reference_and_confirmation_before_any_io() {
+fn upgrade_image_lifecycle_mounts_rollbacks_and_guards() {
     let lab = Lab::new();
-    let dry = |image| lab.cli(&["upgrade-image", "--image", image, "--vault", lab.vault()]);
-    let before = fs::read(lab.root.path().join("calls")).unwrap();
-    for invalid in [
-        "",
-        "--help",
-        "x;echo",
-        "x\n",
-        "private-marker",
-        "ghcr.io/milind-soni/openmausbot-cloud-home:tag$(whoami)",
-        "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:abc",
-    ] {
-        assert_eq!(summary(dry(invalid), false)["stage"], "validate");
-    }
-    assert_eq!(summary(dry(UPGRADE), true)["dryRun"], true);
-    assert_eq!(fs::read(lab.root.path().join("calls")).unwrap(), before);
-}
-
-#[test]
-fn upgrade_pulls_before_pause_preserves_mounts_and_reconciles_lost_activation() {
-    let lab = upgrade_lab();
-    let root = lab.root.path().join("bx_sample1/omb");
-    let path = root.join("runtime.json");
-    let mut expected = read_json(&path);
-    lab.provider_change(|p| p["lostActivationReply"] = json!(true));
-    let report = lab.upgrade(true);
-    assert_eq!(report["stage"], "complete");
-    assert_eq!(report["paused"], false);
-    assert_eq!(report["backupGeneration"], 2);
-    assert_eq!(lab.settings()["maintenance"]["state"], "resumed");
-    assert_eq!(read_json(&root.join("runtime.json.pre-upgrade")), expected);
-    expected["image"] = json!(format!(
-        "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:{}",
-        "a".repeat(64)
-    ));
-    assert_eq!(read_json(&path), expected);
-    assert_eq!(lab.settings()["machine"]["image"], expected["image"]);
-    assert_eq!(read_json(&lab.operator.join("head.json"))["generation"], 1);
-    let backup = fs::read_dir(lab.operator.join("pre-upgrade"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert_eq!(read_json(&backup.join("2.ombv"))["marker"], "fresh");
-    assert_eq!(read_json(&backup.join("receipt.json"))["generation"], 2);
-    assert!(!lab.operator.join("archives/2.ombv").exists());
-    let calls = fs::read_to_string(lab.root.path().join("calls")).unwrap();
-    let mut lines = calls.lines();
-    for event in [
-        "image:pull",
-        "https:/_omb/pause",
-        "vault:verify",
-        "https:/api/cloud/power/sleep",
-        "https:/_omb/prepare",
-        "https:/_omb/archive",
-        "https:/_omb/thaw",
-        "vault:verify",
-        "image:switch",
-        "runtime:start:bx_sample1",
-        "https:/api/health",
-        "files:checked",
-        "https:/api/cloud/box",
-        "worker:activated",
-    ] {
-        assert!(lines.any(|call| call == event), "missing {event}: {calls}");
-    }
-    assert_eq!(lab.count("data:checked"), 0); // Older image-info omits dataMount.
-    assert_eq!(lab.upgrade(true)["stage"], "already_current");
-    assert_eq!(lab.count("image:switch"), 1);
-    assert_eq!(lab.count("https:/_omb/pause"), 1);
-}
-
-#[test]
-fn upgrade_checks_opted_in_data_mount_after_switch_and_rollback() {
-    let lab = upgrade_lab();
-    let path = lab.root.path().join("bx_sample1/omb/runtime.json");
-    let mut config = read_json(&path);
-    config["dataMount"] = json!(true);
-    private_json(&path, &config);
-    lab.provider_change(|p| p["failNewData"] = json!(true));
-    let report = lab.upgrade(false);
-    assert_eq!(report["stage"], "verify");
-    assert_eq!(report["rollback"], "verified");
-    assert_eq!(lab.count("data:checked"), 2);
-    assert_eq!(read_json(&path), config);
-}
-
-#[test]
-fn upgrade_rolls_back_start_health_isolation_files_and_lost_switch_failures() {
-    for fault in [
-        "failNewStart",
-        "failNewHealth",
-        "failNewIsolation",
-        "failNewFiles",
-        "lostSwitchReply",
-    ] {
-        let lab = upgrade_lab();
-        let config = lab.root.path().join("bx_sample1/omb/runtime.json");
-        let before = fs::read(&config).unwrap();
-        lab.provider_change(|p| p[fault] = json!(true));
-        let report = lab.upgrade(false);
-        assert_eq!(report["rollback"], "verified", "{fault}: {report}");
-        assert_eq!(report["paused"], false);
-        assert_eq!(fs::read(&config).unwrap(), before);
-        assert_eq!(
-            lab.settings()["machine"]["image"],
-            omb_home::CLOUD_HOME_IMAGE
-        );
-        assert_eq!(lab.count("image:rollback"), 1);
-        assert_eq!(lab.count("worker:activated"), 1);
-    }
-}
-
-#[test]
-fn upgrade_stays_paused_on_unverified_backup_or_rollback_and_refuses_a_second_switch() {
-    for fault in ["badCapture", "failRollback", "dropActivationRequest"] {
-        let lab = upgrade_lab();
-        lab.provider_change(|p| {
-            p[fault] = json!(true);
-            p["failNewIsolation"] = json!(fault == "failRollback");
-        });
-        let result = lab.upgrade(false);
-        assert_eq!(result["paused"], true, "{result}");
-        assert_eq!(result["pauseMatches"], true);
-        assert_eq!(
-            result["rollback"],
-            if fault == "failRollback" {
-                "unconfirmed"
-            } else {
-                "not_attempted"
-            }
-        );
-        assert_eq!(lab.count("https:/_omb/thaw"), 1);
-        lab.upgrade(false);
-        assert_eq!(
-            lab.count("image:switch"),
-            usize::from(fault != "badCapture")
-        );
-        assert_eq!(lab.count("https:/_omb/pause"), 1);
-        assert_eq!(lab.count("worker:activated"), 0);
-    }
-}
-
-#[test]
-fn upgrade_refuses_an_unconfirmed_pull_or_changed_machine_before_pausing() {
-    let lab = upgrade_lab();
-    for fault in ["failPull", "digest", "stopDuringPull"] {
-        lab.provider_change(|p| {
-            p["failPull"] = json!(fault == "failPull");
-            if fault == "digest" {
-                p["digest"] = json!("https://private-marker");
-            } else {
-                p.as_object_mut().unwrap().remove("digest");
-            }
-            p["stopDuringPull"] = json!(fault == "stopDuringPull");
-        });
-        assert_eq!(lab.upgrade(false)["stage"], "pull");
-    }
-    assert_eq!(lab.count("https:/_omb/pause"), 0);
-    assert_eq!(lab.count("image:switch"), 0);
-    assert_eq!(lab.count("boat:resume"), 0);
-}
-
-#[test]
-fn check_fails_closed_before_home_reads_and_when_verification_inputs_are_missing() {
-    let lab = signed_home();
-    lab.provider_change(|p| p["paused"] = json!(true));
-    assert_eq!(
-        summary(lab.cli(&["check"]), false)["warnings"],
-        json!(["worker_paused"])
-    );
-    lab.provider_change(|p| {
-        p["paused"] = json!(false);
-        p["statusBoatMachineId"] = json!("bx_wrong");
-    });
-    let args = ["check", "--verify-backup", "--vault", lab.vault()];
-    assert_eq!(
-        summary(lab.cli(&args), false)["worker"]["machineMatches"],
-        false
-    );
-    assert_eq!(lab.count("https:/api/cloud/health"), 0);
-    assert_eq!(lab.count("https:/_omb/export/head"), 0);
-    lab.provider_change(|p| {
-        p.as_object_mut().unwrap().remove("statusBoatMachineId");
-        mark_stopped(&mut p["machines"][0]);
-    });
-    lab.snapshot(1, None, "initial");
-    assert_eq!(summary(lab.cli(&args), false)["backup"]["status"], "failed");
-    assert!(!lab.operator.join("head.json").exists());
-    fs::remove_file(lab.operator.join("operator.lock")).unwrap();
-    summary(lab.cli(&["check"]), false);
-    assert!(!lab.operator.join("operator.lock").exists());
-}
-
-#[test]
-fn confirm_runtime_records_simultaneous_vault_upgrade_and_replays_cleanly() {
-    let lab = Lab::new();
-    let next_runtime = lab.pause_for_runtime_switch();
-    let next_dir = lab.root.path().join("next-vault");
-    fs::create_dir(&next_dir).unwrap();
-    let next_vault = next_dir.join("vault");
-    let mut vault_bytes = fs::read(&lab.vault).unwrap();
-    vault_bytes.extend_from_slice(b"\n# upgraded vault\n");
-    fs::write(&next_vault, &vault_bytes).unwrap();
-    fs::set_permissions(&next_vault, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let live = lab.live_installation();
-    fs::copy(&next_runtime, live.join("bin/omb-runtime")).unwrap();
-    fs::copy(&next_vault, live.join("bin/omb-vault")).unwrap();
-    fs::write(
-        live.join("binaries.sha256"),
-        format!(
-            "{:x}  /home/user/omb/bin/omb-runtime\n{:x}  /home/user/omb/bin/omb-vault\n",
-            Sha256::digest(fs::read(&next_runtime).unwrap()),
-            Sha256::digest(fs::read(&next_vault).unwrap())
-        ),
-    )
-    .unwrap();
-
-    // Without --previous-vault, a changed Vault binary is still rejected.
-    lab.fails(
-        &[
-            "confirm-runtime",
-            "--previous",
-            lab.runtime(),
-            "--runtime",
-            next_runtime.to_str().unwrap(),
+    let before = fs::read(lab.rp("calls")).unwrap();
+    let bad = "|--help|x;echo|x\n|private-marker|ghcr.io/milind-soni/openmausbot-cloud-home:tag$(whoami)|ghcr.io/milind-soni/openmausbot-cloud-home@sha256:abc";
+    let v = lab.rp("bin/vault");
+    for b in bad.split('|') {
+        let out = lab.cli(&[
+            "upgrade-image",
+            "--image",
+            b,
             "--vault",
-            next_vault.to_str().unwrap(),
-            "--confirm-switch",
-        ],
-        "Vault does not match the recorded executable",
-    );
+            v.to_str().unwrap(),
+        ]);
+        assert_eq!(summary(out, false)["stage"], "validate");
+    }
+    lab.flow("chk: ok upgrade-image --image $U --vault $V => /dryRun=true");
+    assert_eq!(fs::read(lab.rp("calls")).unwrap(), before);
 
-    // With --previous-vault, both old and new Vault verify the pin and the upgrade is recorded.
-    let args = [
-        "confirm-runtime",
-        "--previous",
-        lab.runtime(),
-        "--runtime",
-        next_runtime.to_str().unwrap(),
-        "--previous-vault",
-        lab.vault(),
-        "--vault",
-        next_vault.to_str().unwrap(),
-        "--confirm-switch",
-    ];
-    lab.ok(&args);
-    // Exact replay is idempotent.
-    lab.ok(&args);
+    let lab = Lab::upgrade_ready();
+    let rt = lab.rp("bx_sample1/omb");
+    let cfg_path = rt.join("runtime.json");
+    let mut exp = rjson(&cfg_path);
+    lab.flow("p: lostActivationReply=true | chk: ok @upg => /stage=complete /paused=false /backupGeneration=2 | st: /maintenance/state=resumed");
+    assert_eq!(rjson(&rt.join("runtime.json.pre-upgrade")), exp);
+    let dig = "a".repeat(64);
+    exp["image"] = json!(format!(
+        "ghcr.io/milind-soni/openmausbot-cloud-home@sha256:{dig}"
+    ));
+    let mut pre = fs::read_dir(lab.op("pre-upgrade")).unwrap();
+    let bk = pre.next().unwrap().unwrap().path();
+    assert!(rjson(&cfg_path) == exp && lab.st("/machine/image") == exp["image"]);
+    assert!(rjson(&lab.op("head.json"))["generation"] == 1 && !lab.op("archives/2.ombv").exists());
+    assert!(
+        rjson(&bk.join("2.ombv"))["marker"] == "fresh"
+            && rjson(&bk.join("receipt.json"))["generation"] == 2
+    );
+    let calls = fs::read_to_string(lab.rp("calls")).unwrap();
+    let mut lines = calls.lines();
+    let seq = "image:pull https:/_omb/pause vault:verify https:/api/cloud/power/sleep https:/_omb/prepare https:/_omb/archive https:/_omb/thaw vault:verify image:switch runtime:start:bx_sample1 https:/api/health files:checked https:/api/cloud/box worker:activated";
+    for ev in seq.split(' ') {
+        assert!(lines.any(|c| c == ev), "missing {ev}: {calls}");
+    }
+    lab.flow("cnt: data:checked=0 | chk: ok @upg => /stage=already_current | cnt: image:switch=1 https:/_omb/pause=1");
 
-    let state: Value =
-        serde_json::from_slice(&fs::read(lab.operator.join("state.json")).unwrap()).unwrap();
-    let recorded = &state["machine"]["binaries"];
-    assert_eq!(
-        recorded["runtime_sha256"],
-        format!("{:x}", Sha256::digest(fs::read(&next_runtime).unwrap()))
-    );
-    assert_eq!(
-        recorded["vault_sha256"],
-        format!("{:x}", Sha256::digest(fs::read(&next_vault).unwrap()))
-    );
+    let lab = Lab::upgrade_ready();
+    let cfg_path = lab.rp("bx_sample1/omb/runtime.json");
+    patch_json(&cfg_path, "dataMount=true");
+    let cfg = rjson(&cfg_path);
+    lab.flow("p: failNewData=true | chk: err @upg => /stage=verify /rollback=verified | cnt: data:checked=2");
+    assert_eq!(rjson(&cfg_path), cfg);
+
+    let rbs = "failNewStart failNewHealth failNewIsolation failNewFiles lostSwitchReply";
+    for fault in rbs.split(' ') {
+        let lab = Lab::upgrade_ready();
+        let cfg = lab.rp("bx_sample1/omb/runtime.json");
+        let before = fs::read(&cfg).unwrap();
+        lab.flow(&format!("p: {fault}=true | chk: err @upg => /rollback=verified /paused=false | cnt: image:rollback=1 worker:activated=1"));
+        assert_eq!(fs::read(&cfg).unwrap(), before);
+        assert_eq!(lab.st("/machine/image"), omb_home::CLOUD_HOME_IMAGE);
+    }
+    for fault in "badCapture failRollback dropActivationRequest".split(' ') {
+        let lab = Lab::upgrade_ready();
+        let (iso, sw) = (fault == "failRollback", usize::from(fault != "badCapture"));
+        let rb = if iso { "unconfirmed" } else { "not_attempted" };
+        lab.flow(&format!("p: {fault}=true failNewIsolation={iso} | chk: err @upg => /paused=true /pauseMatches=true /rollback={rb} | cnt: https:/_omb/thaw=1"));
+        lab.flow(&format!("chk: err @upg => /ok=false | cnt: image:switch={sw} https:/_omb/pause=1 worker:activated=0"));
+    }
+
+    let lab = Lab::upgrade_ready();
+    lab.flow("p: failPull=true !digest stopDuringPull=false | chk: err @upg => /stage=pull | p: failPull=false digest=https://private-marker stopDuringPull=false | chk: err @upg => /stage=pull | p: failPull=false !digest stopDuringPull=true | chk: err @upg => /stage=pull | cnt: https:/_omb/pause=0 image:switch=0 boat:resume=0");
 }

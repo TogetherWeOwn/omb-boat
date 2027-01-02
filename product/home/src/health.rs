@@ -1,20 +1,23 @@
 //! Signed report reads and a projection of the stock v1 responses.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Request, Signer, Signing, read_bounded_object};
+use crate::{Error, Request, Signer, Signing, read_ok};
 
 pub const MAX_REPORT_BYTES: usize = 128 * 1024;
+
+const WARN_CHECKS: &str = "keyring-denied hostname-private cpu-list-readable \
+    fly-api-hidden egress-public-allowed nested-userns-blocked";
 
 impl Signer<'_> {
     pub fn health(&self, signing: Signing<'_>) -> Request {
         self.signed(Request::empty("GET", "/api/cloud/health"), signing)
     }
-
     pub fn box_report(&self, signing: Signing<'_>) -> Request {
         self.signed(Request::empty("GET", "/api/cloud/box"), signing)
     }
-
     pub fn diagnose(&self, signing: Signing<'_>) -> Request {
         self.signed(Request::empty("GET", "/api/cloud/diagnose"), signing)
     }
@@ -92,31 +95,6 @@ pub struct Checks {
     pub warnings: Option<usize>,
 }
 
-// OpenMausBot 0.1.227, shared/bot-sandbox.ts. A truncated, inconsistent or
-// repeated list cannot establish how many of the failed checks only warn.
-fn warning_count(failed: &[String], expected: u32) -> Option<usize> {
-    let distinct = failed.iter().collect::<std::collections::BTreeSet<_>>();
-    if failed.len() != expected as usize || failed.len() != distinct.len() {
-        return None;
-    }
-    Some(
-        failed
-            .iter()
-            .filter(|name| {
-                matches!(
-                    name.as_str(),
-                    "keyring-denied"
-                        | "hostname-private"
-                        | "cpu-list-readable"
-                        | "fly-api-hidden"
-                        | "egress-public-allowed"
-                        | "nested-userns-blocked"
-                )
-            })
-            .count(),
-    )
-}
-
 #[derive(Serialize)]
 pub struct Isolation {
     #[serde(rename = "box")]
@@ -153,20 +131,12 @@ impl Diagnose {
     }
 }
 
-fn report<T: serde::de::DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Error> {
-    if status != 200 {
-        return Err(Error::UnexpectedStatus(status));
-    }
-    read_bounded_object(body, MAX_REPORT_BYTES)
-}
-
 pub fn parse_health(status: u16, body: &[u8]) -> Result<Health, Error> {
     #[derive(Deserialize)]
     struct System {
         #[serde(deserialize_with = "Option::deserialize")]
         disk: Option<Disk>,
     }
-
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct ClockReport {
@@ -176,7 +146,6 @@ pub fn parse_health(status: u16, body: &[u8]) -> Result<Health, Error> {
         #[serde(deserialize_with = "Option::deserialize")]
         measured_at: Option<u64>,
     }
-
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
@@ -189,28 +158,26 @@ pub fn parse_health(status: u16, body: &[u8]) -> Result<Health, Error> {
         clock: Option<ClockReport>,
     }
 
-    let body: Body = report(status, body)?;
-    if body.v != 1
-        || body.booted_at == 0
-        || body.at == 0
-        || body
-            .system
+    let b: Body = read_ok(status, body, MAX_REPORT_BYTES)?;
+    if b.v != 1
+        || b.booted_at == 0
+        || b.at == 0
+        || b.system
             .disk
             .as_ref()
-            .is_some_and(|disk| disk.free_bytes > disk.total_bytes)
-        || body.clock.as_ref().is_some_and(|clock| {
-            clock.v != 1 || clock.error_ms.is_some() != clock.measured_at.is_some()
-        })
+            .is_some_and(|d| d.free_bytes > d.total_bytes)
+        || b.clock
+            .as_ref()
+            .is_some_and(|c| c.v != 1 || c.error_ms.is_some() != c.measured_at.is_some())
     {
         return Err(Error::InvalidResponse);
     }
-    // The wall clock can move back after boot, so at need not be >= bootedAt.
     Ok(Health {
-        disk: body.system.disk,
-        clock: body.clock.map(|clock| Clock {
-            error_ms: clock.error_ms,
+        disk: b.system.disk,
+        clock: b.clock.map(|c| Clock {
+            error_ms: c.error_ms,
         }),
-        booted_at: body.booted_at,
+        booted_at: b.booted_at,
     })
 }
 
@@ -229,37 +196,45 @@ pub fn parse_box(status: u16, body: &[u8]) -> Result<Isolation, Error> {
         hardening: Hardening,
     }
 
-    let body: Body = report(status, body)?;
-    if body.v != 1 || body.at == 0 {
+    let b: Body = read_ok(status, body, MAX_REPORT_BYTES)?;
+    if b.v != 1 || b.at == 0 {
         return Err(Error::InvalidResponse);
     }
-    let checks = body
+    let num = |s: &str| {
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+            .ok_or(Error::InvalidResponse)
+    };
+    let checks = b
         .checks
         .map(|counts| {
-            let (passed, total) = counts.split_once('/').ok_or(Error::InvalidResponse)?;
-            let count = |value: &str| {
-                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(Error::InvalidResponse);
-                }
-                value.parse().map_err(|_| Error::InvalidResponse)
-            };
-            let passed = count(passed)?;
-            let total = count(total)?;
+            let (p, t) = counts.split_once('/').ok_or(Error::InvalidResponse)?;
+            let (passed, total) = (num(p)?, num(t)?);
             if passed > total {
                 return Err(Error::InvalidResponse);
             }
+            let f = &b.failed;
+            let distinct = f.iter().collect::<BTreeSet<_>>().len();
+            let warnings =
+                (f.len() == (total - passed) as usize && f.len() == distinct).then(|| {
+                    f.iter()
+                        .filter(|n| WARN_CHECKS.split(' ').any(|w| w == *n))
+                        .count()
+                });
             Ok(Checks {
                 passed,
                 total,
-                warnings: warning_count(&body.failed, total - passed),
+                warnings,
             })
         })
         .transpose()?;
     Ok(Isolation {
-        kind: body.kind,
-        reason: body.reason,
+        kind: b.kind,
+        reason: b.reason,
         checks,
-        hardening: body.hardening,
+        hardening: b.hardening,
     })
 }
 
@@ -269,14 +244,12 @@ pub fn parse_diagnose(status: u16, body: &[u8]) -> Result<Diagnose, Error> {
         #[serde(deserialize_with = "Option::deserialize")]
         detail: Option<Walk>,
     }
-
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Memory {
         available_bytes: u64,
         total_bytes: u64,
     }
-
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
@@ -292,21 +265,21 @@ pub fn parse_diagnose(status: u16, body: &[u8]) -> Result<Diagnose, Error> {
         memory: Memory,
     }
 
-    let body: Body = report(status, body)?;
-    if body.v != 1
-        || body.booted_at == 0
-        || body.at == 0
-        || body.memory.available_bytes > body.memory.total_bytes
-        || (!body.incomplete && body.disk.detail.is_none())
+    let b: Body = read_ok(status, body, MAX_REPORT_BYTES)?;
+    if b.v != 1
+        || b.booted_at == 0
+        || b.at == 0
+        || b.memory.available_bytes > b.memory.total_bytes
+        || (!b.incomplete && b.disk.detail.is_none())
     {
         return Err(Error::InvalidResponse);
     }
     Ok(Diagnose {
-        booted_at: body.booted_at,
-        incomplete: body.incomplete,
-        reused: body.reused,
-        took_ms: body.took_ms,
-        available_memory_bytes: body.memory.available_bytes,
-        walk: body.disk.detail,
+        booted_at: b.booted_at,
+        incomplete: b.incomplete,
+        reused: b.reused,
+        took_ms: b.took_ms,
+        available_memory_bytes: b.memory.available_bytes,
+        walk: b.disk.detail,
     })
 }

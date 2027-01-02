@@ -1,35 +1,38 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, bail};
+use clap::Args;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{
-    Activation, ActivationRequest, ActivationStatus, Operator, Pin, RUNTIME, health_check, private,
-};
+use crate::{ActivationRequest, Ensure, Operator, Pin, RUNTIME, health_check, private};
 
 const STOCK: &str = "ghcr.io/milind-soni/openmausbot-cloud-home";
+const DOCKER: &str =
+    "docker --config /home/user/omb/runtime-state/docker-cli --host unix:///var/run/docker.sock";
 
-fn pinned(image: &str) -> bool {
-    image
-        .strip_prefix(STOCK)
+#[derive(Args)]
+pub struct UpgradeArgs {
+    #[arg(long, allow_hyphen_values = true)]
+    image: String,
+    #[arg(long)]
+    vault: PathBuf,
+    #[arg(long)]
+    confirm_upgrade: bool,
+}
+
+fn pinned(img: &str) -> bool {
+    img.strip_prefix(STOCK)
         .and_then(|s| s.strip_prefix("@sha256:"))
         .is_some_and(private::hex_digest)
 }
 
-fn valid(image: &str) -> bool {
-    pinned(image)
-        || image
-            .strip_prefix(STOCK)
-            .and_then(|s| s.strip_prefix(':'))
-            .is_some_and(|tag| {
-                (1..=128).contains(&tag.len())
-                    && !tag.starts_with(['-', '.'])
-                    && tag
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-            })
+fn valid(img: &str) -> bool {
+    let ch = |c: u8| c.is_ascii_alphanumeric() || b"_.-".contains(&c);
+    let ok =
+        |t: &str| (1..=128).contains(&t.len()) && !t.starts_with(['-', '.']) && t.bytes().all(ch);
+    let tag = img.strip_prefix(STOCK).and_then(|s| s.strip_prefix(':'));
+    pinned(img) || tag.is_some_and(ok)
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -42,259 +45,157 @@ struct Image {
     data_mount: bool,
 }
 
-pub fn run(dir: PathBuf, boat: Option<PathBuf>, image: &str, vault: &Path, confirm: bool) -> Value {
-    let mut report =
+pub fn run(dir: PathBuf, boat: Option<PathBuf>, a: UpgradeArgs) -> Value {
+    let mut r =
         json!({"v":1,"ok":false,"stage":"validate","rollback":"not_attempted","paused":null});
-    if !valid(image) {
-        return report;
+    if !valid(&a.image) {
+        return r;
     }
-    if !confirm {
+    if !a.confirm_upgrade {
         return json!({"v":1,"ok":true,"dryRun":true,"steps":["preflight","pull_and_pin","pause","export","capture_and_verify","switch","verify_or_rollback","activate_and_reconcile"]});
     }
-    report["stage"] = json!("preflight");
-    let Ok((mut operator, _lock)) = health_check::open(dir, boat) else {
-        return report;
+    r["stage"] = json!("preflight");
+    let Some((mut op, _lock)) = health_check::open(dir, boat, 450)
+        .ok()
+        .filter(|(o, _)| o.valid_config())
+    else {
+        return r;
     };
-    operator.boat = operator.boat.with_timeout(Duration::from_secs(450));
-    if operator.state.settings.validate().is_err()
-        || !crate::http::credential(&operator.state.home.export_key)
-    {
-        return report;
+    let result = op.upgrade(&a.image, &a.vault, &mut r);
+    if let Ok(s) = op.edge().status() {
+        let m_ok = op.m().id().is_ok_and(|id| s.matches_machine(id));
+        let pid = op.pause_id().ok();
+        r["paused"] = json!(s.paused);
+        r["machineMatches"] = json!(m_ok);
+        r["pauseMatches"] = json!(pid.is_some_and(|p| s.matches_pause(p)));
     }
-    let result = operator.upgrade(image, vault, &mut report);
-    if let Ok(status) = operator.edge().status::<Value>() {
-        report["paused"] = json!(status["paused"].as_bool());
-        report["machineMatches"] = json!(
-            operator
-                .machine()
-                .id()
-                .is_ok_and(|id| status["boatMachineId"] == id)
-        );
-        report["pauseMatches"] = json!(
-            operator
-                .state
-                .maintenance
-                .pause_id()
-                .is_ok_and(|pause| status["pauseId"] == json!(pause))
-        );
-    }
-    report["ok"] =
-        json!(result.is_ok() && report["paused"] == false && report["machineMatches"] == true);
-    report
+    r["ok"] = json!(result.is_ok() && r["paused"] == false && r["machineMatches"] == true);
+    r
 }
 
 impl Operator {
     fn docker(&self, id: &str, args: &[&str]) -> Result<String> {
-        let mut argv = vec![
-            "docker",
-            "--config",
-            "/home/user/omb/runtime-state/docker-cli",
-            "--host",
-            "unix:///var/run/docker.sock",
-        ];
-        argv.extend_from_slice(args);
-        self.boat.exec_text(id, &argv)
+        let mut a: Vec<_> = DOCKER.split(' ').collect();
+        a.extend_from_slice(args);
+        self.boat.exec_text(id, &a)
+    }
+
+    fn docker_fmt(&self, id: &str, kind: &str, fmt: &str, target: &str) -> Result<String> {
+        self.docker(id, &[kind, "inspect", "--format", fmt, target])
     }
 
     fn image_info(&self, id: &str) -> Result<Image> {
-        let current: Image =
-            serde_json::from_str(&self.boat.exec_text(id, &[RUNTIME, "image-info"])?)?;
-        ensure!(pinned(&current.image), "unrecognized image");
-        let live = self.docker(
-            id,
-            &[
-                "container",
-                "inspect",
-                "--format",
-                "{{.Config.Image}} {{.State.Running}} {{.State.Paused}}",
-                "omb-boat-runtime-home",
-            ],
-        )?;
-        ensure!(
-            live.trim() == format!("{} true false", current.image),
-            "unexpected running image"
-        );
-        Ok(current)
+        let raw = self.boat.exec_text(id, &[RUNTIME, "image-info"])?;
+        let cur: Image = serde_json::from_str(&raw)?;
+        pinned(&cur.image).or_bail("unrecognized image")?;
+        let fmt = "{{.Config.Image}} {{.State.Running}} {{.State.Paused}}";
+        let live = self.docker_fmt(id, "container", fmt, "omb-boat-runtime-home")?;
+        (live.trim() == format!("{} true false", cur.image)).or_bail("unexpected image")?;
+        Ok(cur)
     }
 
-    fn require_upgrade_target(&self, id: &str, pin: Option<&Pin>) -> Result<()> {
-        self.check_fences()?;
-        let sandbox = self.observed()?;
-        ensure!(
-            sandbox.running()
-                && self
-                    .machine()
-                    .host
-                    .as_ref()
-                    .is_some_and(|host| sandbox.matches_runtime_origin(&host.origin)),
-            "Home changed"
-        );
-        self.boat.require_network(id)?;
-        self.require_live_binaries(
-            id,
-            self.machine()
-                .binaries
-                .as_ref()
-                .context("missing receipt")?,
-        )?;
-        if let Some(pin) = pin {
-            self.edge()
-                .require_paused_head(id, self.state.maintenance.pause_id()?, pin)
-        } else {
-            self.edge().require_active_machine(id)
+    fn check_upgrade(&self, id: &str, pin: Option<&Pin>) -> Result<()> {
+        self.require_running_sandbox(true, "Home changed")?;
+        self.require_live_binaries(id, self.bins()?)?;
+        match pin {
+            Some(p) => self.edge().require_paused_head(id, self.pause_id()?, p),
+            None => self.edge().require_active_machine(id),
         }
     }
 
-    fn upgrade(&mut self, reference: &str, vault: &Path, report: &mut Value) -> Result<()> {
-        let program = self.trusted_vault(vault)?;
-        let machine = self.machine();
-        ensure!(
-            machine.phase == crate::Phase::Ready
-                && !machine.resume_pending
-                && machine.transfer.is_none()
-                && machine.renewal.is_none()
-                && machine.activation != Activation::Pending
-                && machine.fence_keys.is_none()
-                && machine.fence_stop.is_none(),
-            "pending maintenance"
-        );
+    fn upgrade(&mut self, reference: &str, vault: &Path, r: &mut Value) -> Result<()> {
+        let prog = self.trusted_vault(vault)?;
+        (self.m().phase == crate::Phase::Ready && !self.m().has_pending_ops())
+            .or_bail("pending")?;
         let id = self.active_target()?;
-        self.require_upgrade_target(&id, None)?;
-        ensure!(self.worker_key_days()? > 0, "expired key");
+        self.check_upgrade(&id, None)?;
+        (self.worker_key_days()? > 0).or_bail("expired key")?;
         let old = self.image_info(&id)?;
-        ensure!(
-            machine
-                .image
-                .as_ref()
-                .is_none_or(|image| *image == old.image),
-            "unexpected image"
-        );
-        ensure!(
-            health_check::inspect(self, false, None).is_ok_and(|r| r.healthy(old.sandbox)),
-            "Home unhealthy"
-        );
+        (self.m().image.as_ref().is_none_or(|i| *i == old.image)).or_bail("unexpected image")?;
+        let ok = health_check::inspect(self, false, None).is_ok_and(|x| x.healthy(old.sandbox));
+        ok.or_bail("Home unhealthy")?;
         self.health(20)?;
-        // Generation zero cannot be reactivated. Establish and verify the fallback before pausing.
-        self.vault(&program).export(&self.edge())?;
-        self.docker(
-            &id,
-            &["image", "inspect", "--format", "{{.Id}}", &old.image],
-        )?;
-        report["stage"] = json!("pull");
+        self.vault(&prog).export(&self.edge())?;
+        self.docker_fmt(&id, "image", "{{.Id}}", &old.image)?;
+        r["stage"] = json!("pull");
         self.docker(&id, &["pull", "--quiet", reference])?;
-        let image = self
-            .docker(
-                &id,
-                &[
-                    "image",
-                    "inspect",
-                    "--format",
-                    "{{index .RepoDigests 0}}",
-                    reference,
-                ],
-            )?
-            .trim()
-            .to_owned();
-        ensure!(
-            pinned(&image) && (!pinned(reference) || image == reference),
-            "invalid digest"
-        );
-        self.docker(&id, &["image", "inspect", "--format", "{{.Id}}", &image])?;
-        self.require_upgrade_target(&id, None)?;
-        ensure!(self.image_info(&id)? == old, "Home changed during pull");
+        let raw = self.docker_fmt(&id, "image", "{{index .RepoDigests 0}}", reference)?;
+        let image = raw.trim().to_owned();
+        (pinned(&image) && (!pinned(reference) || image == reference)).or_bail("invalid digest")?;
+        self.docker_fmt(&id, "image", "{{.Id}}", &image)?;
+        self.check_upgrade(&id, None)?;
+        (self.image_info(&id)? == old).or_bail("Home changed during pull")?;
         if image == old.image {
-            report["stage"] = json!("already_current");
+            r["stage"] = json!("already_current");
             return Ok(());
         }
         let new = Image { image, ..old };
-        report["stage"] = json!("pause");
+        r["stage"] = json!("pause");
         self.pause(true)?;
-        report["stage"] = json!("export");
-        let pin = self.vault(&program).export(&self.edge())?;
-        self.require_upgrade_target(&id, Some(&pin))?;
-        report["workerGeneration"] = json!(pin.generation);
-        report["stage"] = json!("capture");
-        report["backupGeneration"] = json!(self.capture_upgrade(&program, &pin)?);
-        self.require_upgrade_target(&id, Some(&pin))?;
-        ensure!(self.image_info(&id)? == old, "Home changed before switch");
-        report["stage"] = json!("switch");
-        if self
-            .switch_image(&id, &pin, &old, &new, false, report)
-            .is_err()
-        {
-            let failed = report["stage"].clone();
-            report["rollback"] = json!("unconfirmed");
-            self.switch_image(&id, &pin, &old, &new, true, report)?;
-            report["rollback"] = json!("verified");
-            report["stage"] = json!("rollback_activation");
+        r["stage"] = json!("export");
+        let pin = self.vault(&prog).export(&self.edge())?;
+        self.check_upgrade(&id, Some(&pin))?;
+        r["workerGeneration"] = json!(pin.generation);
+        r["stage"] = json!("capture");
+        r["backupGeneration"] = json!(self.capture_upgrade(&prog, &pin)?);
+        self.check_upgrade(&id, Some(&pin))?;
+        (self.image_info(&id)? == old).or_bail("Home changed before switch")?;
+        r["stage"] = json!("switch");
+        if self.switch(&id, &pin, [&old, &new], Some(r)).is_err() {
+            let failed = r["stage"].clone();
+            r["rollback"] = json!("unconfirmed");
+            self.switch(&id, &pin, [&old, &new], None)?;
+            r["rollback"] = json!("verified");
+            r["stage"] = json!("rollback_activation");
             self.reactivate(&id, &pin)?;
-            report["stage"] = failed;
-            anyhow::bail!("image upgrade rolled back")
+            r["stage"] = failed;
+            bail!("image upgrade rolled back");
         }
-        report["stage"] = json!("activate");
+        r["stage"] = json!("activate");
         self.reactivate(&id, &pin)?;
-        report["stage"] = json!("complete");
+        r["stage"] = json!("complete");
         Ok(())
     }
 
-    fn switch_image(
+    fn switch(
         &mut self,
         id: &str,
         pin: &Pin,
-        old: &Image,
-        new: &Image,
-        rollback: bool,
-        report: &mut Value,
+        [old, new]: [&Image; 2],
+        r: Option<&mut Value>,
     ) -> Result<()> {
-        self.require_upgrade_target(id, Some(pin))?;
-        let (command, expected) = if rollback {
-            ("rollback-image", old)
-        } else {
+        self.check_upgrade(id, Some(pin))?;
+        let (cmd, exp) = if r.is_some() {
             ("switch-image", new)
+        } else {
+            ("rollback-image", old)
         };
         self.boat
-            .exec(id, &[RUNTIME, command, &old.image, &new.image])?;
-        self.require_upgrade_target(id, Some(pin))?;
+            .exec(id, &[RUNTIME, cmd, &old.image, &new.image])?;
+        self.check_upgrade(id, Some(pin))?;
         self.boat.start_runtime(id, RUNTIME)?;
-        if !rollback {
-            report["stage"] = json!("verify");
+        if let Some(r) = r {
+            r["stage"] = json!("verify");
         }
         self.await_health()?;
-        ensure!(self.image_info(id)? == *expected, "image readback failed");
-        if expected.files_mount {
-            self.boat
-                .exec(id, &["sudo", "-n", "/usr/local/libexec/omb-files-check"])?;
+        (self.image_info(id)? == *exp).or_bail("image readback failed")?;
+        for (on, kind) in [(exp.files_mount, "files"), (exp.data_mount, "data")] {
+            if on {
+                self.sudo(id, &format!("/usr/local/libexec/omb-{kind}-check"))?;
+            }
         }
-        if expected.data_mount {
-            self.boat
-                .exec(id, &["sudo", "-n", "/usr/local/libexec/omb-data-check"])?;
-        }
-        ensure!(
-            health_check::inspect(self, false, Some(pin))
-                .is_ok_and(|r| r.healthy(expected.sandbox)),
-            "Home verification failed"
-        );
-        self.state.machine.image = Some(expected.image.clone());
-        self.save()
+        let ok =
+            health_check::inspect(self, false, Some(pin)).is_ok_and(|x| x.healthy(exp.sandbox));
+        ok.or_bail("Home verification failed")?;
+        self.commit(|s| s.machine.image = Some(exp.image.clone()))
     }
 
     fn reactivate(&mut self, id: &str, pin: &Pin) -> Result<()> {
-        self.require_upgrade_target(id, Some(pin))?;
-        let request = ActivationRequest {
-            generation: pin.generation,
-            sha256: pin.sha256.clone(),
-            boat_machine_id: id.to_owned(),
-            pause_id: self.state.maintenance.pause_id()?.clone(),
-        };
-        // A lost HTTP reply does not authorize another switch or a new pause.
-        let _ = self.edge().activate(&request);
-        ensure!(
-            matches!(
-                self.edge().activation_status(&request)?,
-                ActivationStatus::Committed
-            ),
-            "activation unconfirmed"
-        );
+        self.check_upgrade(id, Some(pin))?;
+        let req = ActivationRequest::new(id, self.pause_id()?.clone(), pin);
+        let _ = self.edge().activate(&req);
+        let ok = self.edge().status()?.active_receipt().as_ref() == Some(&req);
+        ok.or_bail("unconfirmed")?;
         self.reconcile_pause()
     }
 }

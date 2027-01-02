@@ -1,262 +1,144 @@
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
 use url::Url;
 
-pub fn https_origin(input: &str) -> Result<Url> {
+use crate::Ensure;
+
+const CURL: &str = "--disable --config - --silent --proto =https \
+    --noproxy * --connect-timeout 10 --write-out %{stderr}%{http_code}";
+
+pub fn https_origin(input: &str) -> Result<()> {
+    const MSG: &str = "expected an exact HTTPS origin without port/path/creds";
     let url = Url::parse(input).map_err(|_| anyhow!("invalid HTTPS origin"))?;
-    ensure!(
-        url.scheme() == "https"
-            && url.host_str().is_some()
-            && url.port().is_none()
-            && url.origin().ascii_serialization() == input,
-        "expected an exact HTTPS origin without a port, path or credentials"
-    );
-    Ok(url)
+    let ok = url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.port().is_none()
+        && url.origin().ascii_serialization() == input;
+    ok.or_bail(MSG)
 }
 
-// Keep the hostname rules in sync with bookmark_origin in product/edge/src/http.rs.
-pub fn bookmark_origin(value: &str) -> bool {
-    let Some(host) = value.strip_prefix("https://") else {
-        return false;
-    };
-    let Some((_, tld)) = host.rsplit_once('.') else {
-        return false;
-    };
-    host.len() <= 253
-        && tld.starts_with(|c: char| c.is_ascii_lowercase())
-        && !matches!(
-            tld,
-            "alt"
-                | "arpa"
-                | "example"
-                | "internal"
-                | "invalid"
-                | "local"
-                | "localhost"
-                | "onion"
-                | "test"
-        )
-        && !["boat.dev", "workers.dev"].iter().any(|suffix| {
-            host == *suffix
-                || host
-                    .strip_suffix(suffix)
-                    .is_some_and(|prefix| prefix.ends_with('.'))
-        })
-        && host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        })
+pub fn credential(v: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
+    (1..=2048).contains(&v.len()) && v.bytes().all(ok)
 }
 
-pub fn credential(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 2048
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+pub fn cookie_value(v: &str) -> bool {
+    let ok = |b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e);
+    (1..=4096).contains(&v.len()) && v.bytes().all(ok)
 }
 
-pub fn cookie_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 4096
-        && value.bytes().all(|byte| {
-            matches!(
-                byte, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e
-            )
-        })
-}
+pub struct Request<'a>(
+    pub &'a str,
+    pub &'a str,
+    pub &'a [(&'a str, &'a str)],
+    pub Option<&'a str>,
+);
 
-pub struct Request<'a> {
-    pub origin: &'a str,
-    pub path: &'a str,
-    pub headers: &'a [(&'a str, &'a str)],
-    pub body: Option<&'a str>,
-}
-
-impl Request<'_> {
-    fn transfer<T>(
+impl<'a> Request<'a> {
+    fn transfer(
         &self,
-        output: Stdio,
-        max_bytes: u64,
-        timeout_seconds: u32,
-        headers: Option<&Path>,
-        read: impl FnOnce(&mut Child) -> Result<T>,
-    ) -> Result<(u16, T)> {
-        let quoted = |value: &str| serde_json::to_string(value).expect("serialize string");
-        let mut config = format!(
-            "url = {}\nmax-filesize = {max_bytes}\nmax-time = {timeout_seconds}\n",
-            quoted(&format!("{}{}", self.origin, self.path)),
-        );
-        if let Some(path) = headers {
-            let path = path.to_str().context("private header path is not UTF-8")?;
-            config.push_str(&format!("dump-header = {}\n", quoted(path)));
+        out: Option<&File>,
+        max: u64,
+        to: u32,
+        h: Option<&Path>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let q = |v: &str| serde_json::to_string(v).expect("serialize string");
+        let url = q(&format!("{}{}", self.0, self.1));
+        let mut cfg = format!("url = {url}\nmax-filesize = {max}\nmax-time = {to}\n");
+        if let Some(p) = h {
+            let p = p.to_str().context("header path")?;
+            cfg.push_str(&format!("dump-header = {}\n", q(p)));
         }
-        for (name, value) in self.headers {
-            config.push_str(&format!(
-                "header = {}\n",
-                quoted(&format!("{name}: {value}"))
-            ));
+        for (k, v) in self.2 {
+            cfg.push_str(&format!("header = {}\n", q(&format!("{k}: {v}"))));
         }
-        if let Some(body) = self.body {
-            config.push_str("request = \"POST\"\n");
+        if let Some(body) = self.3 {
+            cfg.push_str("request = \"POST\"\n");
             if !body.is_empty() {
-                config.push_str("header = \"Content-Type: application/json\"\n");
-                config.push_str(&format!("data-binary = {}\n", quoted(body)));
+                let ct = "header = \"Content-Type: application/json\"";
+                cfg.push_str(&format!("{ct}\ndata-binary = {}\n", q(body)));
             }
         }
-
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--config",
-                "-",
-                "--silent",
-                "--proto",
-                "=https",
-                "--noproxy",
-                "*",
-                "--connect-timeout",
-                "10",
-                "--write-out",
-                "%{stderr}%{http_code}",
-            ])
-            .env_remove("SSLKEYLOGFILE")
-            .stdin(Stdio::piped())
-            .stdout(output)
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("launch HTTPS transport")?;
-
-        let written = child
-            .stdin
-            .take()
-            .context("open HTTPS input")?
-            .write_all(config.as_bytes());
-        let body = read(&mut child);
-        let reply = child
-            .wait_with_output()
-            .context("wait for HTTPS transport")?;
-        ensure!(
-            written.is_ok() && reply.status.success(),
-            "private HTTPS request failed"
-        );
-        let status = std::str::from_utf8(&reply.stderr)
-            .ok()
-            .and_then(|code| code.parse().ok())
-            .context("HTTPS transport did not return a status")?;
-        Ok((status, body?))
-    }
-
-    fn send(
-        &self,
-        file: &File,
-        max_bytes: u64,
-        timeout_seconds: u32,
-        headers: Option<&Path>,
-    ) -> Result<u16> {
-        let (status, ()) = self.transfer(
-            Stdio::from(file.try_clone()?),
-            max_bytes,
-            timeout_seconds,
-            headers,
-            |_| Ok(()),
-        )?;
-        Ok(status)
-    }
-
-    pub fn response_bytes(&self, max_bytes: u64, timeout_seconds: u32) -> Result<(u16, Vec<u8>)> {
-        self.transfer(Stdio::piped(), max_bytes, timeout_seconds, None, |child| {
-            let mut body = Vec::new();
-            child
-                .stdout
-                .take()
-                .context("open HTTPS output")?
-                .take(max_bytes + 1)
-                .read_to_end(&mut body)?;
-            ensure!(body.len() as u64 <= max_bytes, "private response too large");
-            Ok(body)
-        })
-    }
-
-    pub fn response<T: DeserializeOwned>(&self) -> Result<(u16, T)> {
-        self.response_with_timeout(20)
-    }
-
-    fn response_with_timeout<T: DeserializeOwned>(&self, timeout_seconds: u32) -> Result<(u16, T)> {
-        let (status, body) = self.response_bytes(128 * 1024, timeout_seconds)?;
-        let value =
-            serde_json::from_slice(&body).map_err(|_| anyhow!("invalid private HTTP response"))?;
-        Ok((status, value))
-    }
-
-    pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
-        self.json_with_timeout(20)
-    }
-
-    pub fn json_with_timeout<T: DeserializeOwned>(&self, timeout_seconds: u32) -> Result<T> {
-        let (status, value) = self.response_with_timeout(timeout_seconds)?;
-        ensure!(status == 200, "private endpoint returned HTTP {status}");
-        Ok(value)
-    }
-
-    pub fn port_cookie(&self, directory: &Path) -> Result<String> {
-        let mut headers = NamedTempFile::new_in(directory)?;
-        let body = tempfile::tempfile()?;
-        let status = self.send(&body, 128 * 1024, 20, Some(headers.path()))?;
-        ensure!(
-            status == 302,
-            "Boat private port did not issue an authentication redirect"
-        );
-        headers.as_file_mut().rewind()?;
-        let mut text = String::new();
-        headers
-            .as_file()
-            .take(32 * 1024 + 1)
-            .read_to_string(&mut text)
-            .map_err(|_| anyhow!("invalid Boat private port headers"))?;
-        ensure!(
-            text.len() <= 32 * 1024,
-            "Boat private port headers were too large"
-        );
-        let mut cookies = text.lines().filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            if !name.eq_ignore_ascii_case("set-cookie") {
-                return None;
-            }
-            value.trim().split(';').next()?.strip_prefix("_port_auth=")
+        let stdout = match out {
+            Some(f) => Stdio::from(f.try_clone()?),
+            None => Stdio::piped(),
+        };
+        let mut cmd = Command::new("curl");
+        cmd.args(CURL.split(' ')).env_remove("SSLKEYLOGFILE");
+        cmd.stdin(Stdio::piped()).stdout(stdout);
+        cmd.stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("launch HTTPS")?;
+        let mut stdin = child.stdin.take().context("open HTTPS input")?;
+        let wrote = stdin.write_all(cfg.as_bytes());
+        drop(stdin);
+        let mut buf = Vec::new();
+        let read = out.is_none().then(|| -> Result<()> {
+            let o = child.stdout.take().context("open HTTPS output")?;
+            o.take(max + 1).read_to_end(&mut buf)?;
+            (buf.len() as u64 <= max).or_bail("private response too large")
         });
-        let value = cookies
-            .next()
-            .context("Boat did not set a private port cookie")?;
-        ensure!(
-            cookie_value(value) && cookies.next().is_none(),
-            "invalid Boat private port cookie"
-        );
-        Ok(value.to_owned())
+        let reply = child.wait_with_output().context("wait for HTTPS")?;
+        (wrote.is_ok() && reply.status.success()).or_bail("private HTTPS request failed")?;
+        let code = std::str::from_utf8(&reply.stderr).ok();
+        let code = code.and_then(|c| c.parse().ok());
+        let code = code.context("missing HTTP status")?;
+        read.transpose()?;
+        Ok((code, buf))
     }
 
-    pub fn download(&self, directory: &Path, max_bytes: u64) -> Result<NamedTempFile> {
-        let mut tempfile = NamedTempFile::new_in(directory)?;
-        let status = self.send(tempfile.as_file(), max_bytes, 300, None)?;
-        ensure!(status == 200, "encrypted export returned HTTP {status}");
-        ensure!(
-            tempfile.as_file().metadata()?.len() <= max_bytes,
-            "encrypted export too large"
-        );
-        tempfile.as_file_mut().rewind()?;
-        let mut byte = [0];
-        ensure!(tempfile.read(&mut byte)? == 1, "encrypted export is empty");
-        tempfile.as_file_mut().rewind()?;
-        Ok(tempfile)
+    pub fn response_bytes(&self, max: u64, timeout: u32) -> Result<(u16, Vec<u8>)> {
+        self.transfer(None, max, timeout, None)
+    }
+
+    pub fn json_status<T: DeserializeOwned>(&self, timeout: u32) -> Result<(u16, T)> {
+        let (st, body) = self.response_bytes(128 * 1024, timeout)?;
+        let val =
+            serde_json::from_slice(&body).map_err(|_| anyhow!("invalid private HTTP response"))?;
+        Ok((st, val))
+    }
+
+    pub fn json<T: DeserializeOwned>(&self, timeout: u32) -> Result<T> {
+        let (st, val) = self.json_status(timeout)?;
+        ensure!(st == 200, "private endpoint returned HTTP {st}");
+        Ok(val)
+    }
+
+    pub fn port_cookie(&self, dir: &Path) -> Result<String> {
+        let mut hdrs = NamedTempFile::new_in(dir)?;
+        let sink = tempfile::tempfile()?;
+        let (st, _) = self.transfer(Some(&sink), 128 * 1024, 20, Some(hdrs.path()))?;
+        (st == 302).or_bail("Boat private port did not redirect")?;
+        hdrs.as_file_mut().rewind()?;
+        let mut text = String::new();
+        let n = hdrs.as_file().take(32 * 1024 + 1).read_to_string(&mut text);
+        n.map_err(|_| anyhow!("bad headers"))?;
+        (text.len() <= 32 * 1024).or_bail("Boat port headers too large")?;
+        let mut cs = text.lines().filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("set-cookie")
+                .then(|| v.trim().split(';').next()?.strip_prefix("_port_auth="))
+                .flatten()
+        });
+        let val = cs.next();
+        let val = val.context("Boat did not set a private port cookie")?;
+        (cookie_value(val) && cs.next().is_none()).or_bail("invalid Boat port cookie")?;
+        Ok(val.to_owned())
+    }
+
+    pub fn download(&self, dir: &Path, max: u64) -> Result<NamedTempFile> {
+        let mut tmp = NamedTempFile::new_in(dir)?;
+        let st = self.transfer(Some(tmp.as_file()), max, 300, None)?.0;
+        ensure!(st == 200, "encrypted export returned HTTP {st}");
+        (tmp.as_file().metadata()?.len() <= max).or_bail("encrypted export too large")?;
+        tmp.as_file_mut().rewind()?;
+        (tmp.read(&mut [0])? == 1).or_bail("encrypted export is empty")?;
+        tmp.as_file_mut().rewind()?;
+        Ok(tmp)
     }
 }

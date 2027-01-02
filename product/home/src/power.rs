@@ -1,37 +1,31 @@
-use crate::{Error, Request, Signer, Signing, read_object, read_ok};
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use crate::{Error, MAX_JSON, Request, Signer, Signing, read_json, read_ok};
+use serde::Deserialize;
 use serde_json::json;
-
-const POWER_PATH: &str = "/api/cloud/power";
-const SLEEP_PATH: &str = "/api/cloud/power/sleep";
 
 #[derive(Clone, Copy)]
 pub struct IdleMinutes(u16);
 
 impl IdleMinutes {
     pub fn new(minutes: u16) -> Result<Self, Error> {
-        if !(1..=1440).contains(&minutes) {
-            return Err(Error::InvalidIdleMinutes);
-        }
-        Ok(Self(minutes))
+        (1..=1440)
+            .contains(&minutes)
+            .then_some(Self(minutes))
+            .ok_or(Error::InvalidIdleMinutes)
     }
 }
 
 impl Signer<'_> {
     pub fn power(&self, idle: Option<IdleMinutes>, signing: Signing<'_>) -> Request {
         let target = match idle {
-            Some(idle) => format!("{POWER_PATH}?idleMinutes={}", idle.0),
-            None => POWER_PATH.into(),
+            Some(m) => format!("/api/cloud/power?idleMinutes={}", m.0),
+            None => "/api/cloud/power".into(),
         };
         self.signed(Request::empty("GET", target), signing)
     }
 
     pub fn sleep(&self, idle: Option<IdleMinutes>, signing: Signing<'_>) -> Request {
-        let body = match idle {
-            Some(idle) => json!({ "idleMinutes": idle.0 }),
-            None => json!({}),
-        };
-        self.signed(Request::json(SLEEP_PATH, body), signing)
+        let body = idle.map_or_else(|| json!({}), |m| json!({ "idleMinutes": m.0 }));
+        self.signed(Request::json("/api/cloud/power/sleep", body), signing)
     }
 }
 
@@ -45,14 +39,14 @@ pub struct PowerReport {
     pub woke_at: u64,
     pub idle: bool,
     pub busy: Vec<String>,
-    #[serde(deserialize_with = "required_nullable")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub last_activity_at: Option<u64>,
-    #[serde(deserialize_with = "required_nullable")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub last_work_at: Option<u64>,
-    #[serde(deserialize_with = "required_nullable")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub next_due_at: Option<u64>,
     pub sleeping: bool,
-    #[serde(deserialize_with = "required_nullable")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub woke_by: Option<WakeSource>,
 }
 
@@ -63,24 +57,19 @@ pub struct WakeSource {
 }
 
 pub fn parse_power(status: u16, body: &[u8]) -> Result<PowerReport, Error> {
-    let report: PowerReport = read_ok(status, body)?;
-    if report.version != 1
-        || report.idle != report.busy.is_empty()
-        || !valid_ms(report.at)
-        || !valid_ms(report.booted_at)
-        || !valid_ms(report.woke_at)
-        || [
-            report.last_activity_at,
-            report.last_work_at,
-            report.next_due_at,
-        ]
+    let r: PowerReport = read_ok(status, body, MAX_JSON)?;
+    let bad_time = [r.at, r.booted_at, r.woke_at]
         .into_iter()
-        .flatten()
-        .any(|time| !valid_ms(time))
-    {
+        .chain(
+            [r.last_activity_at, r.last_work_at, r.next_due_at]
+                .into_iter()
+                .flatten(),
+        )
+        .any(|t| !valid_ms(t));
+    if r.version != 1 || r.idle != r.busy.is_empty() || bad_time {
         return Err(Error::InvalidResponse);
     }
-    Ok(report)
+    Ok(r)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -94,10 +83,9 @@ pub fn parse_sleep(status: u16, body: &[u8]) -> Result<SleepDecision, Error> {
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Consent {
         ok: bool,
-        #[serde(deserialize_with = "required_nullable")]
+        #[serde(deserialize_with = "Option::deserialize")]
         next_due_at: Option<u64>,
     }
-
     #[derive(Deserialize)]
     struct Refusal {
         ok: bool,
@@ -106,31 +94,23 @@ pub fn parse_sleep(status: u16, body: &[u8]) -> Result<SleepDecision, Error> {
 
     match status {
         200 => {
-            let consent: Consent = read_object(body)?;
-            if !consent.ok || consent.next_due_at.is_some_and(|time| !valid_ms(time)) {
+            let c: Consent = read_json(body, MAX_JSON)?;
+            if !c.ok || c.next_due_at.is_some_and(|t| !valid_ms(t)) {
                 return Err(Error::InvalidResponse);
             }
             Ok(SleepDecision::Consent {
-                next_due_at: consent.next_due_at,
+                next_due_at: c.next_due_at,
             })
         }
         409 => {
-            let refusal: Refusal = read_object(body)?;
-            if refusal.ok || refusal.busy.is_empty() {
+            let r: Refusal = read_json(body, MAX_JSON)?;
+            if r.ok || r.busy.is_empty() {
                 return Err(Error::InvalidResponse);
             }
-            Ok(SleepDecision::Refused { busy: refusal.busy })
+            Ok(SleepDecision::Refused { busy: r.busy })
         }
         _ => Err(Error::UnexpectedStatus(status)),
     }
-}
-
-fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned,
-{
-    Option::deserialize(deserializer)
 }
 
 pub(crate) fn valid_ms(value: u64) -> bool {
