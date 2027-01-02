@@ -6,24 +6,36 @@ use wasm_bindgen::prelude::*;
 
 // Exact read shapes from the pinned personal Home renderer and desktop.
 // Query values are checked as written so the runtime sees the same target.
+// Side-effecting GETs (connectors/connected, browser-sites, published-apps,
+// automation-folders, computer/recovery, plan-usage, ?refresh=1) stay outside
+// quiet admission. Queryless /api/limit-resets is admitted because every open
+// stock 0.1.227 browser tab polls it every 60s with x-omb-background: 1; see
+// docs/compatibility.md for stock Home's awake ensureFresh() behavior.
 pub fn read_path(path: &str, search: &str) -> bool {
     let query = search.strip_prefix('?').unwrap_or(search);
     match path {
         "/api/auth/session"
         | "/api/auth/sessions"
+        | "/api/computers/browsing"
+        | "/api/diagnostics/storage"
         | "/api/inbox"
         | "/api/inbox/count"
         | "/api/instances"
+        | "/api/license"
+        | "/api/limit-resets"
         | "/api/live/call"
+        | "/api/me"
+        | "/api/needs-you"
         | "/api/pending"
         | "/api/phones"
         | "/api/settings/custom-domain"
         | "/api/shared-computers"
-        | "/api/time-zone" => search.is_empty(),
+        | "/api/time-zone"
+        | "/api/usb-phones" => search.is_empty(),
         "/api/bots" => query == "messages=3",
         _ => match path.split('/').collect::<Vec<_>>().as_slice() {
             ["", "api", "bots", bot] if identifier(bot) => query == "messages=80",
-            ["", "api", "bots", bot, "pending"] if identifier(bot) => search.is_empty(),
+            ["", "api", "bots", bot, "bot-api" | "pending"] if identifier(bot) => search.is_empty(),
             ["", "api", "threads", thread, "messages"] if identifier(thread) => {
                 match query.split_once('&') {
                     None => matches!(query, "limit=8" | "limit=80"),
@@ -135,6 +147,14 @@ mod tests {
     #[test]
     fn queries_match_the_pinned_read_forms() {
         for (path, query) in [
+            ("/api/limit-resets", ""),
+            ("/api/diagnostics/storage", ""),
+            ("/api/needs-you", ""),
+            ("/api/me", ""),
+            ("/api/computers/browsing", ""),
+            ("/api/license", ""),
+            ("/api/usb-phones", ""),
+            ("/api/bots/one/bot-api", ""),
             ("/api/bots", "?messages=3"),
             ("/api/bots/one", "?messages=80"),
             ("/api/threads/one/messages", "?limit=8&before=two"),
@@ -156,6 +176,24 @@ mod tests {
             ("/api/INBOX", ""),
             ("/api/inbox/", ""),
             ("/api/inbox/count", "?ticket=ab"),
+            ("/api/limit-resets", "?refresh=1"),
+            ("/api/diagnostics/storage", "?refresh=1"),
+            ("/api/diagnostics/storage/measure", ""),
+            ("/api/connectors/connected", ""),
+            ("/api/published-apps", ""),
+            (
+                "/api/published-apps/framing",
+                "?url=https://example.com&origin=https://omb.example",
+            ),
+            ("/api/automation-folders", ""),
+            ("/api/usb-phones/dev1/stream", ""),
+            ("/api/browser-sites", ""),
+            ("/api/browser-sites", "?bot=one"),
+            ("/api/browser-sites", "?bot=one&extra=1"),
+            ("/api/bots/one/bot-api", "?full=1"),
+            ("/api/bots/one/computer/recovery", ""),
+            ("/api/bots/one/computer/recovery", "?full=1"),
+            ("/api/plan-usage", ""),
             ("/api/bots", "?messages=3&messages=80"),
             ("/api/bots", "?%6dessages=3"),
             ("/api/bots", "?messages=3&own=1"),

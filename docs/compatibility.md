@@ -243,9 +243,35 @@ another when the first reports Home as unreachable. [api.ts](https://github.com/
 ### Edge scope
 
 The [Rust allowlist](../product/edge/src/quiet.rs) matches the observed
-GETs above and the personal renderer's device, pending, time-zone and
-custom-domain reads. Bot previews can use `/api/bots/<id>?messages=80`.
-The fixed paths use an empty query. The Worker validates the exact marker,
+GETs above and the personal renderer's periodic background polls
+(`/api/diagnostics/storage`, `/api/needs-you`, `/api/me`,
+`/api/computers/browsing`, `/api/license`, `/api/usb-phones`,
+`/api/bots/<id>/bot-api`, queryless `/api/limit-resets`, and the
+device, pending, time-zone and custom-domain reads). Bot previews can
+use `/api/bots/<id>?messages=80`.
+The fixed paths use an empty query. Queryless `GET /api/limit-resets`
+uses a dedicated quiet path because every open stock v0.1.227 browser
+tab polls it every minute with `x-omb-background: 1`, while stock Home's
+queryless handler can start an unawaited `LimitResetClock.ensureFresh()`
+refresh that outlives the HTTP response and reschedules routines after
+sleep consent. The Worker only forwards marked `/api/limit-resets` when
+Home is awake and not idle, at most once every five minutes per awake
+session (persisted in an independent controller key and clamped against
+clock rollback, with concurrent polls serialized before Boat/Home
+checks), and rewrites the upstream target to
+`GET /api/limit-resets?refresh=1` with `x-omb-background: 1` so stock
+Home awaits refresh completion inside the Worker's 23-second background
+drain (30-second upstream read timeout) and runtime read guard without
+resetting `lastActivityAt`. Polls while Home is idle, within the
+five-minute cooldown, or while another refresh is in flight return
+`503 unconfirmed` without contacting Home; polls while Home is asleep
+return `503 asleep`. The Worker writes a 90-second sleep fence in its
+own independent controller key at admission and clears it only when Home
+finishes replying (excluding 502/504). If a forwarded refresh aborts,
+times out, receives a 502/504, or the controller object restarts before
+cleanup, the fence remains active and is rechecked unconditionally
+immediately before sleep negotiation so concurrent reconciliation cannot
+overwrite it or race delayed completion. Explicit `?refresh=1` requests from clients stay outside quiet admission. The Worker validates the exact marker,
 origin, method and target before checking the origin-bound browser owner
 grant or the custom-origin desktop or phone grant. The desktop's own
 explicit lending checks still use their dedicated path. Ordinary reads
@@ -266,9 +292,12 @@ report auth refusals directly.
 
 Other routes keep their normal admission. This includes inbox writes,
 pairing and invitations, team APIs, file or event streams, stream
-tickets, and operator routes. Marked GETs that can perform extra work,
-such as plan usage, limit refresh, framing checks and workspace export,
-fall outside this read allowance. The public identity and cached
+tickets, and operator routes. Marked GETs that can mutate state or
+perform extra work, such as plan usage, forced limit refresh
+(`?refresh=1`), connected-app inventory, browser-site listing,
+published-app workspace scans, automation-folder listing, computer
+recovery status, framing checks and workspace export, fall outside this
+read allowance. The public identity and cached
 discovery checks retain their existing handling. Unmarked phone reads
 and renderer event reconnects keep their foreground routing. Home's
 power header is a response signal. The edge strips incoming special
