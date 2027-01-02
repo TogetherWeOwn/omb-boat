@@ -2050,3 +2050,52 @@ async fn data_mount_refuses_overlapping_state_and_unsafe_dump_parent() {
     std::os::unix::fs::symlink(root.join("data"), root.join("state/meta-snapshots")).unwrap();
     fixture.refuse_start().await;
 }
+
+#[tokio::test]
+async fn data_mount_waits_for_delayed_mount_directory_during_cold_boot() {
+    let fixture = Fixture::new().await;
+    fixture.enable_data();
+    let root = fixture.temp.path().to_path_buf();
+    fs::remove_dir_all(root.join("data")).unwrap();
+    write(&root, "data-host", "unavailable", 0o600);
+
+    // Config::load must succeed before JuiceFS mounts /srv/omb-data so startup
+    // can enter retry_startup and wait for omb-data.service instead of exiting.
+    assert!(Config::load(&root.join("runtime.json")).is_ok());
+
+    let (app, ()) = tokio::join!(fixture.start(), async {
+        fixture.wait_for_file("data-checks").await;
+        fs::create_dir(root.join("data")).unwrap();
+        fs::set_permissions(root.join("data"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(root.join("data-host")).unwrap();
+    });
+    assert_eq!(app.health().await, StatusCode::OK);
+    assert!(fixture.trace("data-checks").lines().count() >= 2);
+}
+
+#[tokio::test]
+async fn data_mount_refuses_non_canonical_or_insecure_data_dir_after_mount() {
+    let fixture = Fixture::new().await;
+    fixture.enable_data();
+    let root = fixture.temp.path();
+    let original = fixture.trace("runtime.json");
+    for bad in ["relative/data", "/srv/omb-data/../home"] {
+        let mut settings: Value = serde_json::from_str(&original).unwrap();
+        settings["dataDir"] = json!(bad);
+        write(root, "runtime.json", &settings.to_string(), 0o600);
+        assert!(Config::load(&root.join("runtime.json")).is_err());
+    }
+    write(root, "runtime.json", &original, 0o600);
+
+    // Wide permissions on the mounted data directory must still refuse startup.
+    fs::set_permissions(root.join("data"), fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.refuse_start().await;
+
+    // A symlink in place of the mounted data directory must also refuse startup.
+    fs::remove_dir_all(root.join("data")).unwrap();
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.join("data")).unwrap();
+    fixture.refuse_start().await;
+}
