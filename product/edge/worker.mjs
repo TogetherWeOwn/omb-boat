@@ -5,7 +5,7 @@ import { initSync, export_head, export_archive, session, Controller, Route, ingr
   page_cookie, page_redirect, page_sandbox, page_set_cookie,
   phone_offer, phone_pair, phone_device, phone_ticket, phone_revoke, phone_discovery, desktop_lending_view,
   quiet_credential, quiet_owner_can_defer, browser_reload_hint, revoke_browser, wake_receipt,
-  external_wake_enabled, verify_external_wake,
+  external_wake_enabled, verify_external_wake, mcp_client_metadata,
   link_capture, link_discovery, link_file_limit, link_finish, link_goodbye, link_level, link_live,
   link_owner, link_pair_peer, link_revision, link_revoke_owner, link_spend, link_unlink } from "./pkg/omb_edge.js"
 import wasm from "./pkg/omb_edge_bg.wasm"
@@ -162,6 +162,7 @@ function classify(req,env,url,io) {
     canonical:req.url===url.origin+path, canonical_path:req.url===url.origin+path+url.search,
     token:url.searchParams.has("_token"), method:req.method, origin:h.get("origin"),
     page_codes:url.searchParams.getAll("omb_page_code"),
+    mcp_oauth_states:url.searchParams.getAll("state"),
     cross_site:h.get("sec-fetch-site")==="cross-site", upgrade:h.has("upgrade"),
     html:waiting_page(req.method,h.has("upgrade"),h.get("accept") || ""),
     content_type:h.get("content-type") || "", cookies:h.get("cookie") || "",
@@ -189,6 +190,14 @@ export default {
       if (route === Route.Android) return await android(req,env,url.origin)
       // The public phone reachability probe identifies the service only.
       if (route === Route.Identity) return Response.json({app:"openmausbot"},{headers:{"cache-control":"no-store"}})
+      if (route === Route.McpClientMetadata) {
+        const body = mcp_client_metadata(url.origin)
+        return body ? new Response(body,{headers:{
+          "content-type":"application/json; charset=utf-8","cache-control":"no-store",
+          "referrer-policy":"no-referrer","x-content-type-options":"nosniff",
+          "x-robots-tag":"noindex, nofollow",
+        }}) : denied()
+      }
       if (route === Route.Status) return await home(env).fetch("https://status.invalid/")
       if (route === Route.Export) return await home(env).fetch("https://export.invalid/"+url.pathname.split("/").at(-1))
       if (route === Route.Pause) return await home(env).fetch("https://pause.invalid/")
@@ -474,6 +483,48 @@ async function pageRead(io, req, url, file) {
     return empty(503)
   } finally {
     if (!streaming) release()
+  }
+}
+
+async function mcpOAuthCallback(io, req) {
+  const headers={
+    "content-type":"text/plain; charset=utf-8",
+    "cache-control":"private, no-store, no-transform",
+    "referrer-policy":"no-referrer",
+    "x-content-type-options":"nosniff",
+    "x-robots-tag":"noindex, nofollow",
+    "content-security-policy":"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; sandbox",
+  }
+  const reply=(status,text)=>new Response(text,{status,headers})
+  let admitted=false
+  try {
+    admitted=await io.controller.begin_mcp_callback(io)
+  } catch {
+    return reply(503,"Home is not ready for sign-in. Return to OpenMausBot and try again.")
+  }
+  if (!admitted) return reply(503,"Home is not ready for sign-in. Return to OpenMausBot and try again.")
+  const signal=AbortSignal.any([req.signal,AbortSignal.timeout(10_000)])
+  try {
+    // Strip all client cookies and auth headers; stock Home authenticates
+    // the public callback strictly by its single-use state secret.
+    const clean=new Request(req.url,{method:"GET",headers:{accept:"text/plain"}})
+    const response=await proxy(clean,io.env,{native:true,signal})
+    const discard=status=>{
+      response.body?.cancel().catch(()=>{})
+      return reply(status,"Sign-in callback failed. Return to OpenMausBot and try again.")
+    }
+    if (signal.aborted || !io.controller.background_available(io,false)) return discard(503)
+    const status=response.status
+    const type=response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
+    if (response.headers.has("location") || (status>=300 && status<400) || status>=500 || type!=="text/plain") {
+      return discard(502)
+    }
+    const text=utf8(await bounded(response.body,4096))
+    return reply(status,text)
+  } catch {
+    return reply(502,"Sign-in callback failed. Return to OpenMausBot and try again.")
+  } finally {
+    io.controller.end_background()
   }
 }
 
@@ -957,6 +1008,7 @@ async function visit(io, req) {
     return botLink(io,req,url,route)
   }
   if (route===Route.PageFile || route===Route.PageGrant) return pageRead(io,req,url,route===Route.PageFile)
+  if (route===Route.McpOAuthCallback) return mcpOAuthCallback(io,req)
   const redeem = route === Route.DesktopPair
   const desktop = route === Route.Desktop
   const pairing = route === Route.Pair || redeem

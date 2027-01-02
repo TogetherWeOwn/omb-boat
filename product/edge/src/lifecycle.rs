@@ -729,6 +729,26 @@ impl Controller {
         Ok(true)
     }
 
+    pub async fn begin_mcp_callback(&self, io: &Io) -> Result<bool> {
+        // Wait briefly if a scheduled cycle is checking power while Home is
+        // already awake, without ever waking a sleeping Home or calling Boat.
+        for _ in 0..40 {
+            if self.draining.get() || !self.background_available(io, false)? {
+                return Ok(false);
+            }
+            if !self.busy.get() {
+                self.background.set(self.background.get() + 1);
+                return Ok(true);
+            }
+            io.delay(50).await;
+        }
+        if self.busy.get() || self.draining.get() || !self.background_available(io, false)? {
+            return Ok(false);
+        }
+        self.background.set(self.background.get() + 1);
+        Ok(true)
+    }
+
     pub async fn begin_background(&self, io: &Io, path: &str, quiet_read: bool) -> Result<bool> {
         if path.ends_with("/lease") || path.ends_with("/result") {
             let until = io.ms() + 2000;
