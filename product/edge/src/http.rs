@@ -46,6 +46,40 @@ pub enum Route {
     LinkSync,
     LinkFile,
     LinkDiscovery,
+    McpClientMetadata,
+    McpOAuthCallback,
+}
+
+const MCP_OAUTH_CALLBACK: &str = "/mcp-oauth/callback";
+const MCP_OAUTH_METADATA: &str = "/mcp-oauth/client-metadata.json";
+
+fn mcp_oauth_state(value: &str) -> bool {
+    (16..=256).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+#[wasm_bindgen]
+pub fn mcp_client_metadata(origin: &str) -> Option<String> {
+    if !bookmark_origin(origin) {
+        return None;
+    }
+    Some(
+        serde_json::json!({
+            "client_id": format!("{origin}{MCP_OAUTH_METADATA}"),
+            "client_name": "OpenMausBot",
+            "token_endpoint_auth_method": "none",
+            "response_types": ["code"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "redirect_uris": [
+                format!("{origin}{MCP_OAUTH_CALLBACK}"),
+                format!("http://127.0.0.1{MCP_OAUTH_CALLBACK}"),
+                format!("http://[::1]{MCP_OAUTH_CALLBACK}"),
+            ],
+        })
+        .to_string(),
+    )
 }
 
 fn domain(value: &str, suffix: &str) -> bool {
@@ -137,6 +171,8 @@ struct Request {
     search: String,
     token: bool,
     page_codes: Vec<String>,
+    #[serde(default)]
+    mcp_oauth_states: Vec<String>,
     method: String,
     origin: Option<String>,
     cross_site: bool,
@@ -179,6 +215,51 @@ impl Request {
     fn route(&self, primary: bool, owner: &str, export: &str, now: f64) -> Route {
         if self.token || (!self.page_codes.is_empty() && self.method != "GET") {
             return Route::Deny;
+        }
+        if self.path.eq_ignore_ascii_case(MCP_OAUTH_METADATA) {
+            return if !primary
+                && self.method == "GET"
+                && self.path == MCP_OAUTH_METADATA
+                && self.canonical
+                && !self.query
+                && !self.upgrade
+                && !self.content_encoding
+                && self.origin.is_none()
+                && self.page_codes.is_empty()
+                && (!self.cross_site
+                    || (self.fetch_mode.as_deref() == Some("navigate")
+                        && self.fetch_dest.as_deref() == Some("document")))
+            {
+                Route::McpClientMetadata
+            } else {
+                Route::Deny
+            };
+        }
+        if self.path.eq_ignore_ascii_case(MCP_OAUTH_CALLBACK) {
+            let navigation = if self.cross_site {
+                self.fetch_mode.as_deref() == Some("navigate")
+                    && self.fetch_dest.as_deref() == Some("document")
+            } else {
+                matches!(self.fetch_mode.as_deref(), None | Some("navigate"))
+                    && matches!(self.fetch_dest.as_deref(), None | Some("document"))
+            };
+            return if !primary
+                && self.method == "GET"
+                && self.path == MCP_OAUTH_CALLBACK
+                && self.canonical_path
+                && self.query
+                && self.search.len() <= 4096
+                && !self.upgrade
+                && !self.content_encoding
+                && self.origin.is_none()
+                && self.page_codes.is_empty()
+                && navigation
+                && matches!(self.mcp_oauth_states.as_slice(), [state] if mcp_oauth_state(state))
+            {
+                Route::McpOAuthCallback
+            } else {
+                Route::Deny
+            };
         }
         let page_read = matches!(self.method.as_str(), "GET" | "HEAD") && !self.upgrade;
         if self.path.starts_with(pages::FILES) {
@@ -860,5 +941,33 @@ mod tests {
         assert!(!domain("https://user@other.workers.dev", ".workers.dev"));
         assert!(!domain("https://x.workers.dev/path", ".workers.dev"));
         assert!(domain("https://x.y.workers.dev", ".workers.dev"));
+    }
+
+    #[test]
+    fn mcp_oauth_metadata_and_state_validation_are_strict() {
+        let doc: serde_json::Value =
+            serde_json::from_str(&mcp_client_metadata("https://omb.example.com").unwrap()).unwrap();
+        assert_eq!(
+            doc["client_id"],
+            "https://omb.example.com/mcp-oauth/client-metadata.json"
+        );
+        assert_eq!(doc["client_name"], "OpenMausBot");
+        assert_eq!(doc["token_endpoint_auth_method"], "none");
+        assert_eq!(
+            doc["redirect_uris"],
+            serde_json::json!([
+                "https://omb.example.com/mcp-oauth/callback",
+                "http://127.0.0.1/mcp-oauth/callback",
+                "http://[::1]/mcp-oauth/callback"
+            ])
+        );
+        assert!(mcp_client_metadata("https://fixture.example.workers.dev").is_none());
+        assert!(mcp_client_metadata("http://omb.example.com").is_none());
+        assert!(mcp_oauth_state("a".repeat(43).as_str()));
+        assert!(mcp_oauth_state("state_value-1234.5678~90"));
+        assert!(!mcp_oauth_state("too-short"));
+        assert!(!mcp_oauth_state(&"a".repeat(257)));
+        assert!(!mcp_oauth_state("valid_length_with_space here"));
+        assert!(!mcp_oauth_state("valid_length_with/slash12345"));
     }
 }

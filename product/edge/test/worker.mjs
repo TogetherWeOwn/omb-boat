@@ -3476,6 +3476,116 @@ test("a maintenance pause closes open event and preview streams cleanly",{timeou
   assert.equal(lab.calls.length,n)
 })
 
+test("mcp oauth client metadata and cross-site callback work on the bookmark without waking an asleep Home",async t=>{
+  const lab=await phoneFixture(t,{ownerProfile:true})
+  const state="a".repeat(43)
+  const metaPath="/mcp-oauth/client-metadata.json"
+  const callbackPath="/mcp-oauth/callback?code=auth-code-123&state="+state
+
+  // Client metadata is served directly at the edge on the bookmark, never on primary.
+  const callsBeforeMeta=lab.calls.length
+  const meta=await lab.mobile(metaPath)
+  assert.equal(meta.status,200)
+  assert.equal(meta.headers.get("content-type"),"application/json; charset=utf-8")
+  assert.equal(meta.headers.get("cache-control"),"no-store")
+  assert.deepEqual(await meta.json(),{
+    client_id:bookmark+metaPath,
+    client_name:"OpenMausBot",
+    token_endpoint_auth_method:"none",
+    response_types:["code"],
+    grant_types:["authorization_code","refresh_token"],
+    redirect_uris:[
+      bookmark+"/mcp-oauth/callback",
+      "http://127.0.0.1/mcp-oauth/callback",
+      "http://[::1]/mcp-oauth/callback",
+    ],
+  })
+  assert.equal((await lab.mobile(metaPath,{headers:{"sec-fetch-site":"cross-site","sec-fetch-mode":"navigate","sec-fetch-dest":"document"}})).status,200)
+  assert.equal((await lab.mobile(metaPath,{headers:{"sec-fetch-site":"cross-site","sec-fetch-mode":"cors","sec-fetch-dest":"empty"}})).status,403)
+  assert.equal((await lab.send(metaPath)).status,403)
+  assert.equal((await lab.mobile(metaPath+"?x=1")).status,403)
+  assert.equal((await lab.mobile(metaPath,{method:"POST",headers:{origin:bookmark}})).status,403)
+  assert.equal(lab.calls.length,callsBeforeMeta)
+
+  // Before Home is bound/awake, callback returns 503 without touching Boat.
+  assert.equal((await lab.mobile(callbackPath)).status,503)
+  assert.equal(lab.calls.length,callsBeforeMeta)
+  assert.equal((await lab.owner("/",{redirect:"manual"})).status,303)
+
+  // Awake Home handles cross-site and unauthenticated callbacks with cookies/auth stripped.
+  let upstreamMode="ok"
+  lab.onHome=(req,url)=>{
+    if (url.pathname!=="/mcp-oauth/callback") return
+    assert.equal(req.headers.get("cookie"),"_port_auth=synthetic-port")
+    assert.equal(req.headers.get("authorization"),null)
+    if (upstreamMode==="redirect") return new Response(null,{status:302,headers:{location:bookmark+"/"}})
+    if (upstreamMode==="html") return new Response("<h1>bad</h1>",{status:200,headers:{"content-type":"text/html"}})
+    if (upstreamMode==="invalid") return new Response("Invalid sign-in callback.",{status:400,headers:{"content-type":"text/plain; charset=utf-8"}})
+    return new Response("Signed in. You can close this tab and return to OpenMausBot.",{
+      status:200,headers:{"content-type":"text/plain; charset=utf-8","set-cookie":"app=must-not-leak"},
+    })
+  }
+  const visitsBefore=(await lab.status()).visits
+  // A callback overlapping a brief scheduled power check waits instead of failing 503.
+  const powerHold=Promise.withResolvers(), powerEntered=Promise.withResolvers()
+  lab.onPower=async()=>{ powerEntered.resolve(); await powerHold.promise }
+  const tick=lab.tick()
+  await powerEntered.promise
+  const okPromise=lab.mobile(callbackPath,{headers:{
+    cookie:"__Host-omb-edge=forged; app=secret",
+    authorization:"Bearer omb_sess_should_strip",
+    "sec-fetch-site":"cross-site","sec-fetch-mode":"navigate","sec-fetch-dest":"document",
+  }})
+  powerHold.resolve()
+  await tick
+  lab.onPower=undefined
+  const ok=await okPromise
+  assert.equal(ok.status,200)
+  assert.equal(ok.headers.get("set-cookie"),null)
+  assert.equal(ok.headers.get("referrer-policy"),"no-referrer")
+  assert.match(ok.headers.get("content-security-policy"),/sandbox/)
+  assert.equal(await ok.text(),"Signed in. You can close this tab and return to OpenMausBot.")
+  assert.equal((await lab.status()).visits,visitsBefore)
+
+  // Stock 400 plain-text replies pass through; redirects and non-text/plain fail closed with 502.
+  upstreamMode="invalid"
+  assert.equal((await lab.mobile(callbackPath)).status,400)
+  upstreamMode="redirect"
+  assert.equal((await lab.mobile(callbackPath)).status,502)
+  upstreamMode="html"
+  assert.equal((await lab.mobile(callbackPath)).status,502)
+  upstreamMode="ok"
+
+  // Malformed, primary-origin, non-navigation cross-site, or missing-state callbacks are denied.
+  for (const [site,path,opts] of [
+    [origin,callbackPath,{}],
+    [bookmark,"/mcp-oauth/callback",{}],
+    [bookmark,"/mcp-oauth/callback?state=short",{}],
+    [bookmark,"/mcp-oauth/callback?state="+state+"&state="+state,{}],
+    [bookmark,"/mcp-oauth/callback?state="+state+"&_token=1",{}],
+    [bookmark,callbackPath,{headers:{origin:bookmark}}],
+    [bookmark,callbackPath,{headers:{"sec-fetch-site":"cross-site","sec-fetch-mode":"no-cors","sec-fetch-dest":"image"}}],
+    [bookmark,"/mcp-oauth/callback?state="+state+"&pad="+"x".repeat(4100),{}],
+  ]) {
+    assert.equal((await lab.send(path,opts,site)).status,403,path)
+  }
+
+  // Sleeping Home returns 503 without waking Boat or incrementing visits, while metadata stays 200.
+  lab.power={idle:true,busy:[]}
+  await lab.tick()
+  await lab.tick()
+  assert.equal((await dashboard(lab.owner)).phase,"asleep")
+  const asleepCalls=lab.calls.length
+  const asleepCb=await lab.mobile(callbackPath,{headers:{
+    "sec-fetch-site":"cross-site","sec-fetch-mode":"navigate","sec-fetch-dest":"document",
+  }})
+  assert.equal(asleepCb.status,503)
+  assert.equal((await lab.mobile(metaPath)).status,200)
+  assert.equal(lab.calls.length,asleepCalls)
+  assert.equal((await lab.status()).resumeRequests,0)
+  assert.equal((await lab.status()).visits,visitsBefore)
+})
+
 test("a background marker cannot change write, event or restricted route admission",async t=>{
   const lab=await phoneFixture(t,{ownerProfile:true})
   const renderer=await browserPolls(lab)

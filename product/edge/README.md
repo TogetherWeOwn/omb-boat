@@ -410,6 +410,17 @@ stopping, passive stream requests return `503` with
 browser `GET /api/auth/session` on interaction can still wake Home.
 Native phone event tickets keep their existing single-use wake behavior.
 
+## MCP OAuth callbacks and client metadata
+
+On the configured bookmark origin only, the Worker serves OpenMausBot's
+public Client ID Metadata Document at `GET /mcp-oauth/client-metadata.json`
+directly at the edge without touching the Durable Object or waking Boat,
+and relays top-level `GET /mcp-oauth/callback?state=...` redirects to an
+already-awake Home. Callbacks require a single bounded `state` parameter,
+strip client cookies and `Authorization` headers, never wake a sleeping
+Home or count as a visit, and fail closed unless Home replies with a small
+`text/plain` response.
+
 An open Browser preview can keep stock Home busy even after you leave
 the tab. On a scheduled check, the Worker closes all such previews if
 the selected idle time has elapsed without a foreground browser or
