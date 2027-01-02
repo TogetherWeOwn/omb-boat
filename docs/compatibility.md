@@ -1,7 +1,6 @@
 # Can a personal Cloud Home use an independent controller?
 
-**Yes for the tested personal browser session.** The [live pilot](boat-pilot.md)
-verified stock pairing, the signed power contract and browser access.
+**Yes for the tested personal browser session.**
 The source checks below describe the pinned upstream revision.
 At OpenMausBot `4e0eaa556301a05f2711eba6f79ff804c23f114c`, a personal
 Home accepts a configurable HTTPS Admin origin and a per-machine secret.
@@ -43,31 +42,6 @@ managed create and start. The earlier trial exercised the Docker settings
 and the host boot behavior. Validation of the integrated operator,
 runtime and optional R2 mount on the disposable Boat follows the
 [live runbook](operations.md#verify-the-container-sandbox-on-boat).
-
-## Reproduce the source check
-
-From this repository, set `OMB_SOURCE` to the root of an unpacked copy of
-the revision above. No Git metadata or installed upstream packages are needed.
-
-```sh
-cargo test --locked --manifest-path probes/home/Cargo.toml
-cargo run --offline --locked --manifest-path probes/home/Cargo.toml -- "$OMB_SOURCE"
-```
-
-Observed on the README pin, using the GitHub source archive as data only:
-
-```text
-57/57 source ranges match. Runtime untested.
-```
-
-The dependency-free Rust probe compares the [listed ranges](../probes/home/src/evidence.rs)
-with fixed FNV-1a fingerprints after normalizing line endings. Each result
-names the subject, file and inclusive lines. Exit 0 means all match, 1 means
-changed or unreadable evidence, and 2 means usage or output failure.
-A line shift can require rechecking a citation even when behavior is unchanged.
-This detects accidental changes within those ranges only. It cannot verify
-provenance, detect changes elsewhere or prove the code runs. The tests use
-synthetic inputs. No Home, controller, account, provider or deployment ran.
 
 ## From boot to pairing
 
@@ -198,9 +172,7 @@ Native phone pairing uses a Home invitation and bearer session. A paired
 desktop uses its registered Home cookie for quiet status and lending calls.
 The local Worker suite covers these paths, including discovery, pairing,
 session revocation and background admission. The Worker tests use synthetic
-notices based on the pinned sender. Check the separate [progress record](progress.tsv)
-for stock Home delivery after a stop or resume and for browser and native
-acceptance on specific revisions.
+notices based on the pinned sender.
 [Worker pairing and lending](../product/edge/README.md#how-bookmark-pairing-works)
 
 - **Quiet private Home traffic.** See the [personal Home read contract](#personal-home-background-reads).
