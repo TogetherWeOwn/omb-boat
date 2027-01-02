@@ -15,15 +15,16 @@ Read [features/README.md](features/README.md) before driving the app, then follo
 
 ## Launch
 
-Prerequisites: Node 24, Rust with the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` matching `product/edge/Cargo.lock`, `openssl`, and Chromium (Playwright's cached Chromium or a system binary via `OMB_VERIFY_CHROME`).
+Prerequisites: Node 24, Rust with the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` matching `product/edge/Cargo.lock`, `openssl`, `jq`, `python3`, and Chromium (Playwright's cached Chromium or a system binary via `OMB_VERIFY_CHROME`).
 
-Start an isolated verification instance with its own scratch directory and a separate evidence directory:
+Put `control-omb-boat` on `PATH` and start an isolated verification instance with its own scratch directory and a separate evidence directory:
 
 ```sh
+export PATH="$PWD/.agents/skills/verify-omb-boat/scripts:$PATH"
 export RUN_ID="verify-$(date -u +%Y%m%dT%H%M%S)-$$"
 export OMB_VERIFY_RUN_DIR="/tmp/omb-boat-verify-$RUN_ID"
 export OMB_VERIFY_EVIDENCE_DIR="/tmp/omb-boat-evidence-$RUN_ID"
-.agents/skills/verify-omb-boat/scripts/control-omb-boat launch \
+control-omb-boat launch \
 	--run-dir "$OMB_VERIFY_RUN_DIR" \
 	--evidence-dir "$OMB_VERIFY_EVIDENCE_DIR"
 ```
@@ -31,7 +32,7 @@ export OMB_VERIFY_EVIDENCE_DIR="/tmp/omb-boat-evidence-$RUN_ID"
 What `launch` does from an empty directory:
 
 1. Runs `npm ci --ignore-scripts` in `product/edge` if `node_modules/miniflare` is missing.
-2. Runs `product/edge/build.sh` if `product/edge/pkg/omb_edge_bg.wasm` is missing, stale relative to `product/edge/src` or `Cargo.toml`, or `--rebuild` is passed.
+2. Runs `product/edge/build.sh` if `product/edge/pkg/omb_edge_bg.wasm` is missing, stale relative to `product/edge/src`, `product/edge/Cargo.toml`, `product/home/src`, or `product/home/Cargo.toml`, or `--rebuild` is passed.
 3. Builds `omb-vault` with `cargo build --locked --manifest-path product/vault/Cargo.toml` if the binary is missing or stale.
 4. Generates a per-run self-signed TLS certificate for `fixture.example.workers.dev` and `bookmark.example.com`, fresh per-run synthetic keys, and a mode-0700 disposable run directory containing Miniflare SQLite persistence and a Chrome profile.
 5. Starts the unmodified `product/edge/worker.mjs` and `pkg/omb_edge_bg.wasm` on `workerd`, seeds `FILES_BUCKET` R2 with one 256-byte `welcome.txt` object, binds an ephemeral local HTTPS CONNECT proxy that refuses all external hosts, and launches headless Chromium trusting only this run's certificate SPKI hash.

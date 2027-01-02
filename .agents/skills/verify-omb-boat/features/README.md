@@ -4,6 +4,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Baseline preconditions
 
+- Put `control-omb-boat` on `PATH` with `export PATH="$PWD/.agents/skills/verify-omb-boat/scripts:$PATH"`.
 - Launch an isolated verification instance with `control-omb-boat launch` and distinct `OMB_VERIFY_RUN_DIR` and `OMB_VERIFY_EVIDENCE_DIR` paths.
 - Use `https://bookmark.example.com` as the custom bookmark origin and `https://fixture.example.workers.dev` as the primary Workers origin.
 - Confirm `control-omb-boat doctor` returns `"ok": true` with `boatMachineId: "bx_23456789"`, `paused: false`, and `boatCallsDelta: 0`.

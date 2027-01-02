@@ -116,10 +116,14 @@ function ensureEdgeBuilt(rebuild) {
     execFileSync("npm", ["ci", "--ignore-scripts"], { cwd: EDGE_DIR, stdio: "inherit" })
   }
   const wasmPath = join(EDGE_DIR, "pkg/omb_edge_bg.wasm")
-  const stale = rebuild
-    || !existsSync(wasmPath)
-    || newestMtime(join(EDGE_DIR, "src")) > statSync(wasmPath).mtimeMs
-    || statSync(join(EDGE_DIR, "Cargo.toml")).mtimeMs > statSync(wasmPath).mtimeMs
+  const homeDir = join(REPO_DIR, "product/home")
+  const latestSource = Math.max(
+    newestMtime(join(EDGE_DIR, "src")),
+    statSync(join(EDGE_DIR, "Cargo.toml")).mtimeMs,
+    newestMtime(join(homeDir, "src")),
+    statSync(join(homeDir, "Cargo.toml")).mtimeMs
+  )
+  const stale = rebuild || !existsSync(wasmPath) || latestSource > statSync(wasmPath).mtimeMs
   if (stale) {
     execFileSync(join(EDGE_DIR, "build.sh"), [], {
       cwd: EDGE_DIR,
@@ -138,8 +142,13 @@ function resolveVaultBinary(rebuild) {
   const targetDir = meta.target_directory
   const releaseBin = join(targetDir, "release/omb-vault")
   const debugBin = join(targetDir, "debug/omb-vault")
-  if (!rebuild && existsSync(releaseBin)) return releaseBin
-  const vaultSrcLatest = newestMtime(join(REPO_DIR, "product/vault/src"))
+  const vaultSrcLatest = Math.max(
+    newestMtime(join(REPO_DIR, "product/vault/src")),
+    statSync(VAULT_MANIFEST).mtimeMs
+  )
+  if (!rebuild && existsSync(releaseBin) && statSync(releaseBin).mtimeMs >= vaultSrcLatest) {
+    return releaseBin
+  }
   if (rebuild || !existsSync(debugBin) || vaultSrcLatest > statSync(debugBin).mtimeMs) {
     execFileSync("cargo", ["build", "--locked", "--manifest-path", VAULT_MANIFEST], { stdio: "inherit" })
   }
@@ -406,7 +415,7 @@ async function cmdBrowser(positionals, flags) {
       state,
       tab,
       { role: flags.role, name: flags.name, label: flags.label },
-      { acceptDialog: Boolean(flags["accept-dialog"]), dismissDialog: Boolean(flags["dismiss-dialog"]) }
+      { acceptDialog: Boolean(flags["accept-dialog"]) }
     )
   } else if (action === "fill") {
     const value = flags["owner-key"] ? state.ownerKey : flags.value
@@ -479,12 +488,16 @@ async function cmdHttp(positionals, flags) {
     headers.Cookie = cookie.split(";")[0]
   }
   const reply = await proxyHttpsRequest(state, { method: method.toUpperCase(), url, headers, body: flags.body })
-  const redactedHeaders = { ...headers }
-  if (redactedHeaders.Authorization) redactedHeaders.Authorization = "[REDACTED]"
-  if (redactedHeaders.Cookie) redactedHeaders.Cookie = "[REDACTED]"
+  const sensitiveReq = new Set(["authorization", "cookie", "x-omb-runtime", "x-omb-computer-secret"])
+  const redactedHeaders = Object.fromEntries(
+    Object.entries(headers).map(([k, v]) => [k, sensitiveReq.has(k.toLowerCase()) ? "[REDACTED]" : v])
+  )
+  const redactedResHeaders = Object.fromEntries(
+    Object.entries(reply.headers).map(([k, v]) => [k, k.toLowerCase() === "set-cookie" ? "[REDACTED]" : v])
+  )
   const record = {
     request: { method: method.toUpperCase(), url, headers: redactedHeaders },
-    response: reply,
+    response: { ...reply, headers: redactedResHeaders },
   }
   if (flags.out) {
     mkdirSync(dirname(flags.out), { recursive: true })

@@ -201,7 +201,7 @@ export async function reloadPage(state, tabName) {
   return { ...info, pageErrors }
 }
 
-export async function clickElement(state, tabName, selector, { acceptDialog = false, dismissDialog = false } = {}) {
+export async function clickElement(state, tabName, selector, { acceptDialog = false } = {}) {
   const targetId = await resolveTabTargetId(state, tabName)
   await drainEvents(state, targetId)
   const clicked = await evalValue(
@@ -216,7 +216,7 @@ export async function clickElement(state, tabName, selector, { acceptDialog = fa
       el.click()
       return { found: true, disabled: false, tag: el.tagName, text: (el.textContent || "").trim() }
     })()`,
-    { dialogAccept: acceptDialog || !dismissDialog }
+    { dialogAccept: Boolean(acceptDialog) }
   )
   if (!clicked.found) throw new Error(`Element not found for ${JSON.stringify(selector)}`)
   if (clicked.disabled) throw new Error(`Element is disabled for ${JSON.stringify(selector)}`)
@@ -339,7 +339,12 @@ export async function captureAriaSnapshot(state, tabName, outPath) {
         parts.push(`value=${JSON.stringify(String(value))}`)
       }
       const props = (node.properties || [])
-        .filter(p => ["disabled", "selected", "checked", "expanded", "invalid"].includes(p.name) && p.value?.value)
+        .filter(
+          p => ["disabled", "selected", "checked", "expanded", "invalid"].includes(p.name)
+            && p.value?.value
+            && p.value.value !== "false"
+            && p.value.value !== "none"
+        )
         .map(p => p.name)
       if (props.length) parts.push(`[${props.join(", ")}]`)
       lines.push(parts.join(" "))

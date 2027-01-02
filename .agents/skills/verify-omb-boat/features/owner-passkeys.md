@@ -33,5 +33,5 @@ Preconditions:
 
 - `control-omb-boat browser passkey enable` must run before enrollment and sign-in; without an attached virtual authenticator, `navigator.credentials.create` fails with `Couldn’t confirm the change.`.
 - Passkeys are bound to the exact origin where they were registered. Enrolling on `https://bookmark.example.com` does not show **Sign in with Passkey** on `https://fixture.example.workers.dev`.
-- Removing a passkey triggers a native browser `confirm()` dialog; pass `--accept-dialog` on the click command or the page will block waiting for dialog dismissal.
+- Removing a passkey triggers a native browser `confirm()` dialog; pass `--accept-dialog` on the click command or the driver dismisses the confirmation and leaves the passkey intact.
 - Removing a passkey does not sign out an existing `__Host-omb-edge` cookie; sign out separately to confirm **Sign in with Passkey** is hidden again.

@@ -526,6 +526,11 @@ async function main() {
       }
 
       if (url.pathname.startsWith("/api/auth/pairing/") && req.method === "DELETE") {
+        const active = extractStockSession(req)
+        if (!active) {
+          record("home", 401)
+          return jsonRes({ error: "unauthorized" }, 401)
+        }
         const id = url.pathname.slice("/api/auth/pairing/".length)
         pairings.delete(id)
         record("home", 200)
@@ -772,7 +777,7 @@ async function main() {
       authenticatorId: null,
       pageErrors: [],
       dialogs: [],
-      dialogAccept: true,
+      dialogAccept: false,
     }
     const conn = await openPersistentCdp(target.webSocketDebuggerUrl, (method, params) => {
       if (method === "Runtime.exceptionThrown") {
