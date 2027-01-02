@@ -560,24 +560,35 @@ impl Request {
         if !self.canonical || self.query || self.upgrade {
             return None;
         }
-        if self.origin.as_ref() != Some(&self.site)
-            || !matches!(
-                self.fetch_site.as_deref(),
-                None | Some("none" | "same-origin")
-            )
-        {
+        if !matches!(
+            self.fetch_site.as_deref(),
+            None | Some("none" | "same-origin")
+        ) {
             return None;
         }
+        let exact_origin = self.origin.as_ref() == Some(&self.site);
         if self.method == "GET" && self.computer_secret.is_none() {
             return match (self.path.as_str(), self.background.as_deref()) {
-                (crate::lending::SESSION | crate::lending::DISCOVERY, Some("1")) => {
+                (crate::lending::SESSION | crate::lending::DISCOVERY, Some("1"))
+                    if exact_origin =>
+                {
                     Some(Route::DesktopBackground)
                 }
-                (crate::lending::SESSION | crate::lending::DISCOVERY, None) => {
+                // Electron's saved-server status poller (server-status.mjs) sends
+                // unmarked GET /api/auth/session every 60s; Chromium/Electron strips
+                // the Origin header on same-origin GETs, leaving origin=None and
+                // sec-fetch-site=same-origin. Keep DesktopBackground (lending view)
+                // gated on exact Origin while keeping plain DesktopStatus quiet.
+                (crate::lending::SESSION | crate::lending::DISCOVERY, None)
+                    if exact_origin || self.origin.is_none() =>
+                {
                     Some(Route::DesktopStatus)
                 }
                 _ => None,
             };
+        }
+        if !exact_origin {
+            return None;
         }
         if self.method == "POST"
             && self.background.as_deref() == Some("1")

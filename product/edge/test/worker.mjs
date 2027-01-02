@@ -3828,11 +3828,25 @@ for (const ownerProfile of [false,true]) test(
     +" is quiet through pause and sleep and a foreground visit wakes Home",async t=>{
   const lab=await lendingFixture(t,{ownerProfile})
   const request=(path,init)=>lab.mobile(path,ownerProfile ? withOwner(lab,init) : init)
+  // Electron's server-status.mjs polls GET /api/auth/session every 60s without
+  // x-omb-background, and Chromium strips Origin on same-origin GETs.
+  const desktopStatusNoOrigin={headers:{cookie:desktopCookie,"sec-fetch-site":"same-origin"}}
+  const visitsBefore=(await lab.status()).visits
+  for (const path of [sessionPath,discovery]) {
+    const awake=await request(path,desktopStatusNoOrigin)
+    assert.equal(awake.status,200,path)
+    await awake.text()
+    const sent=lab.calls.at(-1)
+    assert.equal(sent.path,path)
+    assert.equal(sent.headers.get("x-omb-background"),"1",path)
+  }
+  assert.equal((await lab.status()).visits,visitsBefore)
   lab.power={idle:true,busy:[]}
   await lab.tick()
   assert.equal((await lab.status()).stopRequests,1)
   for (const [path,init] of [[sessionPath,desktopBackground],[sessionPath,desktopStatus],
-      [discovery,desktopBackground],[discovery,desktopStatus],[inboxPath,inboxCheck],[pollPath,desktopSharing()]]) {
+      [sessionPath,desktopStatusNoOrigin],[discovery,desktopBackground],[discovery,desktopStatus],
+      [discovery,desktopStatusNoOrigin],[inboxPath,inboxCheck],[pollPath,desktopSharing()]]) {
     const r=await request(path,init)
     assert.equal(r.status,503)
     assert.equal(r.headers.get("x-omb-cloud-power"),"asleep")
