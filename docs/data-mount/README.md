@@ -48,19 +48,20 @@ systemctl enable --now omb-data.service
 1. Pause ingress ([operations](../operations.md)), export and verify the current backup, and stop `omb-runtime` and Home (renaming the old container).
 2. Copy quiesced data with `mkdir -m 0700 /srv/omb-data/data && rsync -aH --numeric-ids /home/user/omb/data/ /srv/omb-data/data/` and wait for `/usr/local/libexec/omb-data-check --sync | jq -e '.clean == true'`.
 3. Set `"dataMount": true` and `"dataDir": "/srv/omb-data/data"` in `/home/user/omb/runtime.json`.
-4. Follow the [runtime switch procedure](../../product/operator/README.md#confirm-a-runtime-switch-on-the-same-boat) and verify `sudo -n /usr/local/libexec/omb-data-check "$(docker inspect -f '{{.State.Pid}}' omb-boat-runtime-home)"`.
+4. Follow the [runtime switch procedure](../../product/operator/README.md#confirm-a-runtime-switch-on-the-same-boat), then verify the running mount PID (`sudo -n /usr/local/libexec/omb-data-check "$(docker inspect -f '{{.State.Pid}}' omb-boat-runtime-home)"`) and authenticated Home health before reopening ingress.
 
-During sleep, `omb-runtime` pauses Docker, polls `omb-data-check --sync PID` until all staging blocks/bytes are zero, dumps metadata via `omb-data-snapshot`, and captures it with `omb-vault snapshot --juicefs-data`. To roll back, drain, flush, copy quiesced data back to local disk, remove `dataMount`, and recreate the container.
+During sleep, `omb-runtime` pauses Docker, polls `omb-data-check --sync PID` until all staging blocks/bytes are zero, dumps metadata via `omb-data-snapshot`, and captures it with `omb-vault snapshot --juicefs-data`. To roll back, drain and flush (`omb-data-check --sync`), copy quiesced data back to local disk, restore the local `dataDir` and remove `dataMount` in `runtime.json`, recreate the container, and verify health and a full-volume backup before disabling JuiceFS.
 
 ## Restore
 
-Fence the former writer, then decrypt the pinned metadata generation into an absent directory on a clean host with Docker and JuiceFS stopped:
+Fence the former writer. Ordinary `omb-operator recover` expects a full Home tree and rejects metadata generations; decrypt the pinned metadata generation explicitly with `--juicefs` into an absent directory on a clean host with Docker and JuiceFS stopped, and guard against overwriting an existing metadata database:
 
 ```sh
 omb-vault verify --vault "$chain" --key "$key" --generation "$generation" --sha256 "$sha256"
 omb-vault restore --juicefs --vault "$chain" --key "$key" \
 	--generation "$generation" --sha256 "$sha256" --destination "$private/metadata"
 gzip -t "$private/metadata/meta.json.gz"
+test ! -e /var/lib/omb-data/meta.db
 omb-juicefs load sqlite3:///var/lib/omb-data/meta.db "$private/metadata/meta.json.gz"
 ```
 
